@@ -326,3 +326,8 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     has one: the tab was left on the PDM's Data page. The calculator now closes its own tab
     (`rebrand.py`, quit-hook.ts); where the browser keeps it open, it goes back to the KiCad
     project's editor page (server: topLevelEcad).
+38. **File choosers no longer freeze the page** (2026-12-18, 0.4.5-is1.29). The path rewriting of
+    36 wrote every text with `/home/kicad/documents/` back, changed or not; writing a text node is a
+    mutation again, so a text the pattern leaves alone (a file chooser's folder) was rewritten
+    forever and the page hung: File › Open and New, Revert, Place Reference Images, Import Sheet.
+    A text is now written only when it changes. `web/menu-fixes.ts` (unit: menu-fixes.test.ts).

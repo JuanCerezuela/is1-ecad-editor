@@ -13520,10 +13520,10 @@ index 0000000..086440d
 +}
 diff --git a/web/standalone/src/lib/is1-menu-fixes.ts b/web/standalone/src/lib/is1-menu-fixes.ts
 new file mode 100644
-index 0000000..3331f94
+index 0000000..508eac0
 --- /dev/null
 +++ b/web/standalone/src/lib/is1-menu-fixes.ts
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,364 @@
 +// iS1 ECAD Editor: KiCad menu entries that do nothing or fail in the browser, made to work in iS1
 +// PDM (CHANGES-IS1-ECAD.md 29-37). Copied to web/standalone/src/lib/is1-menu-fixes.ts by
 +// scripts/is1-ecad/rebrand.py; started from main.tsx after the host bridge.
@@ -13827,10 +13827,14 @@ index 0000000..3331f94
 +    return !!t && isEntry(t, MSG.openRecent, tr);
 +  });
 +
-+function rewriteText(root: Node): void {
++/** KiCad's in-memory paths in a node's text as the PDM's (exported for the unit test). */
++export function rewriteText(root: Node): void {
 +  if (root.nodeType === Node.TEXT_NODE) {
++    // only a change is written: writing the same text is a mutation again (a loop that froze the
++    // page on file choosers, whose folder paths the pattern doesn't rewrite)
 +    const v = root.nodeValue ?? "";
-+    if (v.includes("/home/kicad/documents/")) root.nodeValue = pdmPaths(v, folder);
++    const w = pdmPaths(v, folder);
++    if (w !== v) root.nodeValue = w;
 +    return;
 +  }
 +  if (!(root instanceof Element) || root.closest("input, textarea, [contenteditable]")) return;
@@ -13838,7 +13842,8 @@ index 0000000..3331f94
 +  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
 +  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
 +    const v = n.nodeValue ?? "";
-+    if (v.includes("/home/kicad/documents/")) n.nodeValue = pdmPaths(v, folder);
++    const w = pdmPaths(v, folder);
++    if (w !== v) n.nodeValue = w;
 +  }
 +}
 +
@@ -18488,7 +18493,7 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..b2dd3acc
+index 00000000..634d9060
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,25 @@
@@ -18502,7 +18507,7 @@ index 00000000..b2dd3acc
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.28"
++#define IS1_ECAD_VERSION "0.4.5-is1.29"
 +#define IS1_ECAD_VENDOR "iSolution"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// Same origin as the editor: the corresponding source, the About/Legal page, the licences.

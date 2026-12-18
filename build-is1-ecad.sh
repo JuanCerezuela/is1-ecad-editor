@@ -92,7 +92,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 PCBJAM_REPO=https://github.com/PCBJam/pcbjam.git
 PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10 (KiCad 10 libs 10.0.5)
 PCBJAM_VERSION=0.4.5
-IS1_REVISION=28                                            # ours: bump with every change of the rebrand
+IS1_REVISION=29                                            # ours: bump with every change of the rebrand
 # The submodule commits PCBJam's commit pins (its gitlinks): checked, never followed elsewhere.
 SUBMODULES=(
   "kicad f8ddacd657a389c9918168ca3f7a42b49672282d"                  # PCBJam/kicad-source-mirror, wasm-port (GPL-3.0+)

@@ -1,5 +1,5 @@
 product=iS1 ECAD Editor
-version=0.4.5-is1.28
+version=0.4.5-is1.29
 pcbjam=ad61129194b6ab81250d13692797ca4657729373
 submodule:kicad=f8ddacd657a389c9918168ca3f7a42b49672282d
 submodule:web/pcbjam-shared=1c51651a7839058a14586bb89b9c7339a039dc85
@@ -20,4 +20,4 @@ kicad-models=on
 base=/is1-ecad/
 api=/api/v1/ecad
 wasm=/is1-ecad/wasm/c8871ce8fcc160cb/
-built=2026-12-18T08:18:18Z
+built=2026-12-18T11:56:05Z

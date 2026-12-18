@@ -301,10 +301,14 @@ const openRecentPopups = () =>
     return !!t && isEntry(t, MSG.openRecent, tr);
   });
 
-function rewriteText(root: Node): void {
+/** KiCad's in-memory paths in a node's text as the PDM's (exported for the unit test). */
+export function rewriteText(root: Node): void {
   if (root.nodeType === Node.TEXT_NODE) {
+    // only a change is written: writing the same text is a mutation again (a loop that froze the
+    // page on file choosers, whose folder paths the pattern doesn't rewrite)
     const v = root.nodeValue ?? "";
-    if (v.includes("/home/kicad/documents/")) root.nodeValue = pdmPaths(v, folder);
+    const w = pdmPaths(v, folder);
+    if (w !== v) root.nodeValue = w;
     return;
   }
   if (!(root instanceof Element) || root.closest("input, textarea, [contenteditable]")) return;
@@ -312,7 +316,8 @@ function rewriteText(root: Node): void {
   const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let n = walk.nextNode(); n; n = walk.nextNode()) {
     const v = n.nodeValue ?? "";
-    if (v.includes("/home/kicad/documents/")) n.nodeValue = pdmPaths(v, folder);
+    const w = pdmPaths(v, folder);
+    if (w !== v) n.nodeValue = w;
   }
 }
 

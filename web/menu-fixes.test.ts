@@ -170,3 +170,35 @@ test("Open Recent shows the PDM's designs, numbered as KiCad does", () => {
   ]);
   assert.equal(M.recentRows(Array.from({ length: 12 }, (_, i) => ({ path: `p${i}`, label: `l${i}` }))).length, 9);
 });
+
+test("rewriteText writes a text only when it changes: a folder path the pattern leaves alone is no new mutation (file choosers froze the page)", () => {
+  const g = globalThis as unknown as { Node?: unknown };
+  const had = "Node" in g;
+  const saved = g.Node;
+  g.Node = { TEXT_NODE: 3 };
+  try {
+    const node = (text: string) => {
+      let value = text;
+      const n = { nodeType: 3, writes: 0, get nodeValue() { return value; }, set nodeValue(v: string) { n.writes++; value = v; } };
+      return n;
+    };
+    // A file chooser's folder: KiCad's documents folder, no project in it. Before: written back as is,
+    // a characterData mutation again, rewritten again… (MutationObserver loop, the page hung).
+    const chooser = node("/home/kicad/documents/");
+    M.rewriteText(chooser);
+    assert.equal(chooser.writes, 0, "the same text is not written");
+    const plain = node("Revert to last saved");
+    M.rewriteText(plain);
+    assert.equal(plain.writes, 0);
+    // A project path: rewritten once, and the result is left alone the next time.
+    const project = node("/home/kicad/documents/kicad/10.0/projects/abc/probe.kicad_sch");
+    M.rewriteText(project);
+    assert.equal(project.writes, 1);
+    assert.equal(project.nodeValue, "probe.kicad_sch");
+    M.rewriteText(project);
+    assert.equal(project.writes, 1, "already the PDM's path: not written again");
+  } finally {
+    if (had) g.Node = saved;
+    else delete g.Node;
+  }
+});

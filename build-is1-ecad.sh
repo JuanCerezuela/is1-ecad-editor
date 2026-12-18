@@ -77,9 +77,13 @@
 # Environment: BUILD_DIR (default ~/.cache/is1-ecad-build; may be on another disk), ECAD_OUT_ROOT
 # (~/.cache/is1-ecad-release), ECAD_APPS (ngspice_service,calculator,occ_service,kicad_editor),
 # ECAD_SIM_LIBRARY (empty|off|<folder with current.json>), ECAD_JOBS, ECAD_DOCKER_MEM,
-# ECAD_DOCKER_CPUS, ECAD_LIB_TAG (10.0.5|off), ECAD_LIBRARY_OUT (~/.cache/is1-ecad-release/libs),
+# ECAD_DOCKER_CPUS, ECAD_LIB_TAG (10.0.9|off), ECAD_LIB_SOURCE (image|git: where the libraries come from, step libs), ECAD_LIBRARY_OUT (~/.cache/is1-ecad-release/libs),
 # ECAD_MODELS (on|off: KiCad's 3D models in the library folder and the editor's 3D view), ECAD_MIN_FREE_GB, ECAD_SKIP_DISK_CHECK=1,
 # ECAD_KEEP_VOLUMES=1 (keep the Docker build cache for a faster rebuild; removed otherwise),
+# ECAD_COMPOSE_PROJECT (the docker compose project, i.e. the build cache's volumes; default
+# is1-ecad-<commit12>: a private build names its own and leaves the shared cache alone),
+# ECAD_ALLOW_OLD_WASM=1 (assemble a web-only build on a wasm compiled at another version: KiCad's
+# About dialog then shows that version; otherwise assemble refuses),
 # ECAD_DEP_SOURCES=0 (leave the dependency tarballs out of source.tar.gz: only for tests, a
 # release must carry them), ECAD_DEP_SOURCES_FROM (more source.tar.gz to take pinned dependency
 # archives from, ":"-separated; earlier releases of the same PCBJam commit next to ECAD_OUT_ROOT and
@@ -89,10 +93,14 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
-PCBJAM_REPO=https://github.com/PCBJam/pcbjam.git
-PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10 (KiCad 10 libs 10.0.5)
+# Juan's fork of PCBJam (its main is the commit below, unchanged); the submodules still come from
+# PCBJam's repositories (.gitmodules: absolute URLs), at the commits pinned below.
+PCBJAM_REPO=https://github.com/JuanCerezuela/pcbjam.git
+PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10: its kicad is 10.0.7 + 168 PCBJam
+#   commits; patches/kicad/0000-kicad-10.0.9.patch moves it to KiCad 10.0.9 (below)
 PCBJAM_VERSION=0.4.5
-IS1_REVISION=29                                            # ours: bump with every change of the rebrand
+IS1_REVISION=30                                            # ours: bump with every change of the rebrand
+#   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink)
 # The submodule commits PCBJam's commit pins (its gitlinks): checked, never followed elsewhere.
 SUBMODULES=(
   "kicad f8ddacd657a389c9918168ca3f7a42b49672282d"                  # PCBJam/kicad-source-mirror, wasm-port (GPL-3.0+)
@@ -101,6 +109,12 @@ SUBMODULES=(
   "web/pcbjam-shared-ui 7906b3d3f327573924896526883f55b19e331e86"   # PCBJam/pcbjam-shared-ui (MIT)
 )
 VERSION="$PCBJAM_VERSION-is1.$IS1_REVISION"
+# The source code link of KiCad's About and the legal page: the tag of this revision in the public
+# repository of iS1 ECAD Editor (the coordinator pushes tag is1.<revision>; source.tar.gz, the complete
+# corresponding source of the build, is the GitHub release's asset and is still served beside the editor).
+SOURCE_REPO_URL=https://github.com/JuanCerezuela/is1-ecad-editor
+SOURCE_TAG=is1.$IS1_REVISION
+SOURCE_URL=$SOURCE_REPO_URL/tree/$SOURCE_TAG
 BASE=/is1-ecad
 NODE_IMAGE=node:24-bookworm
 
@@ -108,7 +122,7 @@ BUILD_DIR=$(realpath -m "${BUILD_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/is1-ecad-b
 OUT_ROOT=$(realpath -m "${ECAD_OUT_ROOT:-${XDG_CACHE_HOME:-$HOME/.cache}/is1-ecad-release}")
 SRC=$(realpath -m "${ECAD_SRC:-$BUILD_DIR/src}")
 OUT=$OUT_ROOT/$PCBJAM_COMMIT
-LIB_TAG=${ECAD_LIB_TAG:-10.0.5}
+LIB_TAG=${ECAD_LIB_TAG:-10.0.9}
 # KiCad's official libraries: their own folder, shared by every editor build (and every PDM
 # instance of a host), never inside the editor's release.
 LIB_OUT=$(realpath -m "${ECAD_LIBRARY_OUT:-$OUT_ROOT/libs}")
@@ -128,7 +142,7 @@ APPS_EXTRA_GB=0
 [[ ,$APPS, != *,kicad_tools,* ]] || APPS_EXTRA_GB=$((APPS_EXTRA_GB + 18))
 [[ ,$APPS, != *,ngspice_service,* ]] || APPS_EXTRA_GB=$((APPS_EXTRA_GB + 2))
 [[ ,$APPS, != *,occ_service,* ]] || APPS_EXTRA_GB=$((APPS_EXTRA_GB + 3))
-PROJECT=is1-ecad-${PCBJAM_COMMIT:0:12}          # docker compose project: its own volumes
+PROJECT=${ECAD_COMPOSE_PROJECT:-is1-ecad-${PCBJAM_COMMIT:0:12}}   # docker compose project: its own volumes
 SOURCE_TAR=$BUILD_DIR/source-$PCBJAM_COMMIT.tar
 DEPS_DIR=$BUILD_DIR/dep-sources-$PCBJAM_COMMIT
 # Where dep-sources.sh also keeps and looks for the pinned archives (a download host that is down,
@@ -273,6 +287,10 @@ if want rebrand; then
   # Our source changes to PCBJam, KiCad and wxWidgets (the agent's engine operations, the light
   # chrome, ...): plain patches, each checked before it is applied; one that does not apply stops
   # the build.
+  # kicad/0000-kicad-10.0.9.patch comes first: PCBJam's kicad (tag 10.0.7 + 168 PCBJam commits,
+  # f8ddacd) merged with KiCad's tag 10.0.9 (dbb37d9), conflicts resolved, as one diff of the
+  # merge against f8ddacd without qa/, demos/ and translation/ (not built: QA tests and i18n off);
+  # pcbjam/0010 adapts PCBJam's wasm layer to it. docs/is1-ecad.md, "KiCad 10.0.9".
   for target in pcbjam kicad wxwidgets; do
     dir=$SRC; [[ $target != pcbjam ]] && dir=$SRC/$target
     for patch in "$HERE/scripts/is1-ecad/patches/$target"/*.patch; do
@@ -296,7 +314,7 @@ if want rebrand; then
   # (patches/kicad/0001-is1-help-menu-about.patch).
   brand=$SRC/kicad/include/is1_ecad_brand.h
   [[ -f $brand ]] || die "no $brand (patches/kicad)"
-  sed -i "s/@IS1_ECAD_VERSION@/$VERSION/; s/@IS1_ECAD_PCBJAM_COMMIT@/${PCBJAM_COMMIT:0:7}/" "$brand"
+  sed -i "s/@IS1_ECAD_VERSION@/$VERSION/; s/@IS1_ECAD_PCBJAM_COMMIT@/${PCBJAM_COMMIT:0:7}/; s|@IS1_ECAD_SOURCE_URL@|$SOURCE_URL|g" "$brand"
   ! grep -q '@IS1_ECAD_' "$brand" || die "markers left in $brand"
   # KiCad's own campaigns stay out of every frame's Help menu (EDA_BASE_FRAME::AddStandardHelpMenu,
   # which every frame uses) and out of the About dialog.
@@ -420,7 +438,7 @@ if want web; then
     -e VITE_MODELS_SOURCE="$([[ $MODELS == off ]] && echo off || echo cdn)" -e VITE_MODELS_MANIFEST_URL="$MODELS_MANIFEST" -e VITE_SIM_LIBRARY_URL="$([[ $SIM_LIBRARY == off ]] || echo "$BASE/sim-library")" \
     -e VITE_PLUGIN_POC=0 -e VITE_PLUGIN_UI_ORIGIN= -e VITE_ALLOW_USER_OVERRIDE= \
     -e VITE_PLAUSIBLE_SRC= -e VITE_ERRORS_DSN= -e VITE_ERRORS_ENV=production \
-    -e VITE_APP_URL= -e VITE_PRODUCT_URL= -e VITE_LANDING_URL= -e VITE_DOCS_URL= -e VITE_REPO_URL="$BASE/source.tar.gz" \
+    -e VITE_APP_URL= -e VITE_PRODUCT_URL= -e VITE_LANDING_URL= -e VITE_DOCS_URL= -e VITE_REPO_URL="$SOURCE_URL" \
     -e VITE_BRAND_BASE="$BASE/brand" -e VITE_PAGE_TITLE="iS1 ECAD Editor" \
     -e VITE_PAGE_DESCRIPTION="iS1 ECAD Editor: KiCad in the browser, part of iS1 PDM." -e VITE_PAGE_URL= \
     -e VITE_APP_TAG="$VERSION" -e VITE_GIT_SHA="$PCBJAM_COMMIT"
@@ -452,14 +470,53 @@ if want libs && [[ $LIB_TAG != off ]]; then
   # Stored brotli (Content-Encoding: br, which the server sends as _uploads.json says): ~15 MB
   # for every symbol and footprint library instead of ~530 MB raw. Each script skips a tag that
   # is already published (immutable: the browsers keep what they fetched for a year).
+  # Where the libraries come from (ECAD_LIB_SOURCE): "image", the default when
+  # scripts/is1-ecad/kicad-libs/<tag>.json pins one, unpacks KiCad's own Docker image (pinned by
+  # digest) into the repositories' layout and checks every file against the pin (git blob ids, as
+  # the tag's trees); "git" clones the tag from gitlab.com, whose robots.txt disallows automated
+  # clones: only for a tag without a pin, run by a person. Both leave
+  # $BUILD_DIR/cache/kicad-libs/<tag>/kicad-{symbols,footprints,packages3D}.
+  LIB_PIN=$HERE/scripts/is1-ecad/kicad-libs/$LIB_TAG.json
+  LIB_SOURCE=${ECAD_LIB_SOURCE:-$([[ -f $LIB_PIN ]] && echo image || echo git)}
+  LIB_DIR=$BUILD_DIR/cache/kicad-libs/$LIB_TAG
+  if [[ $LIB_SOURCE == image ]]; then
+    [[ -f $LIB_PIN ]] || die "ECAD_LIB_SOURCE=image: no pin $LIB_PIN"
+    LIB_IMAGE=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["image"])' "$LIB_PIN")
+    if [[ ! -f $LIB_DIR/.is1-image ]]; then
+      [[ ! -e $LIB_DIR ]] || die "$LIB_DIR is there but not from $LIB_IMAGE (a git clone?): move it away"
+      echo "  libraries from $LIB_IMAGE"
+      had_image=$(docker image inspect "$LIB_IMAGE" >/dev/null 2>&1 && echo 1 || true)
+      docker pull -q "$LIB_IMAGE" >/dev/null
+      raw=$(mktemp -d "$BUILD_DIR/cache/kicad-libs/raw.XXXXXX")
+      cid=$(docker create "$LIB_IMAGE")
+      for d in symbols footprints 3dmodels; do docker cp -q "$cid:/usr/share/kicad/$d" "$raw/$d"; done
+      docker rm "$cid" >/dev/null
+      [[ -n $had_image ]] || docker rmi "$LIB_IMAGE" >/dev/null || true
+      python3 -I "$HERE/scripts/is1-ecad/kicad-libs-image.py" unpack "$raw" "$LIB_DIR.tmp" "$HERE/scripts/is1-ecad/kicad-libs/LICENSE.md"
+      rm -rf "$raw"
+      python3 -I "$HERE/scripts/is1-ecad/kicad-libs-image.py" verify "$LIB_DIR.tmp" "$LIB_PIN" || { rm -rf "$LIB_DIR.tmp"; die "the image's libraries are not tag $LIB_TAG"; }
+      echo "$LIB_IMAGE" >"$LIB_DIR.tmp/.is1-image"
+      mv "$LIB_DIR.tmp" "$LIB_DIR"
+    else
+      [[ $(cat "$LIB_DIR/.is1-image") == "$LIB_IMAGE" ]] || die "$LIB_DIR is from $(cat "$LIB_DIR/.is1-image"), the pin says $LIB_IMAGE: move it away"
+      python3 -I "$HERE/scripts/is1-ecad/kicad-libs-image.py" verify "$LIB_DIR" "$LIB_PIN" || die "$LIB_DIR changed since it was unpacked: move it away"
+    fi
+    LIB_ARGS="--symbols-src /cache/kicad-libs/$LIB_TAG/kicad-symbols --footprints-src /cache/kicad-libs/$LIB_TAG/kicad-footprints"
+    MODEL_ARGS="--models-src /cache/kicad-libs/$LIB_TAG/kicad-packages3D"
+  else
+    [[ $LIB_SOURCE == git ]] || die "ECAD_LIB_SOURCE: image or git, not $LIB_SOURCE"
+    echo "  libraries cloned from gitlab.com at $LIB_TAG (no pin for this tag; see kicad.json)"
+    LIB_ARGS="--clone /cache/kicad-libs/$LIB_TAG"
+    MODEL_ARGS="--clone /cache/kicad-libs/$LIB_TAG"
+  fi
   node_run "cd /src/web/backend && corepack pnpm exec tsx /src/scripts/deploy/publish-libs.ts \
-      --lib-tag '$LIB_TAG' --clone /cache/kicad-libs/$LIB_TAG --driver local --out /libs-out --compress br" \
+      --lib-tag '$LIB_TAG' $LIB_ARGS --driver local --out /libs-out --compress br" \
     -v "$LIB_OUT:/libs-out"
   [[ -f $LIB_OUT/libs/kicad/$LIB_TAG/manifest.json ]] || die "no library manifest"
   if [[ $MODELS == on ]]; then
     # kicad-packages3D at the same tag (STEP only since KiCad 10: ~7,200 files, 3.4 GB raw).
     node_run "cd /src/web/backend && corepack pnpm exec tsx /src/scripts/deploy/publish-models.ts \
-        --model-tag '$LIB_TAG' --clone /cache/kicad-libs/$LIB_TAG --driver local --out /libs-out --compress br" \
+        --model-tag '$LIB_TAG' $MODEL_ARGS --driver local --out /libs-out --compress br" \
       -v "$LIB_OUT:/libs-out"
     [[ -f $LIB_OUT/libs/kicad-models/$LIB_TAG/manifest.json ]] || die "no 3D model manifest"
   fi
@@ -499,6 +556,15 @@ if want assemble; then
   for app in ${APPS//,/ }; do
     [[ -f $OUT.tmp/wasm/$WASM_VER/$app.js && -f $OUT.tmp/wasm/$WASM_VER/$app.wasm ]] || die "no $app.js/.wasm in $SRC/output"
   done
+  # KiCad's About dialog, Copy Version Info and the agent's reports name the version compiled into
+  # the wasm (include/is1_ecad_brand.h, step rebrand), not this script's: a web-only build after a
+  # version bump showed the older one (is1.25 in the is1.26 and is1.27 builds). The wasm must carry
+  # this build's version unless ECAD_ALLOW_OLD_WASM=1 (then BUILD-INFO.txt says which it has).
+  WASM_KICAD_VERSION=$(grep -aoE "${PCBJAM_VERSION//./\\.}-is1\.[0-9]+" "$OUT.tmp/wasm/$WASM_VER/kicad_editor.wasm" 2>/dev/null | sort -u | head -1 || true)
+  if [[ ,$APPS, == *,kicad_editor,* && $WASM_KICAD_VERSION != "$VERSION" ]]; then
+    [[ -n ${ECAD_ALLOW_OLD_WASM:-} ]] || die "the wasm was compiled as ${WASM_KICAD_VERSION:-an unknown version}, this build is $VERSION: KiCad's About would show the wrong version (run the rebrand and wasm steps, or ECAD_ALLOW_OLD_WASM=1)"
+    echo "assemble: the wasm says ${WASM_KICAD_VERSION:-?} (ECAD_ALLOW_OLD_WASM): KiCad's About shows that, not $VERSION" >&2
+  fi
   # The simulation library live simulation reads (VITE_SIM_LIBRARY_URL): a folder given in
   # ECAD_SIM_LIBRARY, or an empty one (no library parts: KiCad's own SPICE models run).
   if [[ $SIM_LIBRARY == empty ]]; then
@@ -526,7 +592,8 @@ if want assemble; then
     [[ $MODELS == off ]] || models_part=", 3D models: <a href=\"licenses/kicad-packages3D-LICENSE.md\">licence</a>"
     libs_line="<p>KiCad libraries $LIB_TAG © KiCad contributors, CC-BY-SA 4.0 (with the KiCad libraries exception; designs made with them are not bound by it): symbols <a href=\"licenses/kicad-symbols-LICENSE.md\">licence</a>, footprints <a href=\"licenses/kicad-footprints-LICENSE.md\">licence</a>$models_part.</p>"
   fi
-  sed -i "s|<!--IS1-ECAD-LIBRARIES-->|$libs_line|" "$OUT.tmp/legal.html"
+  sed -i "s|<!--IS1-ECAD-LIBRARIES-->|$libs_line|; s|@IS1_ECAD_SOURCE_URL@|$SOURCE_URL|g; s|@IS1_ECAD_RELEASE_URL@|$SOURCE_REPO_URL/releases/tag/$SOURCE_TAG|g" "$OUT.tmp/legal.html"
+  ! grep -q '@IS1_ECAD_' "$OUT.tmp/legal.html" || die "markers left in legal.html"
   # Licences and notices, as the sources carry them.
   mkdir -p "$OUT.tmp/licenses"
   cp "$SRC/LICENSE" "$OUT.tmp/licenses/LICENSE-pcbjam.txt"
@@ -561,6 +628,8 @@ kicad-models=$MODELS
 base=$BASE/
 api=/api/v1/ecad
 wasm=$BASE/wasm/$WASM_VER/
+wasm-kicad-version=${WASM_KICAD_VERSION:-?}
+source=$SOURCE_URL
 built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 EOF
   { cat "$HERE/scripts/is1-ecad/CHANGES-IS1-ECAD.md"

@@ -1,4 +1,4 @@
-# iS1 ECAD Editor 0.4.5-is1.29: complete corresponding source
+# iS1 ECAD Editor 0.4.5-is1.30: complete corresponding source
 
 - `pcbjam/`: PCBJam ad61129194b6ab81250d13692797ca4657729373 with every submodule at the commit it pins
   (is1-ecad/BUILD-INFO.txt), exactly as committed, before iS1's changes.

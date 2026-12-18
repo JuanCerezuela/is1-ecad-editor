@@ -873,6 +873,16 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     run: async (a) => { need("eeschema", "Sheet pins"); const r = await engine("eeschema", "add_sheet_pins", given({ sheet: str(a.sheet), pins: Array.isArray(a.pins) ? a.pins : undefined, labels: bool(a.labels) })); delete r.status; return r; },
   },
   {
+    name: "ecad_relink_symbols", effect: "change",
+    description: "Schematic: switch the library link of placed symbols (refs: every unit on every sheet) to another library symbol (lib_id), as KiCad's Change Symbol with its default options: the symbol's graphics, pins and library id come from the new one; references, values, field texts, positions and attributes stay; fields only the new symbol has are added. A symbol whose unit the new one lacks is skipped (said in skipped). A reference not annotated yet ('R?', which every unannotated resistor has) is refused: annotate first. Use it after saving a modified copy of a symbol (library_save, or the user's Save Symbol As) so the schematic uses that copy. One undo step; then ecad_update_pcb if footprints or pins changed.",
+    input_schema: obj({ refs: S.strs("References to relink, e.g. [\"U1\", \"U2\"]"), lib_id: S.str("The new link, LIBRARY:SYMBOL, e.g. \"MyProject:LM358_alt\"") }, ["refs", "lib_id"]),
+    run: async (a) => {
+      need("eeschema", "Relinking symbols");
+      const r = await engine("eeschema", "relink_symbols", given({ refs: strs(a.refs), lib_id: str(a.lib_id) }));
+      delete r.status; return r;
+    },
+  },
+  {
     name: "ecad_project_libraries", effect: "read",
     description: "The project's own symbol (schematic editor) or footprint (board editor) libraries: the project library table's rows, which are writable (files in the project folder). KiCad's bundled libraries are searched with search_library.",
     input_schema: obj({ kind: { type: "string", enum: ["symbol", "footprint"] } }, ["kind"]),

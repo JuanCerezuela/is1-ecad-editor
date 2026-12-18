@@ -1,0 +1,31 @@
+diff --git a/pcbnew/dialogs/panel_pcbnew_color_settings.cpp b/pcbnew/dialogs/panel_pcbnew_color_settings.cpp
+index 90e3b72c..46a75ffa 100644
+--- a/pcbnew/dialogs/panel_pcbnew_color_settings.cpp
++++ b/pcbnew/dialogs/panel_pcbnew_color_settings.cpp
+@@ -746,6 +746,9 @@ bool PANEL_PCBNEW_COLOR_SETTINGS::TransferDataFromWindow()
+ 
+ bool PANEL_PCBNEW_COLOR_SETTINGS::TransferDataToWindow()
+ {
++    // is1: shown (the page may have been built hidden): the rows of the layer list placed.
++    m_colorsListWindow->FitInside();
++    m_colorsListWindow->Layout();
+     zoomFitPreview();
+     return true;
+ }
+@@ -785,6 +788,16 @@ void PANEL_PCBNEW_COLOR_SETTINGS::createSwatches()
+ 
+     createPreviewItems();
+     Layout();
++
++    // is1: the layer list laid out here, as PANEL_EESCHEMA_COLOR_SETTINGS does: in the browser
++    // no size event reached the list after its rows were added (its size didn't change), so
++    // every row stayed at the top left and the list showed nothing.
++    m_colorsListWindow->SetMinSize( wxSize( std::max( m_colorsGridSizer->GetMinSize().x + 20, 240 ), 240 ) );
++    m_colorsGridSizer->Layout();
++    m_colorsListWindow->FitInside();
++    m_colorsListWindow->Layout();
++    m_colorsMainSizer->Layout();
++
+     updatePreview();
+     zoomFitPreview();
+ }

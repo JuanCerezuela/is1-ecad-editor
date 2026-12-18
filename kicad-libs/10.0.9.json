@@ -1,0 +1,11 @@
+{
+  "tag": "10.0.9",
+  "image": "docker.io/kicad/kicad:10.0.9-full@sha256:75ea7f8653b64b81df7c48a551b75fc5cc7bb5b477ebd3d7a5eff981763c9178",
+  "verified": "2026-12-17: the unpacked image compared file by file (git blob ids) with the trees of tag 10.0.9 of kicad-symbols, kicad-footprints and kicad-packages3D: all 22,937 symbol, 15,472 footprint and 7,258 3D model files identical. One file name differs: the tag stores Interface_USB's TUSB564 symbol as tusb564.kicad_sym, the unpacked image names it after the symbol (TUSB564.kicad_sym), which is the name a schematic looks it up by.",
+  "license_blob": "314afa8a91e3273f3e90203b8382315bbb40bbfb",
+  "contents": {
+    "symbols": { "files": 22937, "sha256": "a17b97ba045a0f9807b59bd1ad779ee392d767436c9647e6a786823437684cd1" },
+    "footprints": { "files": 15472, "sha256": "f165cbad3dd42645c19ffe671ba9d9ed132e56ac32a5c4bf6cf148a184776c1d" },
+    "packages3D": { "files": 7258, "sha256": "bf2f1453bf4986b8957e0ee47a294aeb2c67ee8f0915bef1ab76c707b69542ef" }
+  }
+}

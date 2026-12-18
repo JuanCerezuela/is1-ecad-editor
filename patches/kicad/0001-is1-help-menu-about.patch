@@ -4,11 +4,11 @@ iS1 ECAD Editor, its version and maker, "Based on KiCad <version>", the source c
 GPL and the licences of the bundled libraries; KiCad's credits kept (tab "KiCad credits", with
 kicad.org); no Donate button or KiCad web/forum/bug-tracker links. Copy Version Info and the
 Version tab start with the product and the KiCad base; the hotkey lists leave Donate and Get
-Involved out. The build fills in @IS1_ECAD_VERSION@ and
-@IS1_ECAD_PCBJAM_COMMIT@ in include/is1_ecad_brand.h.
+Involved out. The build fills in @IS1_ECAD_VERSION@,
+@IS1_ECAD_PCBJAM_COMMIT@ and @IS1_ECAD_SOURCE_URL@ in include/is1_ecad_brand.h.
 
 diff --git a/common/build_version.cpp b/common/build_version.cpp
-index e722c1a..a30f950 100644
+index e722c1a2..a8c9b5f8 100644
 --- a/common/build_version.cpp
 +++ b/common/build_version.cpp
 @@ -29,6 +29,7 @@
@@ -19,21 +19,24 @@ index e722c1a..a30f950 100644
  
  #include <tuple>
  #include <mutex>
-@@ -173,6 +174,12 @@ wxString GetVersionInfoData( const wxString& aTitle, bool aHtml, bool aBrief )
+@@ -173,6 +174,15 @@ wxString GetVersionInfoData( const wxString& aTitle, bool aHtml, bool aBrief )
  #endif
              << " build";
  
 +    // iS1 ECAD Editor: the product and its maker first, then what it is based on.
 +    aMsg << IS1_ECAD_PRODUCT << " " << IS1_ECAD_VERSION << " by " << IS1_ECAD_VENDOR << eol;
-+    aMsg << "Based on KiCad " << GetBuildVersion() << " (PCBJam " << IS1_ECAD_PCBJAM_COMMIT
-+         << "), (c) the KiCad developers, GPL-3.0-or-later" << eol;
-+    aMsg << "Source: " << IS1_ECAD_SOURCE_PATH << eol << eol;
++    aMsg << "Based on KiCad " << GetBuildVersion() << " (PCBJam " << IS1_ECAD_PCBJAM_COMMIT << ")" << eol;
++    // the copyright notice Juan approved (2026-12-18), the same as on the legal page
++    aMsg << wxString( L"iS1 ECAD Editor \u00a9 2026 iSolution. Modifications and browser integration. "
++                      L"Based on KiCad \u00a9 KiCad developers and PCBJam \u00a9 its authors. Free software "
++                      L"under the GNU GPL v3 or later, with NO WARRANTY. Source code: " )
++         << IS1_ECAD_SOURCE_PATH << eol << eol;
 +
      aMsg << "Application: " << aTitle;
      aMsg << " " << wxGetCpuArchitectureName() << " on " << wxGetNativeCpuArchitectureName();
  
 diff --git a/common/dialog_about/AboutDialog_main.cpp b/common/dialog_about/AboutDialog_main.cpp
-index ec1e8f0..4953e7f 100644
+index ec1e8f01..559df048 100644
 --- a/common/dialog_about/AboutDialog_main.cpp
 +++ b/common/dialog_about/AboutDialog_main.cpp
 @@ -35,6 +35,7 @@
@@ -53,7 +56,7 @@ index ec1e8f0..4953e7f 100644
  
      /* KiCad build version */
      wxString version;
-@@ -103,68 +104,26 @@ static void buildKicadAboutBanner( EDA_BASE_FRAME* aParent, ABOUT_APP_INFO& aInf
+@@ -103,68 +104,30 @@ static void buildKicadAboutBanner( EDA_BASE_FRAME* aParent, ABOUT_APP_INFO& aInf
  
      aInfo.SetLibVersion( libVersion );
  
@@ -72,7 +75,19 @@ index ec1e8f0..4953e7f 100644
 -    description << wxT( "<p>" )
 -                << _( "The KiCad EDA Suite is a set of open source applications for the "
 -                      "creation of electronic schematics and printed circuit boards." )
--                << wxT( "</p>" );
++    description << wxT( "<p><b><u>" ) << wxString( IS1_ECAD_PRODUCT ) << wxT( "</u></b></p>" );
++    description << wxT( "<p>" ) << wxString( IS1_ECAD_PRODUCT ) << wxT( " " ) << wxString( IS1_ECAD_VERSION )
++                << wxT( " by " ) << wxString( IS1_ECAD_VENDOR )
++                << wxT( ", the electronics editor of iS1 PDM: schematics and printed circuit "
++                        "boards in the browser.</p>" );
++    description << wxT( "<p>It is a modified version of KiCad " ) << GetBuildVersion()
++                << wxT( " (by way of PCBJam " ) << wxString( IS1_ECAD_PCBJAM_COMMIT ) << wxT( ").</p>" );
++    // the copyright notice Juan approved (2026-12-18), the same as on the legal page
++    description << wxString( L"<p>iS1 ECAD Editor \u00a9 2026 iSolution. Modifications and browser integration. "
++                             L"Based on KiCad \u00a9 KiCad developers and PCBJam \u00a9 its authors. Free "
++                             L"software under the GNU GPL v3 or later, with NO WARRANTY. Source code: " )
++                << HtmlHyperlink( wxString( IS1_ECAD_SOURCE_URL ), wxString( IS1_ECAD_SOURCE_PATH ) )
+                 << wxT( "</p>" );
 -
 -    description << wxT( "</p>" );
 -
@@ -82,15 +97,6 @@ index ec1e8f0..4953e7f 100644
 -                << wxT( "</u></b>" ); // bold & underlined font for caption
 -
 -    // bullet-ed list with some http links
-+    description << wxT( "<p><b><u>" ) << wxString( IS1_ECAD_PRODUCT ) << wxT( "</u></b></p>" );
-+    description << wxT( "<p>" ) << wxString( IS1_ECAD_PRODUCT ) << wxT( " " ) << wxString( IS1_ECAD_VERSION )
-+                << wxT( " by " ) << wxString( IS1_ECAD_VENDOR )
-+                << wxT( ", the electronics editor of iS1 PDM: schematics and printed circuit "
-+                        "boards in the browser.</p>" );
-+    description << wxT( "<p>It is a modified version of KiCad " ) << GetBuildVersion()
-+                << wxT( " (by way of PCBJam " ) << wxString( IS1_ECAD_PCBJAM_COMMIT )
-+                << wxString( L"), \u00a9 the KiCad developers, and is distributed under the same "
-+                             L"licence, the GNU GPL version 3 or later, with no warranty.</p>" );
      description << wxT( "<ul>" );
 -    description << wxT( "<li>" )
 -                << _( "The official KiCad website - " )
@@ -100,7 +106,7 @@ index ec1e8f0..4953e7f 100644
 -                << _( "Developer website - " )
 -                << HtmlHyperlink( wxS( "https://go.kicad.org/dev" ) )
 +    description << wxT( "<li>" ) << HtmlHyperlink( wxString( IS1_ECAD_SOURCE_URL ), wxT( "Source code" ) )
-+                << wxT( " (the complete corresponding source of this build)</li>" );
++                << wxT( " (this version's tag on GitHub; its release has source.tar.gz, the complete corresponding source of this build)</li>" );
 +    description << wxT( "<li>" ) << HtmlHyperlink( wxString( IS1_ECAD_LEGAL_URL ), wxT( "About and licences" ) )
                  << wxT( "</li>" );
 -
@@ -138,7 +144,7 @@ index ec1e8f0..4953e7f 100644
  
      aInfo.SetDescription( description );
  
-@@ -174,9 +133,16 @@ static void buildKicadAboutBanner( EDA_BASE_FRAME* aParent, ABOUT_APP_INFO& aInf
+@@ -174,9 +137,16 @@ static void buildKicadAboutBanner( EDA_BASE_FRAME* aParent, ABOUT_APP_INFO& aInf
      license
          << wxT( "<div align='center'>" )
          << HtmlNewline( 4 )
@@ -158,7 +164,7 @@ index ec1e8f0..4953e7f 100644
  
      aInfo.SetLicense( license );
 diff --git a/common/dialog_about/dialog_about.cpp b/common/dialog_about/dialog_about.cpp
-index f14f007..c9f8707 100644
+index f14f0074..c9f87076 100644
 --- a/common/dialog_about/dialog_about.cpp
 +++ b/common/dialog_about/dialog_about.cpp
 @@ -47,6 +47,7 @@
@@ -239,7 +245,7 @@ index f14f007..c9f8707 100644
  {
      if( TOOL_MANAGER* mgr = static_cast<EDA_BASE_FRAME*>( GetParent() )->GetToolManager() )
 diff --git a/common/dialog_about/dialog_about.h b/common/dialog_about/dialog_about.h
-index 64a68f3..58a197a 100644
+index 64a68f3b..58a197a9 100644
 --- a/common/dialog_about/dialog_about.h
 +++ b/common/dialog_about/dialog_about.h
 @@ -66,12 +66,12 @@ private:
@@ -258,7 +264,7 @@ index 64a68f3..58a197a 100644
                                   IMAGES aIconIndex, const wxString& aHtmlMessage,
                                   bool aSelection = false );
 diff --git a/common/dialog_about/dialog_about_base.cpp b/common/dialog_about/dialog_about_base.cpp
-index 190bd32..a2fbd67 100644
+index 190bd32b..a2fbd67d 100644
 --- a/common/dialog_about/dialog_about_base.cpp
 +++ b/common/dialog_about/dialog_about_base.cpp
 @@ -52,19 +52,15 @@ DIALOG_ABOUT_BASE::DIALOG_ABOUT_BASE( wxWindow* parent, wxWindowID id, const wxS
@@ -300,7 +306,7 @@ index 190bd32..a2fbd67 100644
  
  }
 diff --git a/common/dialog_about/dialog_about_base.h b/common/dialog_about/dialog_about_base.h
-index 193994c..70d3a5a 100644
+index 193994cd..70d3a5a1 100644
 --- a/common/dialog_about/dialog_about_base.h
 +++ b/common/dialog_about/dialog_about_base.h
 @@ -41,14 +41,12 @@ class DIALOG_ABOUT_BASE : public wxDialog
@@ -319,10 +325,10 @@ index 193994c..70d3a5a 100644
  
  
 diff --git a/common/eda_base_frame.cpp b/common/eda_base_frame.cpp
-index 27e8f05..518f89c 100644
+index 8afc6ffa..60bd47da 100644
 --- a/common/eda_base_frame.cpp
 +++ b/common/eda_base_frame.cpp
-@@ -920,8 +920,8 @@ void EDA_BASE_FRAME::AddStandardHelpMenu( wxMenuBar* aMenuBar )
+@@ -923,8 +923,8 @@ void EDA_BASE_FRAME::AddStandardHelpMenu( wxMenuBar* aMenuBar )
      helpMenu->Add( ACTIONS::help );
      helpMenu->Add( ACTIONS::gettingStarted );
      helpMenu->Add( ACTIONS::listHotKeys );
@@ -334,7 +340,7 @@ index 27e8f05..518f89c 100644
  
      helpMenu->AppendSeparator();
 diff --git a/common/hotkey_store.cpp b/common/hotkey_store.cpp
-index 932a82c..52d7b5e 100644
+index 932a82cd..52d7b5e9 100644
 --- a/common/hotkey_store.cpp
 +++ b/common/hotkey_store.cpp
 @@ -105,6 +105,13 @@ void HOTKEY_STORE::Init( std::vector<TOOL_ACTION*> aActionsList, bool aIncludeRe
@@ -352,7 +358,7 @@ index 932a82c..52d7b5e 100644
          {
              if( action->GetName() == "pcbnew.Control.zoneDisplayOutlines"
 diff --git a/common/tool/actions.cpp b/common/tool/actions.cpp
-index f050b34..57fb655 100644
+index f050b341..57fb6557 100644
 --- a/common/tool/actions.cpp
 +++ b/common/tool/actions.cpp
 @@ -1408,7 +1408,7 @@ TOOL_ACTION ACTIONS::help( TOOL_ACTION_ARGS()
@@ -374,7 +380,7 @@ index f050b34..57fb655 100644
  
  TOOL_ACTION ACTIONS::ddAddLibrary( TOOL_ACTION_ARGS()
 diff --git a/common/tool/common_control.cpp b/common/tool/common_control.cpp
-index 5cdd4cd..93a1f48 100644
+index 5cdd4cdb..93a1f489 100644
 --- a/common/tool/common_control.cpp
 +++ b/common/tool/common_control.cpp
 @@ -51,6 +51,8 @@
@@ -412,10 +418,10 @@ index 5cdd4cd..93a1f48 100644
  
 diff --git a/include/is1_ecad_brand.h b/include/is1_ecad_brand.h
 new file mode 100644
-index 0000000..65a2531
+index 00000000..65a25318
 --- /dev/null
 +++ b/include/is1_ecad_brand.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,27 @@
 +/*
 + * iS1 ECAD Editor (iSolution): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
 + * The product name and version the About dialog, "Copy Version Info" and the Version tab show.
@@ -429,11 +435,13 @@ index 0000000..65a2531
 +#define IS1_ECAD_VERSION "@IS1_ECAD_VERSION@"
 +#define IS1_ECAD_VENDOR "iSolution"
 +#define IS1_ECAD_PCBJAM_COMMIT "@IS1_ECAD_PCBJAM_COMMIT@"
-+// Same origin as the editor: the corresponding source, the About/Legal page, the licences.
-+// Links carry the "is1:" scheme (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a
-+// bare path); wx.js openUrl opens them on the editor's origin.
-+#define IS1_ECAD_SOURCE_PATH "/is1-ecad/source.tar.gz"
-+#define IS1_ECAD_SOURCE_URL "is1:/is1-ecad/source.tar.gz"
++// The source code: this version's tag in iS1 ECAD Editor's public repository
++// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
++#define IS1_ECAD_SOURCE_URL "@IS1_ECAD_SOURCE_URL@"
++#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
++// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
++// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens
++// them on the editor's origin.
 +#define IS1_ECAD_LEGAL_URL "is1:/is1-ecad/legal.html"
 +#define IS1_ECAD_LICENSES_URL "is1:/is1-ecad/licenses/"
 +#define IS1_ECAD_GPL_URL "is1:/is1-ecad/licenses/LICENSE-pcbjam.txt"

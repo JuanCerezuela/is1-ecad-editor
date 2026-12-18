@@ -1,0 +1,31 @@
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index aa62e22..1f14934 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -2434,4 +2434,26 @@
+     // suppress the browser menu except over editables (keep native paste).
+     if (!editable) ev.preventDefault();
+   });
++
++  // iS1: a click counts on a control only when it was also pressed there. A
++  // press that opens a dialog under the pointer (KiCad's label tools open
++  // theirs on the canvas' press) left its release over the new dialog, and
++  // the browser's click ticked the check box there ("Multiple label input").
++  // Window capture phase, before any control's own listener; keyboard and
++  // script clicks (detail 0, untrusted) pass, and so does a press on an
++  // element that has gone since (the control re-made under the pointer).
++  var wxPressTarget = null;
++  window.addEventListener('pointerdown', function (ev) {
++    wxPressTarget = ev.target;
++  }, true);
++  window.addEventListener('click', function (ev) {
++    if (!ev.isTrusted || !ev.detail) return;
++    var press = wxPressTarget;
++    wxPressTarget = null;
++    var t = ev.target;
++    var ctl = t && t.closest ? t.closest('.wx-dom-control') : null;
++    if (!ctl || !press || !press.isConnected || ctl.contains(press)) return;
++    ev.preventDefault();
++    ev.stopImmediatePropagation();
++  }, true);
+ })();

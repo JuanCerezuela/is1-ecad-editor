@@ -315,7 +315,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     already reached the browser's clipboard (text, navigator.clipboard.writeText, with a
     selection). Schematic File › Export › Drawing to Clipboard gave nothing: the wx port's
     clipboard took only text. With the next engine build a bitmap goes to the browser's clipboard as
-    image/png (`patches/wxwidgets/0006-is1-clipboard-image.patch`).
+    image/png (`patches/wxwidgets/0007-is1-clipboard-image.patch`).
 36. **KiCad's windows name the PDM's paths** (2026-12-18). File › Revert asked "Revert
     '/home/kicad/documents/kicad/10.0/projects/<slug>/probe.kicad_pcb' to last version saved?".
     KiCad's in-memory project folder in the texts of its windows now reads as the KiCad project's
@@ -331,3 +331,88 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     mutation again, so a text the pattern leaves alone (a file chooser's folder) was rewritten
     forever and the page hung: File › Open and New, Revert, Place Reference Images, Import Sheet.
     A text is now written only when it changes. `web/menu-fixes.ts` (unit: menu-fixes.test.ts).
+39. **Desktop menus** (2026-12-17). The menu bar's menus, their submenus and the context menus
+    look and work like a desktop tool's: 13 px text in compact rows, KiCad's menu icons and the
+    check / radio marks in a column of their own, the shortcuts (Undo Ctrl+Z, Copy Ctrl+C,
+    Find Ctrl+F…) right-aligned, chevrons for submenus, which open on hover beside their row;
+    a rounded highlight, muted disabled items, thin separators, a soft shadow; light and dark.
+    A menu stays inside the window and scrolls when it is taller (a phone). The keyboard moves
+    through them (arrows, Home/End, Enter/Space, Esc, Left/Right into and out of submenus and
+    across the menu bar, a letter to the next item starting with it). A menu bar menu shows its
+    check marks and disabled items as they are when it opens (they were never updated).
+    `patches/wxwidgets/0006-is1-desktop-menus.patch` (wx-dom.js, and the shortcuts and icons
+    in the menu data of `src/wasm/menu.cpp`: a build of the wasm).
+40. **KiCad 10.0.9** (2026-12-18). The engine was PCBJam's KiCad (tag 10.0.7 and 168 PCBJam
+    commits); KiCad's tag 10.0.9 is merged into it (`patches/kicad/0000-kicad-10.0.9.patch`, six
+    conflicts resolved as docs/is1-ecad.md "KiCad 10.0.9" lists; `patches/pcbjam/0010` adapts
+    PCBJam's wasm layer to 10.0.9's focus calls), and KiCad's libraries are 10.0.9 (taken from
+    KiCad's own Docker image, pinned: `kicad-libs/10.0.9.json`). File formats are unchanged:
+    files of desktop KiCad 10.0.9 open here and the reverse. One new KiCad text names KiCad (the
+    Allegro importer's user layers, not built here): classified as the file format.
+41. **The hotkey list needs no schematic or board editor** (2026-12-18). KiCad's Hotkey List
+    asked the schematic and board kifaces for their actions without checking that they exist; in
+    the PCB Calculator's program both are missing and the list froze and crashed the tab (item 28
+    hid the entry). It now skips a missing kiface, as it did for the Gerber viewer and the drawing
+    sheet editor (`patches/kicad/0010-is1-hotkey-list-without-editors.patch`). The page's
+    workaround (28) stays until this build has been verified.
+42. **KiCad's About shows the build's version** (2026-12-18). The version in KiCad's About
+    dialog, Copy Version Info and the agent's reports is compiled into the wasm; builds that
+    rebuilt only the web part after a version bump showed the older one (0.4.5-is1.25 in the
+    is1.26 and is1.27 builds). This build compiles the wasm again with its own version, and the
+    build now refuses to assemble a wasm of another version unless told to
+    (`ECAD_ALLOW_OLD_WASM=1`, written into BUILD-INFO.txt as `wasm-kicad-version`).
+43. **Save Symbol As can put the saved symbol on the schematic** (2026-12-18). The symbol
+    editor's Save Symbol As has "Use the saved symbol on the schematic (N placed)" when the
+    schematic editor is open and has placed symbols of the symbol being saved: the one the editor
+    was opened from (with its other units), or every symbol placed from that library symbol. They
+    switch to the saved copy's library link as Change Symbol does with its default options
+    (references, values, field texts, positions and attributes stay; fields only the new symbol
+    has are added; alternate pins it lacks are cleared); one undo step in the schematic. The
+    copy's library is saved first (the checkbox says so; any other unsaved change in that library
+    is saved with it) and the placed symbols are relinked only when that succeeded: a link to a
+    copy that is only in the symbol editor's unsaved buffer named a symbol the schematic's
+    libraries don't have (ERC "symbol not found" after reopening). If the save fails, nothing is
+    relinked and the info bar says so. The
+    agent's `ecad_relink_symbols` (`ecad_schematic relink_symbols`) does the same for given
+    references and a library symbol. `patches/kicad/0011-is1-save-symbol-as-relink.patch`
+    (`eeschema/is1_relink_symbols.h`), `patches/pcbjam/0011-is1-agent-relink-symbols.patch`
+    (engine operation `relink_symbols`, engine version 5), `web/agent-engine-tools.ts`.
+44. **PCB Preferences › Colors lists the layers** (2026-12-18). The page's list of layers was
+    empty (every row drawn at one point): the rows were added after the list was laid out and no
+    size event reached it in the browser. The list is laid out after its rows are made and when
+    the page is shown, as the schematic's Colors page does
+    (`patches/kicad/0012-is1-pcb-colors-layer-list.patch`).
+45. **A click counts on a dialog's control only when it was pressed there** (2026-12-18). A press
+    that opens a dialog under the pointer (KiCad's label tools open theirs on the canvas' press)
+    left its release over the new dialog, and the browser's click ticked the check box there
+    ("Multiple label input"). A click whose press was elsewhere now changes nothing in a control;
+    keyboard clicks are unaffected (`patches/wxwidgets/0010-is1-click-pressed-on-the-control.patch`).
+46. **The About window's copyright notice** (2026-12-18). Copy Version Info / the Version tab and
+    the About tab say, after the version and the KiCad base (PCBJam commit): "iS1 ECAD Editor ©
+    2026 iSolution. Modifications and browser integration. Based on KiCad © KiCad developers and
+    PCBJam © its authors. Free software under the GNU GPL v3 or later, with NO WARRANTY. Source
+    code: https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>", the same as the
+    legal page (`patches/kicad/0001-is1-help-menu-about.patch`, legal.html). The link is this
+    version's tag in iS1 ECAD Editor's public repository (filled in by the build from
+    IS1_REVISION; also the editor's repository link, VITE_REPO_URL, and `source=` in
+    BUILD-INFO.txt); source.tar.gz, the complete corresponding source of the build, is still made,
+    served beside the editor and attached to that tag's GitHub release.
+47. **Open Recent with the Desktop menus** (2026-12-18). The PDM's Open Recent rows (31) are laid
+    out like the Desktop menus' own rows (39): icon column, label, same height
+    (`web/menu-fixes.ts`). The file chooser freeze is fixed as 38 says.
+48. **The demo jail** (2026-12-18). iS1 PDM lets demo visitors (people without an account) open a
+    demo project's design, with nothing to take away: the PDM puts its jail script first into the
+    editor's page (it refuses downloads, blob windows, print, the save pickers and the clipboard,
+    and sets `window.is1Policy = { exports: false, saves: false, demo: true }`). With that policy the
+    host bridge refuses "download" with "Export isn't available in the demo", publishes no agent
+    tool that returns a file's content or makes files (the outputs group, items and sheets as
+    KiCad text, the project's library items, the Specctra DSN), refuses calls to them and drops
+    files from results (`src/lib/is1-demo-lock.ts`). Without the policy nothing changes.
+49. **No Donate or Get Involved in the command palette** (2026-12-18). The Help menu has had
+    neither since item 11 (`patches/kicad/0001`), but the PDM's Ctrl+K palette took KiCad's action
+    table as it is: they are left out of the table (`kicad-actions.py`, `ecadKicadActions.ts`) and
+    never listed, from a menu row or as a shortcut (`web/src/pages/ecadPalette.ts`).
+50. **Built from iSolution's fork of PCBJam** (2026-12-18). PCBJam is fetched from
+    github.com/JuanCerezuela/pcbjam (its main is PCBJam's commit ad61129, v0.4.5, unchanged); the
+    submodules (KiCad, wxWidgets, the shared packages) still come from PCBJam's repositories at
+    the commits it pins (`build-is1-ecad.sh` PCBJAM_REPO).

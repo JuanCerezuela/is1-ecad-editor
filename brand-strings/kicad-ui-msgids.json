@@ -1083,6 +1083,12 @@
   ]
  },
  {
+  "msgid": "The board uses more layers than the %d KiCad user layers. The layers that did not fit share '%s'.",
+  "refs": [
+   "pcbnew/pcb_io/allegro/allegro_builder.cpp"
+  ]
+ },
+ {
   "msgid": "Dimension found on an Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
   "refs": [
    "pcbnew/pcb_io/altium/altium_pcb.cpp",

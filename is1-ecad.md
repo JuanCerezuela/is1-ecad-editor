@@ -3,7 +3,9 @@
 iS1 ECAD Editor is the schematic and PCB editor iS1 PDM Web shows at `/is1-ecad/`. It is
 [PCBJam](https://github.com/PCBJam/pcbjam) (KiCad 10 compiled to WebAssembly, with a web editor
 around it; GPL-3.0-or-later), built from source at a pinned commit, renamed and stripped of
-PCBJam's hosted services. It is not PCBJam or KiCad and is not affiliated with their authors.
+PCBJam's hosted services. The engine is KiCad 10.0.9: PCBJam ad61129's kicad submodule (f8ddacd,
+KiCad's tag 10.0.7 plus 168 PCBJam commits) with KiCad 10.0.9 merged in by our patch (Updating
+PCBJam, "KiCad 10.0.9"); KiCad's libraries are a separate pin (`ECAD_LIB_TAG`, 10.0.9, Libraries). It is not PCBJam or KiCad and is not affiliated with their authors.
 
 ## Licence boundary
 
@@ -22,9 +24,13 @@ PCBJam's hosted services. It is not PCBJam or KiCad and is not affiliated with t
     under `/is1-ecad/licenses/`, and in `licenses/dependencies/` the licence files of the
     libraries compiled into the wasm (ngspice: modified BSD and the others its `COPYING` lists;
     OpenCASCADE, Cairo, FreeType, HarfBuzz, Boost, ...), taken from their source archives; KiCad's own About dialog is unchanged; the editor's version
-    badge links to an About/Legal page (`/is1-ecad/legal.html`) that says:
-    *"iS1 ECAD Editor is based on KiCad (kicad.org) and PCBJam, free software under the GNU GPL
-    v3 or later, with NO WARRANTY. Source code: /is1-ecad/source.tar.gz"* and, with the
+    badge links to an About/Legal page (`/is1-ecad/legal.html`) that says (as KiCad's About and
+    Copy Version Info do): *"iS1 ECAD Editor © 2026 iSolution. Modifications and browser
+    integration. Based on KiCad © KiCad developers and PCBJam © its authors. Free software under
+    the GNU GPL v3 or later, with NO WARRANTY. Source code:
+    https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>"* (from 0.4.5-is1.30: the
+    build fills in IS1_REVISION; the tag's GitHub release carries source.tar.gz, which is also
+    still served here) and, with the
     libraries served, *"KiCad libraries © KiCad contributors, CC-BY-SA 4.0"* with the
     exception and links to the three licences (symbols, footprints, 3D models): see Libraries.
 - Keep it that way: no PDM code in the editor's tree (changes go through
@@ -46,6 +52,11 @@ pinned commits and the environment it reads. It refuses to start with less than 
 alone; most of it goes to Docker's data root: PCBJam's build keeps its dependencies and KiCad's build tree
 in named volumes, removed at the end unless `ECAD_KEEP_VOLUMES=1`), caps the builder at 20 GB of
 memory and six compile jobs, and waits for an iS1 MCAD build to end (one heavy build at a time).
+A private build (another `BUILD_DIR` and `ECAD_OUT_ROOT`) names its own Docker build cache with
+`ECAD_COMPOSE_PROJECT` (default `is1-ecad-<commit12>`, the shared one). KiCad's About dialog shows
+the version compiled into the wasm: assemble refuses a wasm of another version than the build's
+(a web-only build after a bump of `IS1_REVISION`) unless `ECAD_ALLOW_OLD_WASM=1`; BUILD-INFO.txt
+says which (`wasm-kicad-version`).
 
 The result, `~/.cache/is1-ecad-release/<PCBJam commit>/`:
 
@@ -166,7 +177,7 @@ pic_programmer demo (headless Chromium, cold cache, requests reaching the server
 
 **What is bundled, what is served.**
 
-| What | Where | Size (10.0.5) | Loaded |
+| What | Where | Size (measured at 10.0.5) | Loaded |
 |---|---|---|---|
 | The editor (wasm, JS, images) | the editor's release, `ECAD_DIR` | ~1 GB | at open |
 | KiCad symbols (223 libraries) and footprints (155) | `ECAD_LIBRARY_DIR/libs/kicad/<tag>/`, at `/is1-ecad/libs/kicad/<tag>/` | ~420 MB raw, ~15 MB stored brotli | a library's bundle on its first use (chooser, editor, placed symbols), then IndexedDB |
@@ -182,6 +193,35 @@ release is a new tag next to it, so older editor builds keep theirs. Mount it re
 every PDM container of a host and set `ECAD_LIBRARY_DIR`; nothing is copied per company. The
 editor build pins the tag (`ECAD_LIB_TAG`, written into `VITE_LIBS_MANIFEST_URL` /
 `VITE_MODELS_MANIFEST_URL` and `BUILD-INFO.txt`).
+
+**Moving the tag** (10.0.5 → 10.0.9 on 2026-12-17: 77 symbol, 41 footprint and 9 3D-model
+commits; same file formats, symbols 20251024, footprints 20260206). A project never depends on
+the published libraries to open: a schematic carries a copy of every symbol it places
+(`lib_symbols`) and a board a copy of every footprint, so the editor draws, edits, checks and
+saves them as before. What a library change does show: a symbol or footprint renamed or removed
+in the new tag is "not found" when KiCad looks it up (the bridge answers `get` with no body,
+KiCad's normal not-found): ERC reports it as a library-link warning (`lib_symbol_issues`),
+Update Symbols from Library / Update Footprints from Library leave it unchanged and say so, and
+Change Symbol offers the new name. 10.0.5 → 10.0.9 renames Relay:G6K-2 → Omron_G6K-2,
+Relay:G6KU-2 → Omron_G6KU-2, Auxiliary_Items:MountingScrew → Mounting_Screw,
+Logic_Programmable:PAL20RS10 → PAL20RS10xNS, and removes Logic_LevelTranslator:TXB0102DCT
+(TXB0102DCU and TXB0102YZP remain); no footprint is removed. Browsers keep each tag's bundles
+under the tag, so nothing of 10.0.5 is mixed into a 10.0.9 session. Where the libraries come from (`ECAD_LIB_SOURCE`, step libs): for a tag
+with a pin, `scripts/is1-ecad/kicad-libs/<tag>.json`, from KiCad's own Docker image
+(`kicad/kicad:<tag>-full` on Docker Hub, pinned by digest): `kicad-libs-image.py` unpacks its
+`/usr/share/kicad/{symbols,footprints,3dmodels}` into the three repositories' layout (the
+symbols are packed one file per library in the image, by kicad-symbols' own
+`tools/kicad_lib_pack.py`; unpacking gives back the repository's files byte for byte) and checks
+every file's git blob id against the pin, which was made by comparing the image with the tag's
+trees (10.0.9: 22,937 symbols, 15,472 footprints, 7,258 3D models, all identical; the tag's
+`tusb564.kicad_sym` comes out as `TUSB564.kicad_sym`, the symbol's name). The libraries'
+LICENSE.md (the same file in all three repositories, unchanged since 10.0.5) is kept in
+`scripts/is1-ecad/kicad-libs/`. A tag without a pin falls back to a git clone from gitlab.com,
+whose robots.txt disallows automated clones: a person runs it (`kicad.json`,
+`manual_download_commands`). Either way the result is
+`$BUILD_DIR/cache/kicad-libs/<tag>/kicad-{symbols,footprints,packages3D}`. A new tag: pull the
+`-full` image, unpack it, compare it with the tag's trees once, write the pin
+(`kicad-libs-image.py pin <dest>`).
 
 **URLs and caching.** `/is1-ecad/libs/kicad/<tag>/{manifest.json, fp-index.json, sizes.json,
 <id>/manifest, <id>/bundle}`, `/is1-ecad/libs/kicad-models/<tag>/{manifest.json, <lib>/manifest}`,
@@ -304,6 +344,38 @@ rc14 on a heavily loaded machine: 0.04-0.1 s to the first paint (before: 2-4 s, 
   frame needs wx-dom (one canvas/DOM root per page), KiCad (raise/hide a player from the host) and
   the web shell (one tool, route, title, save and dirty tracking per page) to change: not done.
 
+## Demo visitors: the demo jail
+
+A demo visitor (no account, server/src/demoVisitor.ts) opens a demo project's KiCad design on
+/demo/:id/ecad. What reaches their browser stays in the editor (server/src/demoJail.ts,
+demoJailClient.ts, web/src/demoJail.ts):
+
+- The project's files come only with the page's grant (`POST /api/v1/demo/:id/grant`, 10 minutes,
+  bound to the visitor session, the project and the editor, renewed by the page), sent by the
+  frame as `X-IS1-Demo-Grant` on a page's fetch (Sec-Fetch-* same-origin/cors/empty, Referer
+  /is1-ecad/…). The address with the cookie only, or opened as a page, gives 403. Answers:
+  `private, no-store`, inline, CORP same-origin.
+- The server puts `/is1-ecad/is1-demo-jail.js` first into the editor's page for a visitor: it adds
+  the grant and refuses downloads (links with `download` or to blob:/data:, dispatched or clicked),
+  blob windows, the save and folder pickers, print and Ctrl+P, Ctrl+Shift+S, clipboard writes and
+  reads (KiCad pastes its own copy), copy/cut, and KiCad's Plot, Print, Export ›, Fabrication
+  Outputs ›, Save As, Save a Copy, Archive Project, BOM and Drawing to Clipboard menu entries
+  (greyed; English names, the exits above hold in every language). Each refusal says "Export isn't
+  available in the demo" in the frame and on the page. It sets `window.is1Policy = {exports:
+  false, saves: false, demo: true}`.
+- The frame is sandboxed (`allow-scripts allow-same-origin allow-forms allow-popups
+  allow-popups-to-escape-sandbox`: no downloads, no modals) and gets no clipboard permission.
+- Inside the editor (from the next web build, `is1-demo-lock.ts`, CHANGES-IS1-ECAD.md 48): with
+  that policy the host bridge refuses "download" and leaves out the agent tools that return a
+  file's content or make files. No engine (C++) change: KiCad's exports end in the page's
+  download, window and clipboard calls, which the jail refuses.
+- Saves are answered and discarded (nothing reaches the vault or the server's drafts).
+
+What remains: the files are in the visitor's browser while the editor shows them. Someone who
+opens the developer tools can still read the page's memory, or replay the frame's requests while
+the grant lives. The jail closes every way the product offers (downloads, exports, prints, the
+clipboard, plain file addresses, caches), not a determined person's own tools.
+
 ## Messages with the PDM page (postMessage)
 
 `src/lib/host-bridge.ts` (`scripts/is1-ecad/web/host-bridge.ts`), only when the editor is in a
@@ -376,7 +448,7 @@ The groups (action: effect → the operation it runs, described in the tables be
 |---|---|
 | `ecad_inspect` | summary, selection, find_components, component, net, list_nets, read_items, get_items, schematic_sheets, sheet_items, schematic_symbols, schematic_nets, zones, board_setup, board_stackup: all read |
 | `ecad_view` | select, highlight, zoom_to, switch_editor, open_drc, open_erc, open_calculator: all view |
-| `ecad_schematic` (schematic editor) | set_field, set_footprint, add_symbol, annotate, edit_items, new_sheet, add_sheet_pins: all change |
+| `ecad_schematic` (schematic editor) | set_field, set_footprint, add_symbol, annotate, edit_items, new_sheet, add_sheet_pins, relink_symbols: all change |
 | `ecad_board` (board editor, except place/update_pcb) | move_footprint, flip_footprint, change_footprint, add_footprint, fill_zones, edit_items, place, update_pcb, board_setup_change, set_layer_count, set_stackup, import_ses, autoroute: change; export_dsn: read |
 | `ecad_checks` | erc, drc, board_stats, net_lengths: all read |
 | `ecad_outputs` | export, export_file, export_plot, export_positions, export_fabrication, export_step, netlist, bom: all read |
@@ -684,7 +756,11 @@ markers, report = `ERC_REPORT::WriteJsonReport`, as `kicad-cli sch erc`), `sheet
 `netlist` {format: kicad|xml}, `bom` {fields, include_dnp}, `export` {kind: pdf|svg, all}
 (`SCH_PLOTTER`), `sim_directives`, `symbol_info` {lib_id}, `annotate` {scope, order, algorithm,
 start, reset} (`SCH_EDIT_FRAME::AnnotateSymbols`), `add_symbol` {lib_id, x, y, unit, rotation,
-mirror, ref, value, footprint, fields} (as `SCH_DRAWING_TOOLS::PlaceSymbol`, auto-numbered).
+mirror, ref, value, footprint, fields} (as `SCH_DRAWING_TOOLS::PlaceSymbol`, auto-numbered),
+`relink_symbols` {refs, lib_id} (patch 0011, engine version 5: the placed symbols of those references
+switch to another library symbol as Change Symbol does with its default options; KiCad's
+`eeschema/is1_relink_symbols.h`, which the symbol editor's Save Symbol As uses for its "Use the
+saved symbol on the schematic").
 
 The agent tools (`scripts/is1-ecad/web/agent-engine-tools.ts`, copied to
 `web/standalone/src/lib/agent-engine-tools.ts`; `agent-tools.ts` appends its `ENGINE_TOOLS` to
@@ -703,6 +779,7 @@ its list). E = needs the engine patch (wasm step); W = web code only:
 | `ecad_flip_footprint`, `ecad_change_footprint`, `ecad_add_footprint`, `ecad_fill_zones` | change | E | one undo step each |
 | `ecad_board_setup_change` | change | E | no undo (as Board Setup); the user confirms |
 | `ecad_annotate`, `ecad_add_symbol` | change | E | one undo step each |
+| `ecad_relink_symbols` | change | E | `refs`, `lib_id`: the placed symbols switch to that library symbol (fields, values and positions stay); skipped units and references not found are listed; one undo step |
 | `ecad_netlist`, `ecad_bom`, `ecad_export_plot`, `ecad_export_positions`, `ecad_export_fabrication` | read | E | files as attachments (16 MB at most) |
 | `ecad_export_step` | read | E | STEP (GLB, STL with patch 0003: `format`) by the page's OpenCASCADE worker: downloaded for the user, or with `deliver: "page"` (patch 0003) returned as an attachment for the PDM page to keep (ECAD 3D) |
 | `ecad_simulate` | read | W (+E for the drawn directives) | ngspice on KiCad's SPICE netlist (`kicadSimNetlist`, `ngspiceService`): several analyses per call (`analyses`: SPICE lines or {type, ...}, at most 8), none = every analysis directive drawn on the schematic (the Verify menu's call), refused with a sentence when there is none; one deck per analysis, run one after the other (`bg_run`, 10 min each); one result per analysis {analysis, line, ok, plots \| error}; vectors downsampled, cut per analysis to fit, every point as CSV; refused while KiCad's Simulator is running |
@@ -907,9 +984,38 @@ move, and run `python3 scripts/is1-ecad/rebrand.py <tree> --dry-run`: every targ
 that what it replaces is still there, and the list of what would remain shows new strings.
 
 TODO (layout, found by e2e/ecad-layout-sweep.e2e.ts; production 0.4.5-is1.24 has them too, the sweep
-lists them as KNOWN): the PCB Editor's Colors page in Preferences shows no list of layers (its rows are
-not laid out); in Board Setup and Schematic Setup the sweep counts rows scrolled out of view under
+lists them as KNOWN; the PCB Editor's Colors page and a click's release ticking a control in a
+dialog that opens under the pointer are fixed from 0.4.5-is1.30, CHANGES 44-45): in Board Setup and Schematic Setup the sweep counts rows scrolled out of view under
 "Import Settings from Another …" (the check should clip to the scrolled area); the column heads of
 Schematic Setup > Pin Conflicts Map overlap; Schematic Setup > Violation Severity asks to reload
 severities changed outside the dialog. Also: when KiCad's open waits on a message box the agent's
-tools should quote it; a click's release can tick a control in a dialog that opens under the pointer.
+tools should quote it.
+
+### KiCad 10.0.9
+
+PCBJam ad61129 pins KiCad 10.0.7 (+168 PCBJam commits, f8ddacd); no PCBJam release is on a
+later KiCad yet. `patches/kicad/0000-kicad-10.0.9.patch` is KiCad's tag 10.0.9 (dbb37d9) merged
+into f8ddacd: the diff of that merge against f8ddacd, without `qa/`, `demos/` and
+`translation/` (not built), applied before our other kicad patches. To redo it (when PCBJam
+moves, or for 10.0.10): fetch PCBJam's kicad mirror and KiCad's tag (GitHub
+`KiCad/kicad-source-mirror`; gitlab.com's robots.txt disallows automated `.git` fetches), `git
+merge` the tag into the pinned submodule commit, resolve, and write
+`git diff --binary --full-index <pin> HEAD -- . ':!qa' ':!demos' ':!translation'`.
+
+The six conflicts of 10.0.7+PCBJam → 10.0.9 and how they were resolved:
+
+| File | Resolution |
+|---|---|
+| `common/kiway_player.cpp` | PCBJam's modal-frame block (centre, dialog notice) kept; the focus goes through 10.0.9's `KIPLATFORM::UI::SetFocusWhenActive` |
+| `common/widgets/text_ctrl_eval.cpp` | 10.0.9's `GetFormula` / `RestoreFormula` (formulas remembered) kept; PCBJam's `DoSetValue` override now clears the remembered expression only for a value that is not the evaluator's own result, so a refilled control still forgets a stale expression and a formula still comes back for editing |
+| `eeschema/CMakeLists.txt` | both: 10.0.9's `sch_io_wire_detour.cpp` and PCBJam's `pcbjam_lib` plugin |
+| `eeschema/files-io.cpp` | 10.0.9's `saveSchematicFile( …, bool isSaveAs )` (Save Copy As leaves the project modified) with PCBJam's save hook unchanged: every successful save, Save As and Save Copy As included, still calls `kicadCollabOnSave` for the schematic and, for the root sheet, the project file |
+| `eeschema/tools/sch_actions.h` | `PLACE_SYMBOL_PARAMS`: 10.0.9's `m_PlaceAllUnits` third, PCBJam's placement hooks after it (the one PCBJam caller is updated by pcbjam/0010) |
+| `eeschema/widgets/panel_symbol_chooser.cpp` | PCBJam's early footprint-override reset kept; the footprint from 10.0.9's `GetFootprint()` (inherited by derived symbols) |
+
+`patches/pcbjam/0010-is1-kicad-10.0.9-wasm-layer.patch`: the wasm `kiplatform` stubs of 10.0.9's
+new `KIPLATFORM::UI` calls (`RunWhenActive` runs now, `SetFocusWhenActive` focuses now,
+`ActivateWithoutPresenting` false so the caller raises, `SupportsKeyState` true: 10.0.7's
+behaviour; `EnsureVisible`, gone from 10.0.9, removed), and the plugin placement call with the
+new `m_PlaceAllUnits` field. File formats are unchanged (boards 20260206, symbol libraries
+20251024): files saved by desktop 10.0.9 open here and the reverse.

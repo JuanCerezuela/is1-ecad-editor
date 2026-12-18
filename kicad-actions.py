@@ -37,6 +37,10 @@ for n in range(1, 13):
     KEYS[f"WXK_F{n}"] = f"F{n}"
 MODS = [("MD_CTRL", "Ctrl"), ("MD_ALT", "Alt"), ("MD_SHIFT", "Shift")]
 
+# KiCad's campaigns: not offered by iS1 ECAD Editor (patches/kicad/0001 takes them out of the Help
+# menu), so not in the palette's table either.
+EXCLUDED = {"common.SuiteControl.donate", "common.SuiteControl.getInvolved"}
+
 BLOCK = re.compile(r"TOOL_ACTION\s+[\w:]+\s*\(\s*TOOL_ACTION_ARGS\(\)(.*?)\)\s*;", re.S)
 
 
@@ -107,7 +111,7 @@ def actions(root: str):
             for m in BLOCK.finditer(text):
                 body = strip_mac(m.group(1))
                 name = string_of(body, "Name")
-                if not name:
+                if not name or name in EXCLUDED:
                     continue
                 label = string_of(body, "MenuText") or string_of(body, "FriendlyName")
                 if not label:

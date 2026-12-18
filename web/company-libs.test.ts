@@ -26,7 +26,7 @@ const official = {
   getAllItems: async () => [{ kind: "symbol", name: "R", body: new Uint8Array([1]) }],
   getFpIndex: async (arg?: string) => {
     const v = arg ? (JSON.parse(arg) as { v?: string }).v : undefined;
-    return v === "cdn:10.0.5" ? "=" : JSON.stringify({ schema: 2, tag: "10.0.5", v: "cdn:10.0.5", libs: { "footprint-R": [["R_0603", 2]] } });
+    return v === "cdn:10.0.9" ? "=" : JSON.stringify({ schema: 2, tag: "10.0.9", v: "cdn:10.0.9", libs: { "footprint-R": [["R_0603", 2]] } });
   },
   getLibIndex: async () => ({ kind: "symbol", token: "t", rows: [] }) as never,
   peekLibIndex: () => undefined,
@@ -74,14 +74,14 @@ test("the footprint index: the official one with the company's footprints, one v
   const { f } = fakeFetch({ [`GET ${B}`]: () => ({ json: list }), [`GET ${B}/fp-index`]: () => ({ json: { schema: 1, v: "co:abc", libs: { "co-fp-Company_P": [["P1", 3]] } } }) });
   const s = withCompanyLibs(official, "/api/v1/ecad", f);
   const idx = JSON.parse((await s.getFpIndex!(JSON.stringify({ projectLibs: [] })))!) as { v: string; tag: string; libs: Record<string, unknown> };
-  assert.equal(idx.v, "cdn:10.0.5+co:abc");
-  assert.equal(idx.tag, "10.0.5");
+  assert.equal(idx.v, "cdn:10.0.9+co:abc");
+  assert.equal(idx.tag, "10.0.9");
   assert.deepEqual(Object.keys(idx.libs).sort(), ["co-fp-Company_P", "footprint-R"]);
   assert.equal(await s.getFpIndex!(JSON.stringify({ v: idx.v })), "=");
   // No company footprints: the official answer as it is.
   const { f: f2 } = fakeFetch({ [`GET ${B}/fp-index`]: () => ({ json: { v: "co:0", libs: {} } }) });
   const s2 = withCompanyLibs(official, "/api/v1/ecad", f2);
-  assert.equal(await s2.getFpIndex!(JSON.stringify({ v: "cdn:10.0.5" })), "=");
+  assert.equal(await s2.getFpIndex!(JSON.stringify({ v: "cdn:10.0.9" })), "=");
 });
 
 test("an older PDM without the company library: KiCad's libraries only", async () => {

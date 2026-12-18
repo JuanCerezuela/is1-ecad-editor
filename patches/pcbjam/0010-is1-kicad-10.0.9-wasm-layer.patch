@@ -1,0 +1,61 @@
+diff --git a/wasm/bindings/eeschema_embind.cpp b/wasm/bindings/eeschema_embind.cpp
+index 5cb6a8c..4d2fa45 100644
+--- a/wasm/bindings/eeschema_embind.cpp
++++ b/wasm/bindings/eeschema_embind.cpp
+@@ -4250,7 +4250,7 @@ std::string schPlaceImportedItem( std::string aSexpr )
+             } );
+         };
+         fr->GetToolManager()->RunAction<SCH_ACTIONS::PLACE_SYMBOL_PARAMS>(
+-                SCH_ACTIONS::placeSymbol, SCH_ACTIONS::PLACE_SYMBOL_PARAMS{ sym, true, permitted,
++                SCH_ACTIONS::placeSymbol, SCH_ACTIONS::PLACE_SYMBOL_PARAMS{ sym, true, /* m_PlaceAllUnits */ false, permitted,
+                     [operation]( bool placed )
+                     {
+                         pcbjam_plugin_placement::finish( operation, placed ? "placed" : "cancelled" );
+diff --git a/wasm/kiplatform/ui.cpp b/wasm/kiplatform/ui.cpp
+index 142cc0b..35f496c 100644
+--- a/wasm/kiplatform/ui.cpp
++++ b/wasm/kiplatform/ui.cpp
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <kiplatform/ui.h>
++#include <functional>
+ #include <wx/window.h>
+ #include <wx/choice.h>
+ #include <wx/toplevel.h>
+@@ -179,11 +180,32 @@ void InfiniteDragReleaseWindow()
+     // No-op
+ }
+ 
+-void EnsureVisible( wxWindow* aWindow )
++// KiCad 10.0.9 (Wayland focus fixes): the browser has no window manager that activates a
++// window later, so a focus change runs now, as KiCad 10.0.7 did; ordinary keys can be
++// queried (wxGetKeyState) as before; Raise() stays the caller's own.
++void RunWhenActive( wxWindow* aWindow, std::function<void()> aFunction )
++{
++    (void) aWindow;
++
++    if( aFunction )
++        aFunction();
++}
++
++void SetFocusWhenActive( wxWindow* aWindow )
+ {
+-    // In browser, window is always visible (single page)
+     if( aWindow )
+-        aWindow->Raise();
++        aWindow->SetFocus();
++}
++
++bool ActivateWithoutPresenting( wxWindow* aWindow )
++{
++    (void) aWindow;
++    return false;
++}
++
++bool SupportsKeyState()
++{
++    return true;
+ }
+ 
+ void SetFloatLevel( wxWindow* aWindow )

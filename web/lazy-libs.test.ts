@@ -4,11 +4,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { indexedItemNames, lazyOfficialLibs, libsIndexUrl } from "./lazy-libs.ts";
 
-const MANIFEST = "/is1-ecad/libs/kicad/10.0.5/manifest.json";
+const MANIFEST = "/is1-ecad/libs/kicad/10.0.9/manifest.json";
 const INDEX = {
   format: "is1-libs-index/1",
   schema: 1,
-  tag: "10.0.5",
+  tag: "10.0.9",
   libs: {
     "symbol-Device": { kind: "symbol", token: "aa", rows: [{ n: "C" }, { n: "R", d: "Resistor" }] },
     "footprint-Resistor_SMD": { kind: "footprint", token: "bb", rows: [{ n: "R_0603", pc: 2, up: 2 }] },
@@ -50,8 +50,8 @@ function fetcher(status = 200, body: unknown = INDEX) {
 const quiet = () => {};
 
 test("the index's address: the editor's base, the library tag from the manifest", () => {
-  assert.equal(libsIndexUrl(MANIFEST, "/is1-ecad/"), "/is1-ecad/libs-index/10.0.5/index.json");
-  assert.equal(libsIndexUrl(MANIFEST, "/is1-ecad"), "/is1-ecad/libs-index/10.0.5/index.json");
+  assert.equal(libsIndexUrl(MANIFEST, "/is1-ecad/"), "/is1-ecad/libs-index/10.0.9/index.json");
+  assert.equal(libsIndexUrl(MANIFEST, "/is1-ecad"), "/is1-ecad/libs-index/10.0.9/index.json");
   assert.equal(libsIndexUrl("https://cdn.example/x.json", "/"), null);
 });
 
@@ -67,7 +67,7 @@ test("opening the editor downloads no library: the warm-up and the choosers read
   const peek = s.peekLibIndex!("symbol-Device", "symbol");
   assert.deepEqual(peek, { kind: "symbol", token: "aa", rows: [{ n: "C" }, { n: "R", d: "Resistor" }] });
   assert.deepEqual(o.opened, [], "no bundle opened, no presync of every bundle");
-  assert.deepEqual(urls, ["/is1-ecad/libs-index/10.0.5/index.json"], "one request: the index");
+  assert.deepEqual(urls, ["/is1-ecad/libs-index/10.0.9/index.json"], "one request: the index");
   assert.deepEqual(progress, [{ done: 0, total: 0, current: "" }]);
   // A chooser's batch and a library's listing: from the index.
   assert.equal((await s.getLibIndex!("footprint-Resistor_SMD", "footprint"))!.token, "bb");

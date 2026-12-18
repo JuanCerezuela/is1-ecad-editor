@@ -278,8 +278,19 @@ function fillOpenRecent(pop: HTMLElement): void {
   const first = pop.firstChild;
   for (const e of recentRows(recent)) {
     const row = document.createElement("div");
-    row.textContent = e.text;
     row.style.cssText = style + (e.path ? "" : "color:#6e767c;");
+    if (clear?.classList.contains("wx-menu-row")) {
+      // the Desktop menus (wxwidgets/0006): rows sized by class, an icon column, then the label
+      row.className = "wx-menu-row";
+      row.setAttribute("role", "menuitem");
+      const ico = document.createElement("span");
+      ico.className = "wx-menu-ico";
+      ico.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.className = "wx-menu-label";
+      label.textContent = e.text.trim();
+      row.append(ico, label);
+    } else row.textContent = e.text;
     row.dataset.is1Recent = e.path ?? "";
     if (e.path) {
       row.title = e.path;

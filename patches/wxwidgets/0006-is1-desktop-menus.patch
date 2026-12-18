@@ -1,0 +1,1013 @@
+iS1: menus like a desktop tool's (menu bar menus, submenus, context menus).
+
+On top of 0001 (the light chrome) and 0005.
+- build/wasm/wx-dom.js: 13 px text in rows 24 px tall (26 px on touch screens), 8 px
+  padding, at least 220 px wide; a 16 px column for the item's icon or its check / radio
+  mark (aligned when absent); the accelerator right-aligned and muted; a chevron for a
+  submenu, which opens on hover after 150 ms beside its row (its first row level with it)
+  and stays open while the pointer crosses other rows on its way; the highlighted row in
+  the accent colour, rounded and inset; disabled rows muted; thin separators; a 1 px
+  border, a soft shadow, 6 px radius. Styled by class names (one style sheet, light and
+  html.dark) instead of inline styles. A menu stays inside the window (4 px from its
+  edges) and scrolls when it is taller (a menu bar menu: below its title); on a narrow
+  screen a submenu may cover its parent.
+  Keyboard: Up/Down/Home/End move over the enabled rows, Enter/Space choose or open a
+  submenu, Right opens a submenu (in a menu bar menu without one: the next menu), Left
+  closes it (the previous menu), Esc closes one level after keys (all of them after the
+  pointer), a letter goes to the next item starting with it; the keys (and their
+  keypress / keyup) never reach the editor. With a menu bar menu open, the pointer on
+  another title opens its menu. ARIA roles (menu, menuitem, menuitemcheckbox / radio,
+  separator, aria-checked / -disabled / -haspopup / -expanded).
+- The check marks and enabled states of a menu bar menu as wx has them: opening one sends
+  EVT.MENU_OPEN (21, include/wx/wasm/private/dom.h); wxMenuBar runs UpdateMenus()
+  (wxEVT_UPDATE_UI, as a native menu does when it opens) and sends the structure again;
+  wx-dom.js updates the open menu's rows in place (the same elements) or, when its items
+  changed, shows it again with its highlighted row and open submenu. Before, every check
+  mark of the menu bar showed cleared. An item whose UPDATE_UI handler sets a text without
+  the accelerator (KiCad's "Undo Move", by wx's idle menu updates) still shows the one it
+  had (remembered per item). A menu shown again under a pointer that has not moved
+  ignores the mouseenter events that brings.
+- src/wasm/menu.cpp: the menu JSON carries the accelerator (what follows the tab of the
+  item's label, "Undo\tCtrl+Z") and the icon (KiCad's menu icons, the item's bitmap
+  bundle): each distinct icon is sent once as a 32 px PNG data URL (wxDomMenuIcon), the
+  items name it by an id.
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index bf1e674..aa62e22 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -36,8 +36,6 @@
+       'html.dark [data-wx-menu-bar="1"],' +
+       'html.dark [data-wx-tool-bar="1"]{background:#2d2d3e !important;}' +
+       'html.dark [data-wx-menu-bar="1"] .wx-menu-title{color:#e4e4ee !important;}' +
+-      'html.dark .wx-menu-popup{background:#2d2d3e !important;' +
+-        'border-color:#121220 !important;color:#e4e4ee !important;}' +
+       'html.dark [data-wx-check-list="1"]{background:#1e1e2c !important;' +
+         'border-color:#121220 !important;color:#e4e4ee !important;}' +
+       'html.dark .wx-tab-strip{background:#2d2d3e !important;' +
+@@ -117,7 +115,8 @@
+               ENTER: 6, SPIN_UP: 7, SPIN_DOWN: 8, MENU: 9, TOOL: 10,
+               TAB: 11, SCROLL: 12,
+               KEY_UP: 13, KEY_DOWN: 14, KEY_PAGEUP: 15, KEY_PAGEDOWN: 16,
+-              DBLCLICK: 17, KEY_ESCAPE: 18, KEY_TAB: 19, KEY_BACKTAB: 20 };
++              DBLCLICK: 17, KEY_ESCAPE: 18, KEY_TAB: 19, KEY_BACKTAB: 20,
++              MENU_OPEN: 21 };
+   // Navigation keys an <input> does not need for editing, forwarded to wx as
+   // wxEVT_CHAR_HOOK (findings O-2: filter-box Enter/arrows were dead).
+   var NAV_KEY_EVT = { ArrowUp: EVT.KEY_UP, ArrowDown: EVT.KEY_DOWN,
+@@ -1220,22 +1219,159 @@
+   };
+ 
+   // ========== Menus & toolbars ==========
++  //
++  // The menus look and work like a desktop tool's (iS1): 13 px text in rows
++  // 24 px tall, a 16 px column for the item's icon (KiCad's menu icons) or
++  // its check / radio mark, the accelerator right-aligned and muted, a
++  // chevron for a submenu, which opens on hover after a short delay beside
++  // its row (its first row level with it). The keyboard: Up/Down/Home/End
++  // move, Enter/Space choose or open, Right opens a submenu (in a menu bar
++  // menu without one: the next menu), Left closes it (the previous menu),
++  // Esc closes one level after keys (all of them after the pointer), a
++  // letter goes to the next item starting with it. The look is CSS by class
++  // names, light and dark (html.dark); a menu taller than the window scrolls.
++  // Items: [{id,label,kind:'normal'|'separator'|'check'|'radio'|'submenu',
++  //   checked,enabled,accel,icon,items}] (src/wasm/menu.cpp WasmItemsToJson;
++  //   accel and icon only when the item has them).
++
++  var MENU_HOVER_MS = 150;  // the delay before a hovered submenu opens or closes
++  var MENU_MARGIN = 4;      // kept free between a menu and the window's edges
++
++  (function injectMenuStyles() {
++    var css =
++      '.wx-menu-popup{--wx-menu-bg:#ffffff;--wx-menu-fg:#15232b;' +
++        '--wx-menu-muted:#7a848b;--wx-menu-border:#d5dce2;--wx-menu-sep:#e3e8ec;' +
++        '--wx-menu-accent:#2860c6;--wx-menu-accent-fg:#ffffff;' +
++        'position:fixed;z-index:10000;left:0;top:0;box-sizing:border-box;' +
++        'min-width:220px;max-width:calc(100vw - ' + 2 * MENU_MARGIN + 'px);' +
++        'max-height:calc(100vh - ' + 2 * MENU_MARGIN + 'px);' +
++        'overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;' +
++        'padding:4px;margin:0;background:var(--wx-menu-bg);color:var(--wx-menu-fg);' +
++        'border:1px solid var(--wx-menu-border);border-radius:6px;' +
++        'box-shadow:0 8px 24px rgba(16,35,45,.14),0 2px 6px rgba(16,35,45,.08);' +
++        'font-size:13px;line-height:16px;font-weight:400;white-space:nowrap;' +
++        'text-align:left;user-select:none;-webkit-user-select:none;outline:none;' +
++        'scrollbar-width:thin;}' +
++      'html.dark .wx-menu-popup{--wx-menu-bg:#2d2d3e;--wx-menu-fg:#e4e4ee;' +
++        '--wx-menu-muted:#8e8ea6;--wx-menu-border:#45455c;--wx-menu-sep:#3e3e54;' +
++        '--wx-menu-accent:#3d6ae0;--wx-menu-accent-fg:#ffffff;' +
++        'box-shadow:0 8px 24px rgba(0,0,0,.45),0 2px 6px rgba(0,0,0,.3);}' +
++      '.wx-menu-row{display:flex;align-items:center;gap:8px;box-sizing:border-box;' +
++        'height:24px;padding:0 8px;border-radius:4px;cursor:default;}' +
++      '@media (pointer:coarse){.wx-menu-row{height:26px;}}' +
++      '.wx-menu-row.is-active{background:var(--wx-menu-accent);' +
++        'color:var(--wx-menu-accent-fg);}' +
++      '.wx-menu-row[aria-disabled="true"]{color:var(--wx-menu-muted) !important;}' +
++      '.wx-menu-ico{flex:none;display:flex;align-items:center;justify-content:center;' +
++        'width:16px;height:16px;}' +
++      '.wx-menu-ico img{display:block;width:16px;height:16px;}' +
++      '.wx-menu-row[aria-disabled="true"] .wx-menu-ico img{opacity:.4;' +
++        'filter:grayscale(1);}' +
++      '.wx-menu-ico svg,.wx-menu-chev svg{display:block;width:16px;height:16px;}' +
++      '.wx-menu-label{flex:1 1 auto;min-width:0;overflow:hidden;' +
++        'text-overflow:ellipsis;white-space:pre;}' +
++      '.wx-menu-accel{flex:none;margin-left:24px;color:var(--wx-menu-muted);' +
++        'font-size:12px;letter-spacing:.01em;}' +
++      '.wx-menu-row.is-active .wx-menu-accel{color:inherit;opacity:.8;}' +
++      '.wx-menu-chev{flex:none;position:relative;width:16px;height:16px;' +
++        'margin-right:-4px;margin-left:16px;opacity:.75;}' +
++      '.wx-menu-row.is-active .wx-menu-chev{opacity:1;}' +
++      // the chevron's text (the item's textContent ends with it) is not shown
++      '.wx-menu-chev-text{position:absolute;width:1px;height:1px;overflow:hidden;' +
++        'clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;}' +
++      '.wx-menu-sep{height:1px;margin:4px 8px;background:var(--wx-menu-sep);}' +
++      // The menu bar's titles (their size and spacing stay: the bar's height
++      // is measured): a rounded highlight, kept on the open menu's title.
++      '.wx-menu-title{border-radius:4px;cursor:default;}' +
++      // the keys of an open menu are the menu's: no focus ring on its title
++      '.wx-menu-title:focus{outline:none;}' +
++      '.wx-menu-title[aria-expanded="true"],' +
++      '.wx-menu-title[aria-expanded="true"]:hover{background:#dde4ea !important;}' +
++      'html.dark .wx-menu-title[aria-expanded="true"]{background:#45455c !important;}';
++    var style = document.createElement('style');
++    style.id = 'wx-dom-menus';
++    style.textContent = css;
++    document.head.appendChild(style);
++  })();
++
++  // Menu item icons by id (src/wasm/menu.cpp: each distinct icon is sent
++  // once as a data URL, the items name it by its id).
++  var menuIcons = Object.create(null);
++  window.wxDomMenuIcon = function (id, url) {
++    menuIcons[id] = url;
++  };
++
++  var SVG_NS = 'http://www.w3.org/2000/svg';
++  function menuGlyph(kind) {
++    var svg = document.createElementNS(SVG_NS, 'svg');
++    svg.setAttribute('viewBox', '0 0 16 16');
++    svg.setAttribute('aria-hidden', 'true');
++    var shape;
++    if (kind === 'radio') {
++      shape = document.createElementNS(SVG_NS, 'circle');
++      shape.setAttribute('cx', '8');
++      shape.setAttribute('cy', '8');
++      shape.setAttribute('r', '3');
++      shape.setAttribute('fill', 'currentColor');
++    } else {
++      shape = document.createElementNS(SVG_NS, 'path');
++      shape.setAttribute('d', kind === 'check' ? 'M3.5 8.5l3 3 6-7' : 'M6 3.5l4.5 4.5-4.5 4.5');
++      shape.setAttribute('fill', 'none');
++      shape.setAttribute('stroke', 'currentColor');
++      shape.setAttribute('stroke-width', kind === 'check' ? '1.7' : '1.5');
++      shape.setAttribute('stroke-linecap', 'round');
++      shape.setAttribute('stroke-linejoin', 'round');
++    }
++    svg.appendChild(shape);
++    return svg;
++  }
++
++  function menuSpan(cls, text) {
++    var s = document.createElement('span');
++    s.className = cls;
++    if (text) s.textContent = text;
++    return s;
++  }
+ 
+   // The open menu popups, root first: a menubar menu or a context menu at
+   // level 0, then one cascaded submenu per level. menuChainDismiss is the
+   // cancel hook of a blocking context menu (settles its Promise with -1).
++  // Each popup's pop._wx: {level, rows, active, family, onChoose};
++  // a submenu's pop._wxOpener is its row in the parent.
+   var menuChain = [];
+   var menuChainDismiss = null;
++  var menuBarOpen = null;   // {bar, btn}: the menu bar menu that is open
++  var menuHoverTimer = 0;
++  var menuHoverRow = null;  // the row whose submenu menuHoverTimer opens
++  var menuByKeys = false;   // the last move in the menus was a key
++  var menuKeysDown = Object.create(null); // keys whose keydown a menu took
++
++  function clearMenuHover() {
++    if (menuHoverTimer) {
++      clearTimeout(menuHoverTimer);
++      menuHoverTimer = 0;
++    }
++    menuHoverRow = null;
++  }
+ 
+   function closeMenuFrom(level) {
+     var reg = window.wxElementRegistry;
++    clearMenuHover();
+     while (menuChain.length > level) {
+       var p = menuChain.pop();
+       p.remove();
++      if (p._wxOpener) p._wxOpener.removeAttribute('aria-expanded');
+       // the rows are gone from the DOM, so is their registry geometry
+       if (reg && reg.unregisterRenderedByParent)
+         reg.unregisterRenderedByParent(p.dataset.wxRegistryParent);
+     }
++    if (!menuChain.length) {
++      menuByKeys = false;
++      if (menuBarOpen) {
++        menuBarOpen.btn.removeAttribute('aria-expanded');
++        menuBarOpen = null;
++      }
++    }
+   }
+ 
+   function closeMenuPopup() {
+@@ -1258,13 +1394,81 @@
+     if (!inTitle || menuChainDismiss) closeMenuPopup();
+   }, true);
+ 
+-  document.addEventListener('keydown', function (ev) {
+-    if (menuChain.length && ev.key === 'Escape') {
+-      ev.stopPropagation();
+-      ev.preventDefault();
+-      closeMenuPopup();
++  // A menu shown again (wxDomMenuSetStructure) under a pointer that has not
++  // moved gets mouseenter events of its own: they must not move the
++  // keyboard's highlight or switch the menu bar's menu. bornAt: where the
++  // pointer was when the element was made.
++  function pointerStill(ev, bornAt) {
++    return ev.clientX === bornAt[0] && ev.clientY === bornAt[1];
++  }
++
++  function setMenuActive(pop, row) {
++    var st = pop._wx;
++    if (st.active === row) return;
++    if (st.active) st.active.classList.remove('is-active');
++    st.active = row;
++    if (row) row.classList.add('is-active');
++  }
++
++  function menuRowEnabled(row) {
++    // (rows the PDM page's focused menus hide are skipped too)
++    return row.getAttribute('aria-disabled') !== 'true' && row.style.display !== 'none';
++  }
++
++  // Moves the highlight of `pop` by dir (+1 / -1) over its enabled rows,
++  // wrapping; fromEdge: to the first (dir +1) or last (dir -1) row.
++  function moveMenuActive(pop, dir, fromEdge) {
++    var rows = pop._wx.rows.filter(menuRowEnabled);
++    if (!rows.length) return;
++    var i = fromEdge ? -1 : rows.indexOf(pop._wx.active);
++    var next = i < 0 ? rows[dir > 0 ? 0 : rows.length - 1]
++                     : rows[(i + dir + rows.length) % rows.length];
++    closeMenuFrom(pop._wx.level + 1);
++    setMenuActive(pop, next);
++    next.scrollIntoView({ block: 'nearest' });
++  }
++
++  // A letter: the next enabled row (after the highlighted one) whose label
++  // starts with it.
++  function menuTypeAhead(pop, ch) {
++    var rows = pop._wx.rows.filter(menuRowEnabled);
++    var start = rows.indexOf(pop._wx.active);
++    ch = ch.toLowerCase();
++    for (var k = 1; k <= rows.length; k++) {
++      var row = rows[(start + k + rows.length) % rows.length];
++      if ((row._wxItem.label || '').trim().toLowerCase().charAt(0) === ch) {
++        closeMenuFrom(pop._wx.level + 1);
++        setMenuActive(pop, row);
++        row.scrollIntoView({ block: 'nearest' });
++        return;
++      }
+     }
+-  }, true);
++  }
++
++  // The popup keys act on: the deepest one with a highlighted row (a
++  // submenu opened by hovering has none yet: the keys stay in its parent).
++  function menuKeyTarget() {
++    for (var i = menuChain.length - 1; i > 0; i--)
++      if (menuChain[i]._wx.active) return menuChain[i];
++    return menuChain[0];
++  }
++
++  // Places a popup wanted at (x, y) inside the window, MENU_MARGIN from its
++  // edges: altX / altY are where it goes when it overflows the right /
++  // bottom edge (a context menu flips to the other side of the pointer, a
++  // submenu to the left of its parent); without altY it moves up just
++  // enough. On a narrow screen it may then cover its parent.
++  function placeMenu(pop, x, y, altX, altY) {
++    var w = pop.offsetWidth, h = pop.offsetHeight;
++    var vw = window.innerWidth, vh = window.innerHeight, m = MENU_MARGIN;
++    var L = x, T = y;
++    if (L + w > vw - m && altX != null && altX >= m) L = altX;
++    L = Math.max(m, Math.min(L, vw - m - w));
++    if (T + h > vh - m && altY != null && altY >= m) T = altY;
++    T = Math.max(m, Math.min(T, vh - m - h));
++    pop.style.left = L + 'px';
++    pop.style.top = T + 'px';
++  }
+ 
+   function registryRegister(id, info) {
+     var reg = window.wxElementRegistry;
+@@ -1277,115 +1480,331 @@
+              centerX: r.x + r.width / 2, centerY: r.y + r.height / 2 };
+   }
+ 
++  // The type family of the menus: the menu bar's (the editor's chrome),
++  // else the canvas'; the size is the menus' own (CSS).
++  function menuFontFamily(anchor) {
++    var el = anchor || document.querySelector('.wx-menu-title') ||
++             Module['canvas'];
++    return el ? getComputedStyle(el).fontFamily : '';
++  }
++
+   // A popup at `level` of the chain, closing any at that level or deeper.
+   // place(pop) positions it once it is in the document (sized).
+-  function openMenuLevel(level, items, registryParent, font, onChoose, place) {
++  function openMenuLevel(level, items, registryParent, family, onChoose, place) {
+     closeMenuFrom(level);
+     var pop = document.createElement('div');
+     pop.className = 'wx-menu-popup';
++    pop.setAttribute('role', 'menu');
+     pop.dataset.wxRegistryParent = registryParent;
+-    pop.style.cssText =
+-      'position:fixed;z-index:10000;background:#ffffff;' +
+-      'border:1px solid #c3ccd3;box-shadow:0 4px 12px rgba(16,35,45,.16);' +
+-      'padding:2px;white-space:pre;min-width:120px;left:0;top:0;';
+-    if (font) pop.style.font = font;
+-    buildMenuItemRows(pop, items, registryParent, level, font, onChoose);
++    if (family) pop.style.fontFamily = family;
++    pop._wx = { level: level, rows: [], active: null, family: family,
++                onChoose: onChoose };
++    // the keyboard focus stays where it was (the canvas): keys reach the
++    // menus through the window's listener below
++    pop.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
++    // the pointer reaching a submenu keeps it open (a close pending from a
++    // row crossed on the way is cancelled) and its row highlighted
++    pop.addEventListener('mouseenter', function () {
++      if (level === 0) return;
++      clearMenuHover();
++      var parent = menuChain[level - 1];
++      if (parent && pop._wxOpener) setMenuActive(parent, pop._wxOpener);
++    });
++    buildMenuItemRows(pop, items, registryParent, level, onChoose);
+     document.body.appendChild(pop);
+     menuChain.push(pop);
+     place(pop);
+     return pop;
+   }
+ 
+-  // Places a popup wanted at (x, y) inside the viewport: altX / altY are
+-  // where it goes when it overflows the right / bottom edge (a context menu
+-  // flips to the other side of the pointer, a submenu to the left of its
+-  // parent and up to the bottom edge).
+-  function clampMenu(pop, x, y, altX, altY) {
+-    var w = pop.offsetWidth, h = pop.offsetHeight;
+-    var L = x, T = y;
+-    if (L + w > window.innerWidth) L = Math.max(0, altX);
+-    if (T + h > window.innerHeight) T = Math.max(0, altY);
+-    pop.style.left = L + 'px';
+-    pop.style.top = T + 'px';
++  // Opens the submenu of `row` (in `pop`) beside it, unless it is open;
++  // first: highlight its first row (keyboard).
++  function openSubmenu(pop, row, first) {
++    clearMenuHover();
++    var st = pop._wx;
++    var child = menuChain[st.level + 1];
++    if (!child || child._wxOpener !== row) {
++      setMenuActive(pop, row);
++      child = openMenuLevel(st.level + 1, row._wxItem.items || [],
++        row._wxSubParent, st.family, st.onChoose,
++        function (sub) {
++          var r = row.getBoundingClientRect();
++          var pr = pop.getBoundingClientRect();
++          // its first row level with `row`: its border and padding above
++          var cs = getComputedStyle(sub);
++          var lead = (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
++          placeMenu(sub, pr.right - 2, r.top - lead, pr.left - sub.offsetWidth + 2, null);
++        });
++      child._wxOpener = row;
++      row.setAttribute('aria-expanded', 'true');
++    }
++    if (first) moveMenuActive(child, 1, true);
++    return child;
++  }
++
++  // The submenu of a hovered row opens after a pause.
++  function hoverOpenSubmenu(pop, row) {
++    clearMenuHover();
++    menuHoverRow = row;
++    menuHoverTimer = setTimeout(function () {
++      menuHoverTimer = 0;
++      menuHoverRow = null;
++      if (pop.isConnected && pop._wx.active === row) openSubmenu(pop, row, false);
++    }, MENU_HOVER_MS);
++  }
++
++  // Enter / Space / a click on `row`: a submenu opens, an item is chosen.
++  function activateMenuRow(pop, row, byKey) {
++    var it = row._wxItem;
++    if (!it.enabled) return;
++    if (it.kind === 'submenu') {
++      openSubmenu(pop, row, byKey);
++      return;
++    }
++    pop._wx.onChoose(it.id);
++  }
++
++  // Builds the item rows of a menu popup into `pop` (shared by the menubar
++  // popups, the context menu and their submenus). onChoose(id) fires for a
++  // leaf row chosen at any depth. Each row is published to the e2e registry
++  // under registryParent as 'menuitem'.
++  // The content and state of a row from its item (built once, updated in
++  // place when wx sends the same menu again with new states).
++  function fillMenuRow(row, it) {
++    row._wxItem = it;
++    row.textContent = '';
++    var checkable = it.kind === 'check' || it.kind === 'radio';
++    row.setAttribute('role', it.kind === 'check' ? 'menuitemcheckbox' :
++                             it.kind === 'radio' ? 'menuitemradio' : 'menuitem');
++    if (checkable) row.setAttribute('aria-checked', it.checked ? 'true' : 'false');
++    else row.removeAttribute('aria-checked');
++    if (it.kind === 'submenu') row.setAttribute('aria-haspopup', 'menu');
++    else row.removeAttribute('aria-haspopup');
++    if (!it.enabled) {
++      row.setAttribute('aria-disabled', 'true');
++      // inline too: the e2e suites tell a disabled row by its colour
++      row.style.color = 'var(--wx-menu-muted)';
++    } else {
++      row.removeAttribute('aria-disabled');
++      row.style.color = '';
++    }
++
++    // the icon column: the check / radio mark, else KiCad's icon
++    var ico = menuSpan('wx-menu-ico');
++    ico.setAttribute('aria-hidden', 'true');
++    if (it.checked) {
++      ico.appendChild(menuGlyph(it.kind === 'radio' ? 'radio' : 'check'));
++    } else if (it.icon && menuIcons[it.icon]) {
++      var img = document.createElement('img');
++      img.src = menuIcons[it.icon];
++      img.alt = '';
++      img.draggable = false;
++      ico.appendChild(img);
++    }
++    row.appendChild(ico);
++    row.appendChild(menuSpan('wx-menu-label', it.label));
++    if (it.accel && it.kind !== 'submenu') {
++      // a tab before it, as in wx's label ("Undo\tCtrl+Z"): the row's text
++      // still reads label first (the overlay's targets cut at the tab);
++      // whitespace between flex items is not drawn
++      row.appendChild(document.createTextNode('\t'));
++      row.appendChild(menuSpan('wx-menu-accel', it.accel));
++    }
++    if (it.kind === 'submenu') {
++      var chev = menuSpan('wx-menu-chev');
++      chev.setAttribute('aria-hidden', 'true');
++      chev.appendChild(menuGlyph('chevron'));
++      chev.appendChild(menuSpan('wx-menu-chev-text', '▸'));
++      row.appendChild(chev);
++    }
+   }
+ 
+   // Builds the item rows of a menu popup into `pop` (shared by the menubar
+-  // popups, the context menu and their submenus). items:
+-  // [{id,label,kind:'normal'|'separator'|'check'|'radio'|'submenu',
+-  //   checked,enabled,items}]. onChoose(id) fires for a leaf row click at
+-  // any depth. Hovering a submenu row cascades its items beside the row at
+-  // level + 1; hovering any other row closes the deeper levels. Each row is
+-  // published to the e2e registry under registryParent as 'menuitem'.
+-  function buildMenuItemRows(pop, items, registryParent, level, font, onChoose) {
++  // popups, the context menu and their submenus). onChoose(id) fires for a
++  // leaf row chosen at any depth. Each row is published to the e2e registry
++  // under registryParent as 'menuitem'.
++  function buildMenuItemRows(pop, items, registryParent, level, onChoose) {
++    var bornAt = [lastPointerClientX, lastPointerClientY];
++    pop._wx.items = items;
+     items.forEach(function (it, idx) {
+       if (it.kind === 'separator') {
+         var sep = document.createElement('div');
+-        sep.style.cssText = 'border-top:1px solid #dde3e8;margin:2px 4px;';
++        sep.className = 'wx-menu-sep';
++        sep.setAttribute('role', 'separator');
+         pop.appendChild(sep);
+         return;
+       }
+       var row = document.createElement('div');
+-      row.textContent = (it.checked ? '✓ ' : '   ') + it.label +
+-                        (it.kind === 'submenu' ? '  ▸' : '');
+-      row.style.cssText = 'padding:2px 14px 2px 6px;cursor:default;' +
+-                          (it.enabled ? '' : 'color:#6e767c;');
+-      var subParent = registryParent + ':sub:' + idx;
+-      function openSub() {
++      row.className = 'wx-menu-row';
++      row._wxSubParent = registryParent + ':sub:' + idx;
++      fillMenuRow(row, it);
++
++      row.addEventListener('mouseenter', function (ev) {
++        if (pointerStill(ev, bornAt)) return;
++        var item = row._wxItem;
++        menuByKeys = false;
++        clearMenuHover();
++        setMenuActive(pop, item.enabled ? row : null);
+         var child = menuChain[level + 1];
+-        if (child && child.dataset.wxRegistryParent === subParent) return;
+-        openMenuLevel(level + 1, it.items || [], subParent, font, onChoose,
+-          function (sub) {
+-            var r = row.getBoundingClientRect();
+-            var pr = pop.getBoundingClientRect();
+-            clampMenu(sub, pr.right - 2, r.top - 3, pr.left - sub.offsetWidth + 2,
+-                      window.innerHeight - sub.offsetHeight);
+-          });
+-      }
+-      row.addEventListener('mouseenter', function () {
+-        if (!it.enabled) {
+-          closeMenuFrom(level + 1);
+-          return;
++        if (child && child._wxOpener === row) return;
++        if (item.enabled && item.kind === 'submenu') {
++          // another row's submenu goes at once, this one opens after a pause
++          if (child) closeMenuFrom(level + 1);
++          hoverOpenSubmenu(pop, row);
++        } else if (child) {
++          // a pause first: the pointer may be on its way to the submenu
++          menuHoverTimer = setTimeout(function () {
++            menuHoverTimer = 0;
++            if (pop.isConnected) closeMenuFrom(level + 1);
++          }, MENU_HOVER_MS);
+         }
+-        row.style.background = '#2860c6';
+-        row.style.color = '#ffffff';
+-        if (it.kind === 'submenu') openSub();
+-        else closeMenuFrom(level + 1);
+       });
+       row.addEventListener('mouseleave', function () {
+-        row.style.background = '';
+-        row.style.color = '';
++        var child = menuChain[level + 1];
++        if (pop._wx.active === row && !(child && child._wxOpener === row))
++          setMenuActive(pop, null);
++      });
++      row.addEventListener('click', function (ev) {
++        // a disabled row: as before, the click goes on (nothing chosen)
++        if (!row._wxItem.enabled) return;
++        ev.stopPropagation();
++        // a click (touch, no hover) opens a submenu at once
++        activateMenuRow(pop, row, false);
+       });
+-      if (it.enabled) {
+-        row.addEventListener('click', function (ev) {
+-          ev.stopPropagation();
+-          // a click (touch, no hover) opens the submenu too
+-          if (it.kind === 'submenu') {
+-            openSub();
+-            return;
+-          }
+-          onChoose(it.id);
+-        });
+-      }
+       pop.appendChild(row);
++      pop._wx.rows.push(row);
+       // register popup items for the e2e registry (canvas parity)
+       requestAnimationFrame(function () {
+         if (!pop.isConnected) return;
++        var cur = row._wxItem;
+         registryRegister(registryParent + ':menuitem:' + idx, Object.assign({
+           elementType: 'menuitem',
+-          subType: it.kind === 'check' || it.kind === 'radio' ? it.kind :
+-                   it.kind === 'submenu' ? 'submenu' : 'normal',
+-          label: it.label, tooltip: '', enabled: !!it.enabled,
++          subType: cur.kind === 'check' || cur.kind === 'radio' ? cur.kind :
++                   cur.kind === 'submenu' ? 'submenu' : 'normal',
++          label: cur.label, tooltip: '', enabled: !!cur.enabled,
+           parentId: registryParent, index: idx
+         }, rectInfo(row)));
+       });
+     });
+   }
+ 
+-  // Builds and shows the popup for one menubar menu's items below `anchor`.
+-  function showMenuPopup(domId, anchor, items, registryParent) {
++  // Same items, kinds and labels (submenus too): the open popup can take the
++  // new states in place.
++  function sameMenuShape(a, b) {
++    if (!a || !b || a.length !== b.length) return false;
++    for (var i = 0; i < a.length; i++) {
++      if (a[i].kind !== b[i].kind || a[i].label !== b[i].label) return false;
++      if (a[i].kind === 'submenu' && !sameMenuShape(a[i].items || [], b[i].items || []))
++        return false;
++    }
++    return true;
++  }
++
++  // The new states of an open popup's items (same shape), in place: the
++  // rows stay the same elements; a row disabled now loses its highlight
++  // and its open submenu.
++  function updateMenuRows(pop, items) {
++    pop._wx.items = items;
++    var r = 0;
++    items.forEach(function (it) {
++      if (it.kind === 'separator') return;
++      var row = pop._wx.rows[r++];
++      fillMenuRow(row, it);
++      if (row.classList.contains('is-active') && !it.enabled) {
++        var child = menuChain[pop._wx.level + 1];
++        if (child && child._wxOpener === row) closeMenuFrom(pop._wx.level + 1);
++        setMenuActive(pop, null);
++      }
++    });
++    var child = menuChain[pop._wx.level + 1];
++    if (child && child._wxOpener)
++      updateMenuRows(child, child._wxOpener._wxItem.items || []);
++  }
++
++  // The menus' keys, ahead of the editor (window, capture: before
++  // Emscripten's listeners). Keys with Ctrl / Alt / Meta pass through.
++  window.addEventListener('keydown', function (ev) {
++    if (!menuChain.length || ev.isComposing) return;
++    var pop = menuKeyTarget();
++    var st = pop._wx;
++    var row = st.active;
++    var plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey;
++    var handled = true;
++    switch (ev.key) {
++      case 'Escape':
++        // after keys one level, as on the desktop; after the pointer all
++        if (menuByKeys && menuChain.length > 1) closeMenuFrom(menuChain.length - 1);
++        else closeMenuPopup();
++        break;
++      case 'ArrowDown':
++        moveMenuActive(pop, 1, false);
++        break;
++      case 'ArrowUp':
++        moveMenuActive(pop, -1, false);
++        break;
++      case 'Home':
++        moveMenuActive(pop, 1, true);
++        break;
++      case 'End':
++        moveMenuActive(pop, -1, true);
++        break;
++      case 'ArrowRight':
++        if (row && row._wxItem.kind === 'submenu' && menuRowEnabled(row))
++          openSubmenu(pop, row, true);
++        else if (menuBarOpen) switchMenuBar(1);
++        break;
++      case 'ArrowLeft':
++        if (st.level > 0) closeMenuFrom(st.level);
++        else if (menuBarOpen) switchMenuBar(-1);
++        break;
++      case 'Enter':
++      case ' ':
++        if (row) activateMenuRow(pop, row, true);
++        break;
++      case 'Tab':
++        break;
++      default:
++        if (plain && ev.key && ev.key.length === 1) menuTypeAhead(pop, ev.key);
++        else handled = false;
++    }
++    if (!handled) return;
++    if (menuChain.length) menuByKeys = true;
++    menuKeysDown[ev.code || ev.key] = true;
++    ev.preventDefault();
++    ev.stopImmediatePropagation();
++  }, true);
++  // their keypress and keyup stay out of the editor too (Enter chose an item
++  // and closed the menu: the editor must not see that Enter)
++  window.addEventListener('keypress', function (ev) {
++    if (menuChain.length || Object.keys(menuKeysDown).length) {
++      ev.preventDefault();
++      ev.stopImmediatePropagation();
++    }
++  }, true);
++  window.addEventListener('keyup', function (ev) {
++    var k = ev.code || ev.key;
++    if (!menuKeysDown[k]) return;
++    delete menuKeysDown[k];
++    ev.preventDefault();
++    ev.stopImmediatePropagation();
++  }, true);
++  window.addEventListener('blur', function () { menuKeysDown = Object.create(null); });
++
++  // Left / Right in a menu bar menu: the previous / next menu, its first
++  // item highlighted.
++  function switchMenuBar(dir) {
++    var titles = [].slice.call(menuBarOpen.bar.querySelectorAll('.wx-menu-title'));
++    var i = titles.indexOf(menuBarOpen.btn);
++    if (i < 0 || titles.length < 2) return;
++    var next = titles[(i + dir + titles.length) % titles.length];
++    if (next._wxShowMenu) next._wxShowMenu(true);
++  }
++
++  // Builds and shows the popup for one menubar menu's items below `anchor`;
++  // wx is told (EVT.MENU_OPEN) unless this shows it again after wx's update.
++  function showMenuPopup(domId, anchor, items, registryParent, first, again) {
+     closeMenuPopup();
+-    openMenuLevel(0, items, registryParent,
+-      anchor.style.font || getComputedStyle(anchor).font,
++    var pop = openMenuLevel(0, items, registryParent, menuFontFamily(anchor),
+       function (id) {
+         var bar = controls.get(domId);
+         if (bar) bar.dataset.wxLastCommand = String(id);
+@@ -1394,9 +1813,21 @@
+       },
+       function (pop) {
+         var a = anchor.getBoundingClientRect();
+-        clampMenu(pop, a.left, a.bottom, window.innerWidth - pop.offsetWidth,
+-                  window.innerHeight - pop.offsetHeight);
++        // below its title, scrolling when the rest of the window is too short
++        pop.style.maxHeight =
++          Math.max(120, window.innerHeight - a.bottom - 2 - MENU_MARGIN) + 'px';
++        placeMenu(pop, a.left, a.bottom + 2, a.right - pop.offsetWidth, null);
+       });
++    menuBarOpen = { bar: controls.get(domId) || anchor.parentNode, btn: anchor };
++    anchor.setAttribute('aria-expanded', 'true');
++    if (first) {
++      menuByKeys = true;
++      moveMenuActive(pop, 1, true);
++    }
++    // the items' state (enabled, checked) as wx has it now: wx updates them
++    // and sends the structure again (wxDomMenuSetStructure shows it anew)
++    if (!again && controls.get(domId)) dispatch(domId, EVT.MENU_OPEN);
++    return pop;
+   }
+ 
+   // ========== Context menu (wxWindow::PopupMenu -> DoPopupMenu) ==========
+@@ -1435,7 +1866,7 @@
+ 
+     closeMenuPopup(); // a context menu supersedes any open menubar popup
+ 
+-    var font = Module['canvas'] ? getComputedStyle(Module['canvas']).font : '';
++    var family = menuFontFamily(null);
+ 
+     return new Promise(function (resolve) {
+       var settled = false;
+@@ -1447,10 +1878,10 @@
+         resolve(id);
+       }
+ 
+-      openMenuLevel(0, items, 'popupmenu', font,
++      openMenuLevel(0, items, 'popupmenu', family,
+         function (id) { settle(id); },
+         function (pop) {
+-          clampMenu(pop, vx, vy, vx - pop.offsetWidth, vy - pop.offsetHeight);
++          placeMenu(pop, vx + 1, vy + 1, vx - pop.offsetWidth - 1, vy - pop.offsetHeight - 1);
+         });
+       // outside mousedown and Escape (the chain's listeners) cancel
+       menuChainDismiss = function () { settle(-1); };
+@@ -1473,24 +1904,65 @@
+       console.error('wxDomMenuSetStructure: bad JSON: ' + e.message);
+       return;
+     }
++    // A menu of this bar that is open (wx's answer to EVT.MENU_OPEN, a
++    // check mark toggled) is shown again from the new structure: the same
++    // menu, its highlighted row and its open submenu.
++    var reopen = null;
++    if (menuBarOpen && menuBarOpen.bar === el && !menuChainDismiss && menuChain.length) {
++      var p0 = menuChain[0], p1 = menuChain[1];
++      reopen = {
++        idx: [].slice.call(el.querySelectorAll('.wx-menu-title')).indexOf(menuBarOpen.btn),
++        active: p0._wx.rows.indexOf(p0._wx.active),
++        sub: p1 && p1._wxOpener ? p0._wx.rows.indexOf(p1._wxOpener) : -1,
++        subActive: p1 ? p1._wx.rows.indexOf(p1._wx.active) : -1,
++        keys: menuByKeys, scroll: p0.scrollTop,
++        // a submenu about to open on hover
++        hover: menuHoverRow && !p1 ? p0._wx.rows.indexOf(menuHoverRow) : -1
++      };
++    }
++    // the same menu again with new states (the usual answer to
++    // EVT.MENU_OPEN): its rows are updated in place, the same elements
++    var inPlace = reopen && reopen.idx >= 0 && menus[reopen.idx] &&
++                  sameMenuShape(menuChain[0]._wx.items, menus[reopen.idx].items || []);
++    // (the popups stay open: only the titles are made again below)
++    if (!inPlace) closeMenuPopup();
+     el.textContent = '';
+-    closeMenuPopup();
++    var titleBtns = [];
++    var bornAt = [lastPointerClientX, lastPointerClientY];
+     menus.forEach(function (m, idx) {
+       var btn = document.createElement('button');
+       btn.className = 'wx-menu-title';
+       btn.textContent = m.title;
++      btn.setAttribute('aria-haspopup', 'menu');
+       btn.style.cssText =
+         'border:none;background:transparent;padding:2px 8px;margin:0;' +
+         'font:inherit;white-space:pre;';
+-      btn.addEventListener('mousedown', function (ev) { ev.stopPropagation(); });
++      btn._wxShowMenu = function (first, again) {
++        return showMenuPopup(domId, btn, m.items || [], domId + ':' + idx, first, again);
++      };
++      titleBtns.push(btn);
++      // no focus for the title: the keys stay with the editor (an open
++      // menu takes its own), and Enter / Space never click the title
++      btn.addEventListener('mousedown', function (ev) {
++        ev.stopPropagation();
++        ev.preventDefault();
++      });
+       btn.addEventListener('click', function (ev) {
+         ev.stopPropagation();
+         if (menuChain.length) {
+           closeMenuPopup();
+         } else {
+-          showMenuPopup(domId, btn, m.items || [], domId + ':' + idx);
++          btn._wxShowMenu(false);
+         }
+       });
++      // with a menu bar menu open, the pointer on another title opens its
++      // menu (as on the desktop)
++      btn.addEventListener('mouseenter', function (ev) {
++        if (pointerStill(ev, bornAt)) return;
++        if (menuBarOpen && menuBarOpen.btn !== btn && menuBarOpen.bar === el &&
++            !menuChainDismiss)
++          btn._wxShowMenu(false);
++      });
+       el.appendChild(btn);
+       requestAnimationFrame(function () {
+         registryRegister(domId + ':menubartitle:' + idx, Object.assign({
+@@ -1500,6 +1972,26 @@
+         }, rectInfo(btn)));
+       });
+     });
++    if (inPlace) {
++      var btn = titleBtns[reopen.idx];
++      menuBarOpen = { bar: el, btn: btn };
++      btn.setAttribute('aria-expanded', 'true');
++      updateMenuRows(menuChain[0], menus[reopen.idx].items || []);
++    } else if (reopen && titleBtns[reopen.idx]) {
++      var pop = titleBtns[reopen.idx]._wxShowMenu(false, true);
++      var rows = pop._wx.rows;
++      pop.scrollTop = reopen.scroll;
++      if (reopen.sub >= 0 && rows[reopen.sub] && menuRowEnabled(rows[reopen.sub])) {
++        var sub = openSubmenu(pop, rows[reopen.sub], false);
++        if (reopen.subActive >= 0 && sub._wx.rows[reopen.subActive])
++          setMenuActive(sub, sub._wx.rows[reopen.subActive]);
++      } else if (reopen.active >= 0 && rows[reopen.active] && menuRowEnabled(rows[reopen.active])) {
++        setMenuActive(pop, rows[reopen.active]);
++        if (reopen.hover === reopen.active && rows[reopen.active]._wxItem.kind === 'submenu')
++          hoverOpenSubmenu(pop, rows[reopen.active]);
++      }
++      menuByKeys = reopen.keys;
++    }
+   };
+ 
+   // tools: [{id,label,tooltip,kind:'button'|'toggle'|'separator',
+diff --git a/include/wx/wasm/private/dom.h b/include/wx/wasm/private/dom.h
+index 54435a0..b018256 100644
+--- a/include/wx/wasm/private/dom.h
++++ b/include/wx/wasm/private/dom.h
+@@ -65,6 +65,10 @@ inline void wxDomSetText(int domId, const wxString& text)
+ #define wxDOM_EVENT_KEY_TAB static_cast<wxDomEventKind>(19)
+ #define wxDOM_EVENT_KEY_BACKTAB static_cast<wxDomEventKind>(20)
+ 
++// A menu bar menu was opened (wx-dom.js EVT.MENU_OPEN): its items' state is
++// brought up to date (wxEVT_UPDATE_UI) as when a native menu opens (iS1).
++#define wxDOM_EVENT_MENU_OPEN static_cast<wxDomEventKind>(21)
++
+ // Tab on a DOM control as natively: wxEVT_CHAR_HOOK (propagating to the
+ // dialog), then wxEVT_KEY_DOWN to the control's handler chain. True when one
+ // of them took it; the caller then leaves the focus alone (src/wasm/window.cpp).
+diff --git a/src/wasm/menu.cpp b/src/wasm/menu.cpp
+index e6baca4..77b5757 100644
+--- a/src/wasm/menu.cpp
++++ b/src/wasm/menu.cpp
+@@ -17,6 +17,11 @@
+ 
+ #include "wx/wasm/private/dom.h"
+ 
++#include "wx/bmpbndl.h"
++#include "wx/image.h"
++
++#include <unordered_map>
++
+ #if wxUSE_MENUBAR
+ 
+ // Refresh the DOM menubar (if any) that `menu` ultimately hangs off: a
+@@ -81,9 +86,87 @@ wxMenuItem *wxMenu::DoRemove(wxMenuItem *item)
+     return ret;
+ }
+ 
++// The id of an item's icon for the DOM menus (iS1): each distinct icon goes
++// to wx-dom.js once, as a PNG data URL (wxDomMenuIcon(id, url)), and the
++// items name it by its id, which keeps the menu JSON small. Known by its
++// pixels: KiCad makes new bitmaps for every context menu it builds. Drawn
++// 16 px wide, sent at 32 px for high-density screens. 0: no icon.
++static int WasmMenuIconId(const wxBitmapBundle& bundle)
++{
++    if ( !bundle.IsOk() )
++        return 0;
++
++    const wxBitmap bmp = bundle.GetBitmap(wxSize(32, 32));
++    if ( !bmp.IsOk() )
++        return 0;
++    const wxImage img = bmp.ConvertToImage();
++    if ( !img.IsOk() )
++        return 0;
++
++    // FNV-1a over the size and the pixels
++    wxUint64 hash = 1469598103934665603ULL;
++    const auto mix = [&hash](const unsigned char *p, size_t n)
++    {
++        for ( size_t i = 0; i < n; i++ )
++        {
++            hash ^= p[i];
++            hash *= 1099511628211ULL;
++        }
++    };
++    const int size[2] = { img.GetWidth(), img.GetHeight() };
++    mix(reinterpret_cast<const unsigned char *>(size), sizeof(size));
++    const size_t pixels = size_t(size[0]) * size_t(size[1]);
++    mix(img.GetData(), pixels * 3);
++    if ( img.HasAlpha() )
++        mix(img.GetAlpha(), pixels);
++
++    static std::unordered_map<wxUint64, int> s_ids;
++    static int s_lastId = 0;
++    const std::unordered_map<wxUint64, int>::const_iterator known = s_ids.find(hash);
++    if ( known != s_ids.end() )
++        return known->second;
++
++    const wxString url = wxDomBitmapToDataURL(bmp);
++    const int id = url.empty() ? 0 : ++s_lastId;
++    s_ids[hash] = id;
++    if ( id )
++    {
++        EM_ASM({ if (window.wxDomMenuIcon) window.wxDomMenuIcon($0, UTF8ToString($1)); },
++               id, (const char *)url.utf8_str());
++    }
++    return id;
++}
++
++// The accelerator an item had (iS1): an UPDATE_UI handler that sets the text
++// (KiCad's "Undo Move" over "Undo\tCtrl+Z", by wx's idle menu updates) drops
++// it from the label, so the menus showed no shortcut for Undo and Redo. The
++// last one seen per item (its pointer and id: a new item at a freed address
++// has its own id, or is the same action) is shown until the label has one
++// again.
++static wxString WasmItemAccel(const wxMenuItem *item)
++{
++    struct Seen { int id; wxString accel; };
++    static std::unordered_map<const wxMenuItem *, Seen> s_seen;
++
++    const wxString accel = item->GetItemLabel().AfterFirst(wxT('\t'));
++    if (!accel.empty())
++    {
++        if (s_seen.size() > 20000)
++            s_seen.clear();
++        Seen& seen = s_seen[item];
++        seen.id = item->GetId();
++        seen.accel = accel;
++        return accel;
++    }
++    const std::unordered_map<const wxMenuItem *, Seen>::const_iterator it = s_seen.find(item);
++    return it != s_seen.end() && it->second.id == item->GetId() ? it->second.accel : wxString();
++}
++
+ // Serializes this menu's items (recursing into submenus) to the JSON array
+-// consumed by the DOM menu popups: [{id,label,kind,checked,enabled,items}]
+-// with kind one of "normal" | "separator" | "check" | "radio" | "submenu".
++// consumed by the DOM menu popups: [{id,label,kind,checked,enabled,accel,
++// icon,items}] with kind one of "normal" | "separator" | "check" | "radio" |
++// "submenu"; accel (the accelerator's text, "Ctrl+Z") and icon (an id from
++// WasmMenuIconId) only when the item has them (iS1).
+ // Defined outside #if wxUSE_MENUBAR so wxWindowWasm::DoPopupMenu() can use it
+ // for standalone context menus.
+ wxString wxMenu::WasmItemsToJson() const
+@@ -121,13 +204,25 @@ wxString wxMenu::WasmItemsToJson() const
+         json += wxString::Format(wxT("{\"id\":%d,\"kind\":\"%s\","),
+                                  item->GetId(), kind);
+         json += wxT("\"label\":\"");
+-        // no mnemonics/accelerators in the browser menus (yet)
++        // no mnemonics in the browser menus; the accelerator follows
+         json += wxDomJsonEscape(item->GetItemLabelText());
+         json += wxString::Format(
+             wxT("\",\"checked\":%s,\"enabled\":%s"),
+             item->IsCheckable() && item->IsChecked() ? "true" : "false",
+             item->IsEnabled() ? "true" : "false");
+ 
++        if (!item->IsSeparator())
++        {
++            // as desktop menus show them: the accelerator ("Undo\tCtrl+Z"),
++            // right-aligned, and the icon (KiCad's menu icons) (iS1)
++            const wxString accel = WasmItemAccel(item);
++            if (!accel.empty())
++                json += wxT(",\"accel\":\"") + wxDomJsonEscape(accel) + wxT("\"");
++            const int icon = WasmMenuIconId(item->GetBitmapBundle());
++            if (icon)
++                json += wxString::Format(wxT(",\"icon\":%d"), icon);
++        }
++
+         if (item->GetSubMenu())
+             json += wxT(",\"items\":") + item->GetSubMenu()->WasmItemsToJson();
+ 
+@@ -391,6 +486,17 @@ bool wxMenuBar::WasmTranslateAccel(const wxKeyEvent& WXUNUSED(event))
+ 
+ void wxMenuBar::OnDomEvent(wxDomEventKind kind)
+ {
++    if (kind == wxDOM_EVENT_MENU_OPEN)
++    {
++        // A native menu updates its items (enabled, checked) from
++        // wxEVT_UPDATE_UI when it opens; the DOM menus were built once and
++        // showed every check mark cleared. Update them all and send the
++        // structure again: wx-dom.js shows the open menu anew (iS1).
++        UpdateMenus();
++        WasmRebuildMenus();
++        return;
++    }
++
+     if (kind == wxDOM_EVENT_MENU)
+     {
+         // Dispatch the activated item like the univ port does: toggle

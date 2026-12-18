@@ -1,0 +1,475 @@
+diff --git a/eeschema/is1_relink_symbols.h b/eeschema/is1_relink_symbols.h
+new file mode 100644
+index 0000000..c2c9c2d
+--- /dev/null
++++ b/eeschema/is1_relink_symbols.h
+@@ -0,0 +1,293 @@
++/*
++ * iS1 ECAD Editor (iSolution): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
++ *
++ * Switching placed symbols to another library link: the symbol editor's Save Symbol As ("Use the
++ * saved symbol on the schematic") and the agent's relink_symbols operation. What Change Symbol
++ * (DIALOG_CHANGE_SYMBOLS::processSymbols) does with its default options: the library id and the
++ * library copy of the symbol change; references, values, field texts, positions and attributes
++ * stay; fields the new symbol has and the placed one lacks are added; alternate pins the new
++ * symbol doesn't know are cleared. A symbol whose unit the new symbol doesn't have is left as it
++ * was. All in the caller's commit (one undo step).
++ */
++#ifndef IS1_RELINK_SYMBOLS_H
++#define IS1_RELINK_SYMBOLS_H
++
++#include <eeschema_settings.h>
++#include <lib_id.h>
++#include <lib_symbol.h>
++#include <sch_commit.h>
++#include <sch_edit_frame.h>
++#include <sch_field.h>
++#include <sch_pin.h>
++#include <sch_screen.h>
++#include <sch_sheet_path.h>
++#include <sch_symbol.h>
++#include <sch_view.h>
++#include <schematic.h>
++#include <string_utils.h>
++
++#include <map>
++#include <set>
++#include <vector>
++
++namespace IS1_RELINK
++{
++
++/// A placed symbol (one unit) and the sheets it is placed on (several for a reused sheet).
++struct PLACED
++{
++    SCH_SYMBOL*                 symbol = nullptr;
++    SCH_SCREEN*                 screen = nullptr;
++    std::vector<SCH_SHEET_PATH> instances;
++};
++
++
++/// Placed symbols that pass aMatch( symbol, sheet ), each once with all its sheets.
++template <typename MATCH>
++inline std::vector<PLACED> Find( SCH_EDIT_FRAME* aFrame, MATCH aMatch )
++{
++    std::vector<PLACED>          found;
++    std::map<SCH_SYMBOL*, size_t> index;
++
++    for( const SCH_SHEET_PATH& sheet : aFrame->Schematic().Hierarchy() )
++    {
++        SCH_SCREEN* screen = sheet.LastScreen();
++
++        if( !screen )
++            continue;
++
++        for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
++        {
++            SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
++
++            if( !aMatch( symbol, sheet ) )
++                continue;
++
++            auto it = index.find( symbol );
++
++            if( it == index.end() )
++            {
++                index[symbol] = found.size();
++                found.push_back( PLACED{ symbol, screen, { sheet } } );
++            }
++            else
++            {
++                found[it->second].instances.push_back( sheet );
++            }
++        }
++    }
++
++    return found;
++}
++
++
++/// Every placed symbol linked to aLibId.
++inline std::vector<PLACED> FindByLibId( SCH_EDIT_FRAME* aFrame, const LIB_ID& aLibId )
++{
++    return Find( aFrame,
++                 [&]( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& )
++                 {
++                     return aSymbol->GetLibId() == aLibId;
++                 } );
++}
++
++
++/// Every unit of the placed symbol with this UUID (the units share its reference).
++inline std::vector<PLACED> FindUnitsOf( SCH_EDIT_FRAME* aFrame, const KIID& aSymbolUuid )
++{
++    SCH_SHEET_PATH principalPath;
++    SCH_SHEET_LIST sheets = aFrame->Schematic().Hierarchy();
++    SCH_SYMBOL*    principal = dynamic_cast<SCH_SYMBOL*>( sheets.ResolveItem( aSymbolUuid, &principalPath, true ) );
++
++    if( !principal )
++        return {};
++
++    wxString principalRef;
++
++    if( principal->IsAnnotated( &principalPath ) )
++        principalRef = principal->GetRef( &principalPath, false );
++
++    return Find( aFrame,
++                 [&]( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSheet )
++                 {
++                     if( aSymbol == principal )
++                         return true;
++
++                     return !principalRef.IsEmpty() && aSymbol->IsAnnotated( &aSheet )
++                            && aSymbol->GetRef( &aSheet, false ) == principalRef;
++                 } );
++}
++
++
++/// Every placed unit whose reference (on any of its sheets) is in aRefs; aFound gets the
++/// references that matched.
++inline std::vector<PLACED> FindByRefs( SCH_EDIT_FRAME* aFrame, const std::set<wxString>& aRefs,
++                                       std::set<wxString>* aFound = nullptr )
++{
++    return Find( aFrame,
++                 [&]( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSheet )
++                 {
++                     const wxString ref = aSymbol->GetRef( &aSheet, false );
++
++                     if( !aRefs.count( ref ) )
++                         return false;
++
++                     if( aFound )
++                         aFound->insert( ref );
++
++                     return true;
++                 } );
++}
++
++
++/// The references of a placed symbol, for messages ("U1" or "U1, U1 (2nd sheet)": one per sheet).
++inline wxString References( const PLACED& aPlaced )
++{
++    std::set<wxString> refs;
++
++    for( const SCH_SHEET_PATH& sheet : aPlaced.instances )
++        refs.insert( aPlaced.symbol->GetRef( &sheet, false ) );
++
++    wxString out;
++
++    for( const wxString& ref : refs )
++        out << ( out.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) << UnescapeString( ref );
++
++    return out;
++}
++
++
++struct RESULT
++{
++    std::vector<wxString> relinked;   ///< references now linked to the new id
++    std::vector<wxString> skipped;    ///< "U3: the new symbol has 1 unit, U3 is unit 2"
++};
++
++
++/**
++ * Link aPlaced to aNewId with aLibSymbol (flattened here) as their library copy, in aCommit. A
++ * placed value equal to the old library item name follows to the new name when the new symbol's
++ * value is its name (Save As with the value following the name).
++ */
++inline RESULT Relink( SCH_EDIT_FRAME* aFrame, SCH_COMMIT& aCommit, std::vector<PLACED>& aPlaced,
++                      const LIB_ID& aNewId, const LIB_SYMBOL& aLibSymbol )
++{
++    RESULT result;
++
++    std::unique_ptr<LIB_SYMBOL> probe = aLibSymbol.Flatten();
++
++    if( !probe )
++        return result;
++
++    const int      unitCount = std::max( 1, probe->GetUnitCount() );
++    const wxString newValue = probe->GetValueField().GetText();
++    const wxString newName = aNewId.GetUniStringLibItemName();
++
++    std::vector<PLACED*> todo;
++
++    for( PLACED& placed : aPlaced )
++    {
++        if( !placed.symbol || !placed.screen || placed.instances.empty() )
++            continue;
++
++        if( placed.symbol->GetUnit() > unitCount )
++        {
++            result.skipped.push_back( wxString::Format( _( "%s: %s has %d unit(s), the placed symbol is unit %d" ),
++                                                        References( placed ), UnescapeString( aNewId.Format() ),
++                                                        unitCount, placed.symbol->GetUnit() ) );
++            continue;
++        }
++
++        todo.push_back( &placed );
++    }
++
++    // Removing the symbol needs to be done before the LIB_SYMBOL is changed to prevent stale
++    // library symbols in the schematic file (as processSymbols).
++    for( PLACED* placed : todo )
++    {
++        placed->screen->Remove( placed->symbol );
++        aCommit.Modified( placed->symbol, static_cast<SCH_SYMBOL*>( placed->symbol->Clone() ), placed->screen );
++    }
++
++    for( PLACED* placed : todo )
++    {
++        SCH_SYMBOL*    symbol = placed->symbol;
++        const wxString oldName = symbol->GetLibId().GetUniStringLibItemName();
++
++        if( symbol->GetLibId() != aNewId )
++            symbol->SetLibId( aNewId );
++
++        symbol->SetLibSymbol( aLibSymbol.Flatten().release() );
++
++        // The value followed the old name (Device:R's "R"): it follows the new one.
++        if( !symbol->IsPower() && newValue == newName
++                && symbol->GetField( FIELD_T::VALUE )->GetText() == oldName )
++        {
++            symbol->SetValueFieldText( UnescapeString( newName ) );
++        }
++
++        // Private library fields stay as the library has them; fields only the new symbol has
++        // are added (where the library puts them).
++        for( SCH_FIELD& field : symbol->GetFields() )
++        {
++            if( !field.IsPrivate() )
++                continue;
++
++            SCH_FIELD* libField = field.IsMandatory() ? symbol->GetLibSymbolRef()->GetField( field.GetId() )
++                                                      : symbol->GetLibSymbolRef()->GetField( field.GetName() );
++
++            if( libField )
++                field.SetText( libField->GetText() );
++        }
++
++        std::vector<SCH_FIELD*> libFields;
++        symbol->GetLibSymbolRef()->GetFields( libFields );
++
++        for( SCH_FIELD* libField : libFields )
++        {
++            if( libField->IsMandatory() || symbol->GetField( libField->GetName() ) )
++                continue;
++
++            SCH_FIELD* schField = symbol->AddField( SCH_FIELD( symbol, FIELD_T::USER, libField->GetName() ) );
++            schField->SetAttributes( *libField );
++            schField->SetVisible( libField->IsVisible() );
++            schField->SetText( libField->GetText() );
++            schField->SetTextPos( symbol->GetPosition() + libField->GetTextPos() );
++            schField->SetPrivate( libField->IsPrivate() );
++        }
++
++        symbol->SetSchSymbolLibraryName( wxEmptyString );
++        placed->screen->Append( symbol );
++
++        if( aFrame->eeconfig() && aFrame->eeconfig()->m_AutoplaceFields.enable )
++        {
++            AUTOPLACE_ALGO fieldsAutoplaced = symbol->GetFieldsAutoplaced();
++
++            if( fieldsAutoplaced == AUTOPLACE_AUTO || fieldsAutoplaced == AUTOPLACE_MANUAL )
++                symbol->AutoplaceFields( placed->screen, fieldsAutoplaced );
++        }
++
++        // Alternate pins the new symbol doesn't have (or that name the pin itself) are cleared.
++        for( const SCH_SHEET_PATH& instance : placed->instances )
++        {
++            for( SCH_PIN* pin : symbol->GetPins( &instance ) )
++            {
++                if( !pin->GetAlt().IsEmpty()
++                        && ( pin->GetAlt() == pin->GetBaseName() || pin->GetAlternates().count( pin->GetAlt() ) == 0 ) )
++                {
++                    pin->SetAlt( wxEmptyString );
++                }
++            }
++        }
++
++        aFrame->GetCanvas()->GetView()->Update( symbol );
++        result.relinked.push_back( References( *placed ) );
++    }
++
++    aFrame->GetCurrentSheet().UpdateAllScreenReferences();
++    return result;
++}
++
++} // namespace IS1_RELINK
++
++#endif // IS1_RELINK_SYMBOLS_H
+diff --git a/eeschema/symbol_editor/symbol_editor.cpp b/eeschema/symbol_editor/symbol_editor.cpp
+index 8499a32..c0da2bc 100644
+--- a/eeschema/symbol_editor/symbol_editor.cpp
++++ b/eeschema/symbol_editor/symbol_editor.cpp
+@@ -54,6 +54,7 @@
+ #include <widgets/symbol_library_save_as_filedlg_hook.h>
+ #include <io/kicad/kicad_io_utils.h>
+ #include <libraries/symbol_library_adapter.h>
++#include <is1_relink_symbols.h>
+ 
+ 
+ void SYMBOL_EDIT_FRAME::UpdateTitle()
+@@ -701,6 +702,9 @@ public:
+             newName = resolveConflict( newName, aNewLibName );
+             new_symbol.SetName( newName );
+ 
++            if( i == 0 )
++                m_savedName = newName;   // is1: the name the leaf got (Rename All may suffix it)
++
+             if( m_valueFollowsName )
+                 new_symbol.GetValueField().SetText( newName );
+ 
+@@ -726,6 +730,9 @@ public:
+         return true;
+     }
+ 
++    /// is1: the name the symbol the user named was saved under.
++    const wxString& GetSavedName() const { return m_savedName; }
++
+ private:
+     wxString resolveConflict( const wxString& proposed, const wxString& aNewLibName ) const
+     {
+@@ -762,6 +769,7 @@ private:
+     LIB_SYMBOL_LIBRARY_MANAGER& m_libMgr;
+     CONFLICT_STRATEGY           m_strategy;
+     bool                        m_valueFollowsName;
++    wxString                    m_savedName;
+ };
+ 
+ 
+@@ -784,12 +792,14 @@ public:
+         wxString                                  m_LibraryName;
+         bool                                      m_FlattenSymbol;
+         SYMBOL_SAVE_AS_HANDLER::CONFLICT_STRATEGY m_ConflictStrategy;
++        bool                                      m_UseOnSchematic = false;   // is1
+     };
+ 
+     SAVE_SYMBOL_AS_DIALOG( SYMBOL_EDIT_FRAME* aParent,
+                            PARAMS& aParams,
+                            SymLibNameValidator aValidator,
+-                           const std::vector<wxString>& aParentSymbolNames ) :
++                           const std::vector<wxString>& aParentSymbolNames,
++                           int aPlacedCount = 0 ) :
+             EDA_LIST_DIALOG( aParent, _( "Save Symbol As" ), false ),
+             m_validator( std::move( aValidator ) ),
+             m_params( aParams )
+@@ -807,6 +817,14 @@ public:
+                     &m_params.m_FlattenSymbol );
+         }
+ 
++        // is1: the placed symbol(s) switch to the saved symbol's library link (Change Symbol's
++        // default options: their fields and positions stay), once the library has been saved.
++        if( aPlacedCount > 0 )
++        {
++            AddExtraCheckbox( wxString::Format( _( "Use the saved symbol on the schematic (%d placed; saves the library)" ), aPlacedCount ),
++                              &m_params.m_UseOnSchematic );
++        }
++
+         aParent->GetLibraryItemsForListDialog( headers, itemsToDisplay );
+         initDialog( headers, itemsToDisplay, m_params.m_LibraryName );
+ 
+@@ -1026,10 +1044,21 @@ void SYMBOL_EDIT_FRAME::saveSymbolCopyAs( bool aOpenCopy )
+         strategy,
+     };
+ 
++    // is1: the placed symbols Save As can relink: the one this editor was opened from (with its
++    // other units), else every placed symbol linked to the library symbol being saved.
++    SCH_EDIT_FRAME* schframe = static_cast<SCH_EDIT_FRAME*>( Kiway().Player( FRAME_SCH, false ) );
++    std::vector<IS1_RELINK::PLACED> placed;
++
++    if( schframe )
++    {
++        placed = IsSymbolFromSchematic() ? IS1_RELINK::FindUnitsOf( schframe, m_schematicSymbolUUID )
++                                         : IS1_RELINK::FindByLibId( schframe, old_lib_id );
++    }
++
+     // Keep asking the user for a new name until they give a valid one or cancel the operation
+     while( !done )
+     {
+-        SAVE_SYMBOL_AS_DIALOG dlg( this, params, dialogValidatorFunc, parentSymbolNames );
++        SAVE_SYMBOL_AS_DIALOG dlg( this, params, dialogValidatorFunc, parentSymbolNames, (int) placed.size() );
+ 
+         int ret = dlg.ShowModal();
+ 
+@@ -1065,6 +1094,81 @@ void SYMBOL_EDIT_FRAME::saveSymbolCopyAs( bool aOpenCopy )
+ 
+     SyncLibraries( false );
+ 
++    // is1: until its library is saved, the copy exists only in this editor's buffer: a placed
++    // symbol linked to it then names a symbol the schematic's libraries don't have (ERC: "symbol
++    // not found" once the design is opened again). With "Use the saved symbol on the schematic"
++    // the copy's library is saved first (with any other unsaved change in it), and the placed
++    // symbols are relinked only when that succeeded.
++    bool libSaved = false;
++
++    if( params.m_UseOnSchematic )
++    {
++        libSaved = saveLibrary( params.m_LibraryName, false );
++
++        if( libSaved )
++        {
++            UpdateTitle();
++        }
++        else
++        {
++            ShowInfoBarWarning( wxString::Format( _( "Library '%s' wasn't saved: the placed symbols keep their "
++                                                     "link. Save the library, then use Change Symbol." ),
++                                                  params.m_LibraryName ) );
++        }
++    }
++
++    // is1: "Use the saved symbol on the schematic": the placed symbols now link to the copy.
++    // Looked up again: the dialogs above ran the event loop, where a collaborator's change, the
++    // agent or an undo may have deleted or replaced symbols (or closed the schematic editor)
++    // since the count the dialog showed.
++    if( libSaved )
++    {
++        schframe = static_cast<SCH_EDIT_FRAME*>( Kiway().Player( FRAME_SCH, false ) );
++        placed.clear();
++
++        if( schframe )
++        {
++            placed = IsSymbolFromSchematic() ? IS1_RELINK::FindUnitsOf( schframe, m_schematicSymbolUUID )
++                                             : IS1_RELINK::FindByLibId( schframe, old_lib_id );
++        }
++    }
++
++    if( libSaved && schframe && !placed.empty() )
++    {
++        const wxString savedName = saver.GetSavedName().IsEmpty() ? params.m_SymbolName : saver.GetSavedName();
++        LIB_SYMBOL*    saved = m_libMgr->GetSymbol( savedName, params.m_LibraryName );
++        LIB_ID         newId( params.m_LibraryName, savedName );
++
++        if( saved )
++        {
++            SCH_COMMIT         commit( schframe );
++            IS1_RELINK::RESULT result = IS1_RELINK::Relink( schframe, commit, placed, newId, *saved );
++
++            if( !commit.Empty() )
++                commit.Push( _( "Use Saved Symbol" ) );
++
++            if( IsSymbolFromSchematic() && !result.relinked.empty() )
++            {
++                // This editor now edits the relinked schematic symbol: its library is the new one.
++                LIB_SYMBOL* current = GetCurSymbol();
++
++                if( current )
++                    current->SetLibId( newId );
++            }
++
++            wxString msg = wxString::Format( _( "%d placed symbol(s) now use %s." ), (int) result.relinked.size(),
++                                             UnescapeString( newId.Format() ) );
++
++            for( const wxString& skipped : result.skipped )
++                msg << wxS( " " ) << skipped << wxS( "." );
++
++            if( result.skipped.empty() )
++                ShowInfoBarMsg( msg );
++            else
++                ShowInfoBarWarning( msg );
++        }
++    }
++
+     if( aOpenCopy )
+         LoadSymbol( params.m_SymbolName, params.m_LibraryName, 1 );
+ }

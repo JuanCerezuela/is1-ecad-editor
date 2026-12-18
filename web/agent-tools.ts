@@ -1159,6 +1159,7 @@ const GROUPS: Group[] = [
       add_symbol: ["ecad_add_symbol", "eeschema"], annotate: ["ecad_annotate", "eeschema"],
       edit_items: ["ecad_edit_items", "eeschema"],
       new_sheet: ["ecad_new_sheet", "eeschema"], add_sheet_pins: ["ecad_add_sheet_pins", "eeschema"],
+      relink_symbols: ["ecad_relink_symbols", "eeschema"],
     },
   },
   {

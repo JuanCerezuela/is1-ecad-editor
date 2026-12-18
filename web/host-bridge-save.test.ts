@@ -14,6 +14,7 @@ const dir = mkdtempSync(path.join(tmpdir(), "is1-host-bridge-"));
 copyFileSync(path.join(here, "host-bridge.ts"), path.join(dir, "host-bridge.ts"));
 copyFileSync(path.join(here, "save-failure.ts"), path.join(dir, "is1-save-failure.ts"));
 copyFileSync(path.join(here, "project-file-sync.ts"), path.join(dir, "is1-project-file-sync.ts")); // its name in the editor (rebrand.py)
+copyFileSync(path.join(here, "demo-lock.ts"), path.join(dir, "is1-demo-lock.ts"));
 writeFileSync(path.join(dir, "error-reporting.ts"), 'export const currentRoute = () => ({ app: "pcbnew", file: "a.kicad_pcb" });\n');
 
 const sent: Record<string, unknown>[] = [];

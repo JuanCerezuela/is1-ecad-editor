@@ -1,0 +1,182 @@
+diff --git a/wasm/bindings/is1_agent_common.h b/wasm/bindings/is1_agent_common.h
+index 27f5f17..877af05 100644
+--- a/wasm/bindings/is1_agent_common.h
++++ b/wasm/bindings/is1_agent_common.h
+@@ -58,7 +58,7 @@ namespace is1_agent
+ {
+ using json = nlohmann::json;
+ 
+-inline int version() { return 4; }   // 2: layers/stackup, libraries, sheets, Specctra; 3: import_altium; 4: import_project
++inline int version() { return 5; }   // 2: layers/stackup, libraries, sheets, Specctra; 3: import_altium; 4: import_project; 5: relink_symbols
+ 
+ inline std::string u8( const wxString& aText ) { return std::string( aText.utf8_str() ); }
+ inline wxString    wx( const std::string& aText ) { return wxString::FromUTF8( aText.c_str() ); }
+diff --git a/wasm/bindings/is1_agent_sch.h b/wasm/bindings/is1_agent_sch.h
+index 7f373ff..953ff41 100644
+--- a/wasm/bindings/is1_agent_sch.h
++++ b/wasm/bindings/is1_agent_sch.h
+@@ -21,6 +21,7 @@
+  *                  SCH_EDIT_FRAME::AnnotateSymbols as DIALOG_ANNOTATE, one commit
+  *   add_symbol     {lib_id, x, y, unit, rotation, mirror, ref?, value?, footprint?, fields?}
+  *                  change: SCH_DRAWING_TOOLS::PlaceSymbol's body on the sheet on screen
++ *   relink_symbols {refs, lib_id}  change: another library link for placed symbols (is1_agent_sch3.h)
+  */
+ #pragma once
+ 
+@@ -903,6 +904,8 @@ inline json addSymbol( SCH_EDIT_FRAME* fr, const json& aReq )
+ } // namespace is1_agent
+ 
+ #include "is1_agent_sch2.h"
++// Library links (patch 0011): relink_symbols.
++#include "is1_agent_sch3.h"
+ 
+ namespace is1_agent
+ {
+@@ -953,6 +956,8 @@ inline std::string call( std::string aJson )
+         onCoroutine( fr, id, [fr, req]() { return addSymbol( fr, req ); } );
+     else if( sch2::dispatch( fr, op, req, id ) )
+         ;
++    else if( sch3::dispatch( fr, op, req, id ) )
++        ;
+     else
+     {
+         finish( id, fail( "INVALID", "Unknown op " + op ) );
+diff --git a/wasm/bindings/is1_agent_sch3.h b/wasm/bindings/is1_agent_sch3.h
+new file mode 100644
+index 0000000..9594903
+--- /dev/null
++++ b/wasm/bindings/is1_agent_sch3.h
+@@ -0,0 +1,133 @@
++/*
++ * iS1 ECAD Editor: the schematic's library links (patch 0011). Included by is1_agent_sch.h after
++ * is1_agent_sch2.h, outside any namespace; uses that file's helpers.
++ *
++ *   relink_symbols   {refs: ["U1", "U2", ...], lib_id: "LIB:NAME"}  change: the placed symbols
++ *                    of these references (every unit, every sheet) switch to another library
++ *                    link, as Change Symbol with its default options (KiCad's
++ *                    is1_relink_symbols.h, which the symbol editor's Save Symbol As uses too):
++ *                    the library copy and id change, references, values, field texts, positions
++ *                    and attributes stay; one commit
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <is1_relink_symbols.h>
++
++namespace is1_agent
++{
++namespace sch3
++{
++using namespace is1_agent::sch;
++
++inline json relinkSymbols( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    LIB_ID id;
++
++    if( id.Parse( wx( aReq.value( "lib_id", "" ) ) ) >= 0 || !id.IsValid() )
++        return fail( "INVALID", "Give lib_id as LIBRARY:SYMBOL, e.g. Device:R" );
++
++    std::set<wxString> refs;
++    json               unannotated = json::array();
++
++    for( const std::string& ref : strings( aReq.value( "refs", json() ) ) )
++    {
++        // "R?" is the reference of every symbol not annotated yet: it would relink all of them.
++        if( !ref.empty() && ref.back() == '?' )
++            unannotated.push_back( ref );
++        else if( !ref.empty() )
++            refs.insert( wx( ref ) );
++    }
++
++    if( refs.empty() && !unannotated.empty() )
++        return fail( "INVALID", "Not annotated: " + unannotated.dump() + " names every such symbol; annotate first (ecad_annotate), then give their references" );
++
++    if( refs.empty() )
++        return fail( "INVALID", "Give refs, the references to relink, e.g. [\"U1\", \"U2\"]" );
++
++    LIB_SYMBOL* lib = fr->GetLibSymbol( id );      // owned by the library cache
++
++    if( !lib )
++        return fail( "NOT_FOUND", "No symbol " + aReq.value( "lib_id", "" ) + " in the libraries: ecad_search_library finds one" );
++
++    std::set<wxString>              found;
++    std::vector<IS1_RELINK::PLACED> placed = IS1_RELINK::FindByRefs( fr, refs, &found );
++
++    json missing = json::array();
++
++    for( const wxString& ref : refs )
++    {
++        if( !found.count( ref ) )
++            missing.push_back( u8( ref ) );
++    }
++
++    if( placed.empty() )
++        return fail( "NOT_FOUND", "None of " + missing.dump() + " is placed in the schematic (ecad_inspect find_components)" );
++
++    json from = json::object();
++
++    for( const IS1_RELINK::PLACED& p : placed )
++    {
++        for( const SCH_SHEET_PATH& sheet : p.instances )
++        {
++            if( pluginHeld( p.symbol ) )
++                return fail( "HELD", "A collaborator is editing " + u8( p.symbol->GetRef( &sheet ) ) + ": ask them, or relink later" );
++
++            from[u8( UnescapeString( p.symbol->GetRef( &sheet, false ) ) )] = u8( UnescapeString( p.symbol->GetLibId().Format() ) );
++        }
++    }
++
++    SCH_COMMIT         commit( fr );
++    IS1_RELINK::RESULT result = IS1_RELINK::Relink( fr, commit, placed, id, *lib );
++
++    if( !commit.Empty() )
++        commit.Push( _( "Relink Symbols" ) );
++
++    json relinked = json::array(), skipped = json::array();
++
++    for( const wxString& r : result.relinked )
++        relinked.push_back( u8( r ) );
++
++    for( const wxString& s : result.skipped )
++        skipped.push_back( u8( s ) );
++
++    json out{ { "kind", "relink_symbols" }, { "lib_id", u8( UnescapeString( id.Format() ) ) },
++              { "relinked", relinked }, { "previous", from } };
++
++    if( !skipped.empty() )
++        out["skipped"] = skipped;
++
++    if( !missing.empty() )
++        out["not_found"] = missing;
++
++    if( !unannotated.empty() )
++        out["not_annotated"] = unannotated;
++
++    if( relinked.empty() )
++        out["note"] = "Nothing relinked: see skipped";
++    else
++        out["note"] = "One undo step; run ecad_update_pcb if the footprint or pins changed";
++
++    return done( out );
++}
++
++inline bool dispatch( SCH_EDIT_FRAME* fr, const std::string& op, const json& req, int id )
++{
++    if( op == "relink_symbols" )
++        onCoroutine( fr, id, [fr, req]() { return relinkSymbols( fr, req ); } );
++    else
++        return false;
++
++    return true;
++}
++
++} // namespace sch3
++} // namespace is1_agent
++
++#endif // __EMSCRIPTEN__

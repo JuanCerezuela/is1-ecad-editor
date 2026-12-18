@@ -378,6 +378,9 @@ sub(f'{SA}/src/lib/api.ts', 'import { client, problemReportClient } from "./cont
     'report fitting and notice imports')
 write(f'{SA}/src/lib/is1-report-fit.ts', ours('report-fit.ts'), '"Report a problem" within the proxy\'s body limit (new)')
 write(f'{SA}/src/lib/is1-save-failure.ts', ours('save-failure.ts'), 'what a save the PDM did not take means for the user (new)')
+# iS1 PDM's demo jail inside the editor (CHANGES-IS1-ECAD.md 48): with window.is1Policy.exports false
+# the host bridge refuses "download" and the agent tools that return a file's content.
+write(f'{SA}/src/lib/is1-demo-lock.ts', ours('demo-lock.ts'), 'the demo jail: no download, no file-content agent tools (new)')
 
 # A save without a clear answer (429, 5xx, no answer: PCBJam's "unknown", which blocks the file for
 # the session) is settled by asking the server what it has (is1-save-retry.ts): published, or not

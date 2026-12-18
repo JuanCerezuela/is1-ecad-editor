@@ -34,6 +34,9 @@
 //                                                  one display frame of the page's 3D mouse (WebHID, iS1 PDM
 //                                                  Web's ecadSpaceMouse.ts): KiCad moves the view of its
 //                                                  focused window (is1SpaceMouseMove, patches/kicad/)
+//   In iS1 PDM's demo jail (window.is1Policy.exports === false, is1-demo-lock.ts): "download" is
+//   refused ("downloaded" with files: [] and the notice), "tools" leaves out the tools that return a
+//   file's content or make files, "call" refuses them and a result carries no files.
 //   { target: "is1-ecad", type: "spacemouse-button", n }
 //                                                  a button of the 3D mouse went down (1 left, 2 right)
 //
@@ -47,6 +50,7 @@
 import { currentRoute } from "./error-reporting";
 import { notSavedMessage, type SaveOutcomeLike } from "./is1-save-failure";
 import { startProjectFileSync } from "./is1-project-file-sync";
+import { DEMO_NOTICE, demoLocked, demoRefusal, demoToolSpecs } from "./is1-demo-lock";
 
 /** The agent tools (lib/agent-tools.ts), loaded the first time the page asks for them. */
 let toolsModule: Promise<typeof import("./agent-tools")> | null = null;
@@ -215,6 +219,11 @@ function spaceMouse(data: { type?: unknown; d?: unknown; n?: unknown }): void {
 
 /** The blocked files (or, with none, the open one) as the editor holds them now, as browser downloads. */
 async function download(): Promise<void> {
+  if (demoLocked()) {
+    showNotice(DEMO_NOTICE);
+    post({ type: "downloaded", files: [], error: DEMO_NOTICE });
+    return;
+  }
   const FS = (window as unknown as { FS?: { readFile(p: string): Uint8Array } }).FS;
   const files = blockedSaves.size ? [...blockedSaves] : [currentRoute().file].filter((f): f is string => !!f);
   if (!FS || !locateFile || !files.length) {
@@ -247,6 +256,9 @@ async function download(): Promise<void> {
   }
   post({ type: "downloaded", files: done, ...(done.length ? {} : { error: "The file isn't in the editor's memory." }) });
 }
+
+/** For the unit tests (demo-lock.test.ts). */
+export const _hostDownload = download;
 
 // ---------------------------------------------------------------- the stall watchdog
 //
@@ -444,7 +456,7 @@ export function initHostBridge(): void {
     else if (data.type === "download") void download();
     else if (data.type === "tools") {
       void agentTools().then(
-        (tools) => post({ type: "tools", tools: tools.toolSpecs() }),
+        (tools) => post({ type: "tools", tools: demoLocked() ? demoToolSpecs(tools.toolSpecs()) : tools.toolSpecs() }),
         () => post({ type: "tools", tools: [], error: "The agent tools could not be loaded" }),
       );
     } else if (data.type === "call") {
@@ -452,10 +464,12 @@ export function initHostBridge(): void {
       const answer = (reply: Record<string, unknown>) => post({ type: "result", id, ...reply });
       if (typeof data.tool !== "string") { answer({ ok: false, error: "A call names its tool" }); return; }
       const tool = data.tool;
+      const refused = demoLocked() ? demoRefusal(tool, data.args) : null;
+      if (refused) { answer({ ok: false, error: refused }); return; }
       void agentTools()
         .then((tools) => tools.callTool(tool, data.args))
         .then(
-          (out) => answer({ ok: true, result: out.result, ...(out.files ? { files: out.files } : {}) }),
+          (out) => answer({ ok: true, result: out.result, ...(out.files && !demoLocked() ? { files: out.files } : {}) }),
           (error) => answer({ ok: false, error: error instanceof Error ? error.message : String(error) }),
         );
     }

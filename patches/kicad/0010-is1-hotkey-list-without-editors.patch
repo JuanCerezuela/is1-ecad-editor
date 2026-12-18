@@ -1,0 +1,21 @@
+diff --git a/common/dialogs/dialog_hotkey_list.cpp b/common/dialogs/dialog_hotkey_list.cpp
+index 1f818b4d..bd8d2ee4 100644
+--- a/common/dialogs/dialog_hotkey_list.cpp
++++ b/common/dialogs/dialog_hotkey_list.cpp
+@@ -51,10 +51,14 @@ DIALOG_LIST_HOTKEYS::DIALOG_LIST_HOTKEYS( EDA_BASE_FRAME* aParent ):
+     }
+ 
+     kiface = Kiway().KiFACE( KIWAY::FACE_SCH );
+-    kiface->GetActions( m_hk_list->ActionsList() );
++
++    if( kiface ) // is1: null in the PCB Calculator's program (no schematic or board kiface)
++        kiface->GetActions( m_hk_list->ActionsList() );
+ 
+     kiface = Kiway().KiFACE( KIWAY::FACE_PCB );
+-    kiface->GetActions( m_hk_list->ActionsList() );
++
++    if( kiface ) // is1: null in the PCB Calculator's program (no schematic or board kiface)
++        kiface->GetActions( m_hk_list->ActionsList() );
+ 
+     kiface = Kiway().KiFACE( KIWAY::FACE_GERBVIEW );
+ 

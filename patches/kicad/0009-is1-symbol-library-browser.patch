@@ -1,0 +1,20 @@
+diff --git a/eeschema/eeschema.cpp b/eeschema/eeschema.cpp
+--- a/eeschema/eeschema.cpp
++++ b/eeschema/eeschema.cpp
+@@ -224,12 +224,11 @@ static struct IFACE : public KIFACE_BASE, public UNITS_PROVIDER
+         }
+ 
+         case FRAME_SCH_VIEWER:
+-#ifdef __EMSCRIPTEN__
+-            // WASM build: symbol viewer is not supported.
+-            return nullptr;
+-#else
++            // iS1: the Symbol Library Browser in the browser too (View › Symbol Library Browser did
++            // nothing: this returned no frame). Its libraries come from the same library table as the
++            // symbol chooser's (the PCBJAM plugin, KiCad's libraries fetched when one is opened), as
++            // the Footprint Library Browser's do.
+             return new SYMBOL_VIEWER_FRAME( aKiway, aParent );
+-#endif
+ 
+         case FRAME_SYMBOL_CHOOSER:
+         {

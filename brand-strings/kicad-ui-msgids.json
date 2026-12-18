@@ -1,0 +1,1449 @@
+[
+ {
+  "msgid": "KiCad 3D Viewer",
+  "refs": [
+   "3d-viewer/3d_viewer/eda_3d_viewer_frame.cpp",
+   "resources/linux/metainfo/org.kicad.kicad.metainfo.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Image Converter",
+  "refs": [
+   "bitmap2component/bitmap2cmp_frame.cpp",
+   "resources/linux/launchers/org.kicad.bitmap2component.desktop.in"
+  ]
+ },
+ {
+  "msgid": "Symbol (.kicad_sym file)",
+  "refs": [
+   "bitmap2component/bitmap2cmp_panel_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Footprint (.kicad_mod file)",
+  "refs": [
+   "bitmap2component/bitmap2cmp_panel_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Drawing Sheet (.kicad_wks file)",
+  "refs": [
+   "bitmap2component/bitmap2cmp_panel_base.cpp"
+  ]
+ },
+ {
+  "msgid": "This operating system is not supported by KiCad and its dependencies.",
+  "refs": [
+   "common/common.cpp"
+  ]
+ },
+ {
+  "msgid": "Any issues with KiCad on this system cannot be reported to the official bugtracker.",
+  "refs": [
+   "common/common.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad",
+  "refs": [
+   "common/design_block_io.cpp",
+   "resources/linux/launchers/org.kicad.kicad.desktop.in",
+   "resources/linux/metainfo/org.kicad.kicad.metainfo.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Design Block folders",
+  "refs": [
+   "common/design_block_io.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad credits",
+  "refs": [
+   "common/dialog_about/dialog_about.cpp"
+  ]
+ },
+ {
+  "msgid": "Copy the version info (iS1 ECAD Editor and its KiCad base) to the clipboard",
+  "refs": [
+   "common/dialog_about/dialog_about_base.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad found auto-saved changes from a previous session. This usually means KiCad closed unexpectedly while you had unsaved work.",
+  "refs": [
+   "common/dialogs/dialog_autosave_recovery_base.cpp"
+  ]
+ },
+ {
+  "msgid": "The next time KiCad is launched, any paths that have already\nbeen defined are honored and any settings defined in the path\nconfiguration dialog are ignored.  If you did not intend for\nthis behavior, either rename any conflicting entries or remove\nthe external environment variable(s) from your system.",
+  "refs": [
+   "common/dialogs/dialog_configure_paths.cpp"
+  ]
+ },
+ {
+  "msgid": "This project file contains multiple PCB+Schematic combinations.\nChoose which one should be imported to KiCad.",
+  "refs": [
+   "common/dialogs/dialog_import_choose_project_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Set the scale for the canvas.\n\nOn high-DPI displays on some platforms, KiCad cannot determine the scaling factor. In this case you may need to set this to a value to match your system's DPI scaling. 2.0 is a common value. \n\nIf this does not match the system DPI scaling, the canvas will not match the window size and cursor position.",
+  "refs": [
+   "common/dialogs/panel_common_settings.cpp"
+  ]
+ },
+ {
+  "msgid": "Software graphics (for computers which do not support KiCad's hardware acceleration requirements)",
+  "refs": [
+   "common/dialogs/panel_common_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "When enabled, KiCad will use default system cursors instead of custom ones",
+  "refs": [
+   "common/dialogs/panel_common_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Use the default KiCad icon size in the toolbars",
+  "refs": [
+   "common/dialogs/panel_common_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Project: store backups and autosave files inside the project directory.\nUser: store them in your KiCad user data directory.",
+  "refs": [
+   "common/dialogs/panel_common_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad can anonymously report crashes and special event data to developers in order to aid identifying critical bugs across the user base more effectively and help profile functionality to guide improvements.\n\nTo link automatic reports from the same KiCad install, a unique identifier is generated that is completely random, and is only used for the purposes of crash reporting. No personally identifiable information (PII) including IP address is stored or connected to this identifier. You may reset this id at anytime on the Preferences page for Data Collection.\n\nIf you choose to voluntarily participate, KiCad will automatically handle sending said reports when crashes or events occur. Your design files such as schematic or PCB are never shared in this process.",
+  "refs": [
+   "common/dialogs/panel_data_collection_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Select one or more rows containing libraries to save as current KiCad format.",
+  "refs": [
+   "common/dialogs/panel_design_block_lib_table.cpp",
+   "eeschema/dialogs/panel_sym_lib_table.cpp",
+   "pcbnew/dialogs/panel_fp_lib_table.cpp"
+  ]
+ },
+ {
+  "msgid": "Save '%s' as current KiCad format and replace entry in table?",
+  "refs": [
+   "common/dialogs/panel_design_block_lib_table.cpp",
+   "pcbnew/dialogs/panel_fp_lib_table.cpp"
+  ]
+ },
+ {
+  "msgid": "Save %d libraries as current KiCad format and replace entries in table?",
+  "refs": [
+   "common/dialogs/panel_design_block_lib_table.cpp",
+   "pcbnew/dialogs/panel_fp_lib_table.cpp"
+  ]
+ },
+ {
+  "msgid": "Check for KiCad updates on startup",
+  "refs": [
+   "common/dialogs/panel_packages_and_updates_base.cpp",
+   "common/dialogs/panel_startwizard_privacy_base.cpp"
+  ]
+ },
+ {
+  "msgid": "This installation of KiCad does not have API support enabled.",
+  "refs": [
+   "common/dialogs/panel_plugin_settings.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad API is not enabled; external Python plugins will not be available",
+  "refs": [
+   "common/dialogs/panel_plugin_settings.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad API",
+  "refs": [
+   "common/dialogs/panel_plugin_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "When the KiCad API is enabled, plugins and other software running on this computer can connect to KiCad.",
+  "refs": [
+   "common/dialogs/panel_plugin_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Enable KiCad API",
+  "refs": [
+   "common/dialogs/panel_plugin_settings_base.cpp",
+   "kicad/pcm/pcm.cpp"
+  ]
+ },
+ {
+  "msgid": "Enable the KiCad API.  Doing so will allow third-party software running on your computer to access KiCad.",
+  "refs": [
+   "common/dialogs/panel_plugin_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Set color to transparent to use KiCad default color.",
+  "refs": [
+   "common/dialogs/panel_setup_netclasses_base.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad comes with a large set of symbol and footprint libraries maintained by the KiCad librarian team.  You may also create your own libraries, and install third-party ones from the Plugin and Content Manager or other sources.\n\nLibrary tables are the configuration files which list the libraries to be loaded. Global libraries are available in every project, and you may also add project-specific libraries if desired.",
+  "refs": [
+   "common/dialogs/panel_startwizard_libraries_base.cpp"
+  ]
+ },
+ {
+  "msgid": "How would you like KiCad to create them?",
+  "refs": [
+   "common/dialogs/panel_startwizard_libraries_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Start with the built-in KiCad libraries",
+  "refs": [
+   "common/dialogs/panel_startwizard_libraries_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Library tables will be imported from the version you selected on the previous step.  Any tables that cannot be imported will be created with the default KiCad libraries.",
+  "refs": [
+   "common/dialogs/panel_startwizard_libraries_base.cpp"
+  ]
+ },
+ {
+  "msgid": "When enabled, KiCad will replace any existing references to built-in libraries with references to the latest version",
+  "refs": [
+   "common/dialogs/panel_startwizard_libraries_base.cpp"
+  ]
+ },
+ {
+  "msgid": "The built-in library tables could not be found in the expected location. This usually means that you have installed the KiCad software without also installing the libraries. You can proceed with setup, but you will need to install the libraries separately in order for them to be available.",
+  "refs": [
+   "common/dialogs/panel_startwizard_libraries_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Allow connections to the Internet to check for updated versions of KiCad and packages installed through the Plugin and Content Manager?",
+  "refs": [
+   "common/dialogs/panel_startwizard_privacy_base.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad can anonymously report crashes and other event data to the development team in order to help identify and fix bugs and improve performance.\n\nWhen data collection is enabled, KiCad will automatically send reports when crashes or other notable events occur. These reports contain technical details about the state of the KiCad software at the time of the report. No personally identifiable information (PII) is collected, and your design files such as schematics, PCBs, and libraries are never shared as part of this process.",
+  "refs": [
+   "common/dialogs/panel_startwizard_privacy_base.cpp"
+  ]
+ },
+ {
+  "msgid": "How would you like to configure KiCad?",
+  "refs": [
+   "common/dialogs/panel_startwizard_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "The selected path does not contain valid KiCad settings!",
+  "refs": [
+   "common/dialogs/panel_startwizard_settings_base.cpp"
+  ]
+ },
+ {
+  "msgid": "A directory containing project templates installed with KiCad.",
+  "refs": [
+   "common/env_vars.cpp"
+  ]
+ },
+ {
+  "msgid": "Internally defined by KiCad (cannot be edited) and is set to the absolute path of the currently loaded project file.  This environment variable can be used to define files and paths relative to the currently loaded project.  For instance, ${KIPRJMOD}/libs/footprints.pretty can be defined as a folder containing a project specific footprint library named footprints.pretty.",
+  "refs": [
+   "common/env_vars.cpp"
+  ]
+ },
+ {
+  "msgid": "A directory containing system-wide scripts installed with KiCad.",
+  "refs": [
+   "common/env_vars.cpp"
+  ]
+ },
+ {
+  "msgid": "A directory containing user-specific scripts installed with KiCad.",
+  "refs": [
+   "common/env_vars.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad was unable to open this file because it was created with a more recent version than the one you are running.\n\nTo open it you will need to upgrade KiCad to a version dated %s or later.",
+  "refs": [
+   "common/exceptions.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad was unable to open this file because it was created with a more recent version than the one you are running.\n\nTo open it you will need to upgrade KiCad to version %s or later (file format dated %s or later).",
+  "refs": [
+   "common/exceptions.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad received an empty response!",
+  "refs": [
+   "common/http_lib/http_lib_connection.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Default Libraries",
+  "refs": [
+   "common/libraries/library_manager.cpp",
+   "common/startwizard/startwizard_provider_libraries.cpp",
+   "common/startwizard/startwizard_provider_libraries.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad was unable to use '%s'.\n\n1. Disable 'Controlled folder access' in Windows settings or Group Policy\n2. Make sure no other antivirus software interferes with KiCad\n3. Make sure you have correct permissions set up",
+  "refs": [
+   "common/paths.cpp"
+  ]
+ },
+ {
+  "msgid": "The KiCad language file for this language is not installed.",
+  "refs": [
+   "common/pgm_base.cpp",
+   "common/pgm_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Welcome to KiCad %s",
+  "refs": [
+   "common/startwizard/startwizard.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad is starting for the first time, or some of its configuration files are missing.\n\nLet's take a moment to configure some basic settings.  You can always modify these settings later by opening the Preferences dialog.",
+  "refs": [
+   "common/startwizard/startwizard.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Setup",
+  "refs": [
+   "common/startwizard/startwizard.cpp"
+  ]
+ },
+ {
+  "msgid": "Are you sure?  If you cancel KiCad setup, default settings will be chosen for you.",
+  "refs": [
+   "common/startwizard/startwizard.cpp"
+  ]
+ },
+ {
+  "msgid": "Getting Started with KiCad",
+  "refs": [
+   "common/tool/actions.cpp"
+  ]
+ },
+ {
+  "msgid": "Open \"Getting Started in KiCad\" guide for beginners",
+  "refs": [
+   "common/tool/actions.cpp"
+  ]
+ },
+ {
+  "msgid": "Open \"Contribute to KiCad\" in a web browser",
+  "refs": [
+   "common/tool/actions.cpp"
+  ]
+ },
+ {
+  "msgid": "Open \"Donate to KiCad\" in a web browser",
+  "refs": [
+   "common/tool/actions.cpp"
+  ]
+ },
+ {
+  "msgid": "Help file '%s' or\n'%s' could not be found.\nDo you want to access the KiCad online help?",
+  "refs": [
+   "common/tool/common_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Help file '%s' could not be found.\nDo you want to access the KiCad online help?",
+  "refs": [
+   "common/tool/common_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Could not launch the default browser.\nFor information on how to help the KiCad project, visit %s",
+  "refs": [
+   "common/tool/common_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Get involved with KiCad",
+  "refs": [
+   "common/tool/common_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Could not launch the default browser.\nTo donate to the KiCad project, visit %s",
+  "refs": [
+   "common/tool/common_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Donate to KiCad",
+  "refs": [
+   "common/tool/common_control.cpp"
+  ]
+ },
+ {
+  "msgid": "'%s' is a reserved hotkey in KiCad and cannot be assigned.",
+  "refs": [
+   "common/widgets/widget_hotkey_list.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad symbol library files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp",
+   "eeschema/sch_io/kicad_sexpr/sch_io_kicad_sexpr.h"
+  ]
+ },
+ {
+  "msgid": "KiCad project files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad legacy project files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "All KiCad project files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "All KiCad schematic files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad legacy schematic files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp",
+   "eeschema/sch_io/kicad_legacy/sch_io_kicad_legacy.h"
+  ]
+ },
+ {
+  "msgid": "KiCad s-expression schematic files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp",
+   "eeschema/sch_io/kicad_sexpr/sch_io_kicad_sexpr.h"
+  ]
+ },
+ {
+  "msgid": "KiCad netlist files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad printed circuit board files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp",
+   "pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h"
+  ]
+ },
+ {
+  "msgid": "KiCad footprint files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp",
+   "pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h"
+  ]
+ },
+ {
+  "msgid": "KiCad footprint library paths",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad design block path",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad design block library paths",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad symbol footprint link files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad jobset files",
+  "refs": [
+   "common/wildcards_and_files_ext.cpp"
+  ]
+ },
+ {
+  "msgid": "No text editor selected in KiCad.  Please choose one.",
+  "refs": [
+   "cvpcb/dialogs/dialog_config_equfiles.cpp",
+   "eeschema/dialogs/dialog_bom.cpp",
+   "gerbview/tools/gerbview_inspection_tool.cpp",
+   "kicad/project_tree_pane.cpp"
+  ]
+ },
+ {
+  "msgid": "Some of the assigned footprints are legacy entries with no library names. Would you like KiCad to attempt to convert them to the new required LIB_ID format? (If you answer no, then these assignments will be cleared and you will need to re-assign them manually.)",
+  "refs": [
+   "cvpcb/readwrite_dlgs.cpp"
+  ]
+ },
+ {
+  "msgid": "# 1. Summary\n\nThe Bill of Materials tool creates a BOM which lists all of the components in the design.\n\nThe tool uses an external script to generate a BOM in the desired output format. Choosing a different script changes how the BOM is formatted.\n\nGenerating a BOM is described in more detail in the Schematic Editor manual.\n\n# 2. Usage\n\nSelect a generator script in the **BOM generator scripts** list. Details for the selected generator are shown on the right of the dialog.\n\nClicking the **Generate** button creates a BOM file with the selected generator.\n\nThe default settings present several generator script options, although some additional scripts are installed with KiCad and can be added to the list with the **+** button.\n\n**Note:** On Windows, there is an additional option **Show console window**. When this option is unchecked, BOM generators run in a hidden console window and any output is redirected and printed in the dialog. When this option is checked, BOM generators run in a visible console window.\n\n# 3. Custom generators and command lines\n\nInternally, KiCad creates an intermediate netlist file in XML format that contains information about all of the components in the design. A BOM generator script converts the intermediate netlist file to the desired output format. KiCad runs the BOM generator scripts according to the command line entered at the bottom of the BOM dialog.\n\nThe command line format accepts parameters for filenames. Each formatting parameter is replaced with a project-specific path or filename. The supported formatting parameters are:\n\n * `%I`: absolute path and filename of the intermediate netlist file, which is the input to the BOM generator\n * `%O`: absolute path and filename of the output BOM file (without file extension)\n * `%B`: base filename of the output BOM file (without file extension)\n * `%P`: absolute path of the project directory, without trailing slash\n\n**Note:** the `%O` output file parameter does not include a file extension. KiCad will attempt to add an appropriate extension to the command line automatically, but an extension may need to be added by hand.\n\nPython is the recommended tool for BOM generator scripts, but other tools can also be used.\n\n## Example command lines for Python scripts\n\nThe command line format for a Python script is of the form:\n\n```\npython <script file name> <input filename> <output filename>\n```\n\nOn Windows, if the desired generator script for a CSV BOM is `C:\\Users\\username\\kicad\\my_python_script.py`, the command line would be:\n\n```\npython.exe C:\\Users\\username\\kicad\\my_python_script.py \"%I\" \"%O.csv\"\n```\n\nOn Linux, if the desired generator script for a CSV BOM is `/home/username/kicad/my_python_script.py`, the command line would be:\n\n```\npython /home/username/kicad/my_python_script.py \"%I\" \"%O.csv\"\n```\n\nDouble quotes (`\"`) around the arguments are recommended in case filenames contain spaces or special characters.\n",
+  "refs": [
+   "eeschema/dialogs/dialog_bom_help_md.h"
+  ]
+ },
+ {
+  "msgid": "Export netlist in KiCad format",
+  "refs": [
+   "eeschema/dialogs/dialog_export_netlist.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Font",
+  "refs": [
+   "eeschema/dialogs/dialog_field_properties_base.cpp",
+   "eeschema/dialogs/dialog_global_edit_text_and_graphics_base.cpp",
+   "eeschema/dialogs/dialog_label_properties_base.cpp",
+   "eeschema/dialogs/dialog_sheet_pin_properties_base.cpp",
+   "eeschema/dialogs/dialog_tablecell_properties_base.cpp",
+   "eeschema/dialogs/dialog_text_properties_base.cpp",
+   "eeschema/dialogs/panel_eeschema_display_options_base.cpp",
+   "pagelayout_editor/dialogs/properties_frame_base.cpp",
+   "pcbnew/dialogs/dialog_dimension_properties_base.cpp",
+   "pcbnew/dialogs/dialog_global_edit_text_and_graphics_base.cpp",
+   "pcbnew/dialogs/dialog_tablecell_properties_base.cpp",
+   "pcbnew/dialogs/dialog_text_properties_base.cpp",
+   "pcbnew/dialogs/dialog_textbox_properties_base.cpp"
+  ]
+ },
+ {
+  "msgid": "This schematic has one or more buses with more than one label.\nThis was allowed in previous KiCad versions but is no longer permitted.",
+  "refs": [
+   "eeschema/dialogs/dialog_migrate_buses_base.cpp"
+  ]
+ },
+ {
+  "msgid": "This schematic currently uses the project symbol library list look up method for loading library symbols.  KiCad will attempt to map the existing symbols to use the new symbol library table.  Remapping will change some project files and schematics may not be compatible with older versions of KiCad.  All files that are changed will be backed up to the \"rescue-backup\" folder in the project folder should you need to revert any changes.  If you choose to skip this step, you will be responsible for manually remapping the symbols.",
+  "refs": [
+   "eeschema/dialogs/dialog_symbol_remap.cpp"
+  ]
+ },
+ {
+  "msgid": "Install schematic data sources from the Plugin and Content Manager. Data sources extend KiCad by linking schematic items to external data providers.",
+  "refs": [
+   "eeschema/dialogs/panel_sch_data_sources.cpp"
+  ]
+ },
+ {
+  "msgid": "folder with .kicad_sym files",
+  "refs": [
+   "eeschema/dialogs/panel_sym_lib_table.cpp"
+  ]
+ },
+ {
+  "msgid": "Save '%s' as current KiCad format (*.kicad_sym) and replace legacy entry in table?",
+  "refs": [
+   "eeschema/dialogs/panel_sym_lib_table.cpp"
+  ]
+ },
+ {
+  "msgid": "Save %d libraries as current KiCad format (*.kicad_sym) and replace legacy entries in table?",
+  "refs": [
+   "eeschema/dialogs/panel_sym_lib_table.cpp"
+  ]
+ },
+ {
+  "msgid": "Plotting to HPGL is no longer supported as of KiCad 10.0.",
+  "refs": [
+   "eeschema/eeschema_jobs_handler.cpp",
+   "pcbnew/pcbnew_jobs_handler.cpp"
+  ]
+ },
+ {
+  "msgid": "Plotting to HPGL is no longer supported as of KiCad 10.0.\n",
+  "refs": [
+   "eeschema/eeschema_jobs_handler.cpp",
+   "kicad/cli/command_pcb_export_hpgl.cpp",
+   "kicad/cli/command_sch_export_plot.cpp",
+   "pcbnew/pcbnew_jobs_handler.cpp"
+  ]
+ },
+ {
+  "msgid": "Output path must be specified to convert legacy and non-KiCad libraries\n",
+  "refs": [
+   "eeschema/eeschema_jobs_handler.cpp",
+   "pcbnew/pcbnew_jobs_handler.cpp"
+  ]
+ },
+ {
+  "msgid": "'%s' is not a KiCad schematic file.\nUse File -> Import for non-KiCad schematic files.",
+  "refs": [
+   "eeschema/files-io.cpp"
+  ]
+ },
+ {
+  "msgid": "An error was found when loading the schematic that has been automatically fixed.  Please save the schematic to repair the broken file or it may not be usable with other versions of KiCad.",
+  "refs": [
+   "eeschema/files-io.cpp"
+  ]
+ },
+ {
+  "msgid": "This file was created by an older version of KiCad. It will be converted to the new format when saved.",
+  "refs": [
+   "eeschema/files-io.cpp",
+   "eeschema/files-io.cpp",
+   "pagelayout_editor/files.cpp",
+   "pcbnew/files.cpp"
+  ]
+ },
+ {
+  "msgid": "Non-KiCad Schematic...",
+  "refs": [
+   "eeschema/menubar.cpp"
+  ]
+ },
+ {
+  "msgid": "Downloaded symbol payload was not a KiCad symbol library.",
+  "refs": [
+   "eeschema/remote_symbol_import_job.cpp"
+  ]
+ },
+ {
+  "msgid": "Unable to access the KiCad symbol plugin.",
+  "refs": [
+   "eeschema/remote_symbol_import_job.cpp",
+   "eeschema/remote_symbol_import_utils.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Schematic Editor",
+  "refs": [
+   "eeschema/sch_edit_frame.cpp",
+   "resources/linux/metainfo/org.kicad.kicad.metainfo.xml.in"
+  ]
+ },
+ {
+  "msgid": "Cannot update the PCB because the Schematic Editor is opened in stand-alone mode. In order to create/update PCBs from schematics, launch the main KiCad application and create a project.",
+  "refs": [
+   "eeschema/sch_edit_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains variants which has no KiCad equivalent. Only the master variant ('%s') was loaded.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains grouped items which has no KiCad equivalent. Any grouped items have been ungrouped.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains re-use blocks which has no KiCad equivalent. The re-use block information has been discarded during the import.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp",
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "CADSTAR fonts are different to the ones in KiCad. This will likely result in alignment issues. Please review the imported text elements carefully and correct manually if required.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The design is too large and cannot be imported into KiCad. \nPlease reduce the maximum design size in CADSTAR by navigating to: \nDesign Tab -> Properties -> Design Options -> Maximum Design Size. \nCurrent Design size: %.2f, %.2f millimeters. \nMaximum permitted design size: %.2f, %.2f millimeters.\n",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp",
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Part definition '%s' references symbol '%s' (alternate '%s') which could not be found in the symbol library. The part has not been loaded into the KiCad library.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Part definition '%s' has an incomplete definition (no symbol definitions are associated with it). The part has not been loaded into the KiCad library.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Symbol '%s' is scaled in the original CADSTAR schematic but this is not supported in KiCad. When the symbol is reloaded from the library, it will revert to the original 1:1 scale.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Symbol '%s' is rotated by an angle of %.1f degrees in the original CADSTAR design but KiCad only supports rotation angles multiples of 90 degrees. The connecting wires will need manual fixing.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The block ID %s (Block name: '%s') is drawn on sheet '%s' but is not linked to another sheet in the design. KiCad requires all sheet symbols to be associated to a sheet, so the block was not loaded.",
+  "refs": [
+   "eeschema/sch_io/cadstar/cadstar_sch_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad database library files",
+  "refs": [
+   "eeschema/sch_io/database/sch_io_database.h"
+  ]
+ },
+ {
+  "msgid": "HTTP library settings file %s uses API version %s, but KiCad requires version %s.",
+  "refs": [
+   "eeschema/sch_io/http_lib/sch_io_http_lib.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad HTTP library files",
+  "refs": [
+   "eeschema/sch_io/http_lib/sch_io_http_lib.h"
+  ]
+ },
+ {
+  "msgid": "KiCad legacy symbol library files",
+  "refs": [
+   "eeschema/sch_io/kicad_legacy/sch_io_kicad_legacy.h"
+  ]
+ },
+ {
+  "msgid": "KiCad Symbol Editor",
+  "refs": [
+   "eeschema/symbol_editor/symbol_edit_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Symbol Library Browser",
+  "refs": [
+   "eeschema/symbol_viewer_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Cannot fetch PCB netlist because Schematic Editor is opened in stand-alone mode.\nYou must launch the KiCad project manager and create a project.",
+  "refs": [
+   "eeschema/tools/backannotate.cpp"
+  ]
+ },
+ {
+  "msgid": "Import Non-KiCad Schematic...",
+  "refs": [
+   "eeschema/tools/sch_actions.cpp"
+  ]
+ },
+ {
+  "msgid": "No text editor selected in KiCad. Please choose one.",
+  "refs": [
+   "eeschema/tools/symbol_editor_control.cpp",
+   "pcbnew/tools/footprint_editor_control.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Gerber Viewer",
+  "refs": [
+   "gerbview/gerbview_frame.cpp",
+   "resources/linux/launchers/org.kicad.gerbview.desktop.in"
+  ]
+ },
+ {
+  "msgid": "Export data as a KiCad PCB file",
+  "refs": [
+   "gerbview/tools/gerbview_actions.cpp"
+  ]
+ },
+ {
+  "msgid": "Export as KiCad Board File",
+  "refs": [
+   "gerbview/tools/gerbview_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Reset all colors in this theme to the KiCad defaults",
+  "refs": [
+   "include/dialogs/panel_color_settings.h"
+  ]
+ },
+ {
+  "msgid": "Reset all hotkeys to the built-in KiCad defaults",
+  "refs": [
+   "include/panel_hotkeys_editor.h"
+  ]
+ },
+ {
+  "msgid": "Upgrades the footprint library to the current kicad version format",
+  "refs": [
+   "kicad/cli/command_fp_upgrade.cpp"
+  ]
+ },
+ {
+  "msgid": "Generates one or more files with behavior similar to the KiCad GUI plotting. The given output path specifies a directory in which files may be output.",
+  "refs": [
+   "kicad/cli/command_pcb_export_dxf.cpp",
+   "kicad/cli/command_pcb_export_ps.cpp",
+   "kicad/cli/command_pcb_export_svg.cpp"
+  ]
+ },
+ {
+  "msgid": "This command has deprecated behavior as of KiCad 9.0, the default behavior of this command will change in a future release.",
+  "refs": [
+   "kicad/cli/command_pcb_export_dxf.cpp",
+   "kicad/cli/command_pcb_export_svg.cpp"
+  ]
+ },
+ {
+  "msgid": "Use KiCad Gerber file extension",
+  "refs": [
+   "kicad/cli/command_pcb_export_gerber.cpp"
+  ]
+ },
+ {
+  "msgid": "No longer supported as of KiCad 10.0.",
+  "refs": [
+   "kicad/cli/command_pcb_export_hpgl.cpp"
+  ]
+ },
+ {
+  "msgid": "Import a non-KiCad PCB file to KiCad format",
+  "refs": [
+   "kicad/cli/command_pcb_import.cpp"
+  ]
+ },
+ {
+  "msgid": "Netlist output format, valid options: kicadsexpr, kicadxml, cadstar, orcadpcb2, spice, spicemodel, pads, allegro",
+  "refs": [
+   "kicad/cli/command_sch_export_netlist.cpp"
+  ]
+ },
+ {
+  "msgid": "Upgrades the symbol library to the current kicad version format",
+  "refs": [
+   "kicad/cli/command_sym_upgrade.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad %s is now available (you have %s). Would you like to download it now?",
+  "refs": [
+   "kicad/dialogs/dialog_update_notice.cpp"
+  ]
+ },
+ {
+  "msgid": "A new version of KiCad is available!",
+  "refs": [
+   "kicad/dialogs/dialog_update_notice_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Close this update notice. The update notice will be shown again when you relaunch KiCad.",
+  "refs": [
+   "kicad/dialogs/dialog_update_notice_base.cpp"
+  ]
+ },
+ {
+  "msgid": "This version of KiCad does not support the '%s' job type.",
+  "refs": [
+   "kicad/dialogs/panel_jobset.cpp"
+  ]
+ },
+ {
+  "msgid": "Manage downloadable packages from KiCad and 3rd party repositories",
+  "refs": [
+   "kicad/dialogs/panel_kicad_launcher.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad project file",
+  "refs": [
+   "kicad/files-io.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Project Destination",
+  "refs": [
+   "kicad/import_project.cpp"
+  ]
+ },
+ {
+  "msgid": "File '%s'\ndoes not appear to be a KiCad project file.",
+  "refs": [
+   "kicad/kicad.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad found unsaved changes from your last session that are newer than the saved project files.",
+  "refs": [
+   "kicad/kicad_manager_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Import Non-KiCad Project...",
+  "refs": [
+   "kicad/menubar.cpp"
+  ]
+ },
+ {
+  "msgid": "This package version is incompatible with your KiCad version or platform. Are you sure you want to install it anyway?",
+  "refs": [
+   "kicad/pcm/dialogs/panel_packages_view.cpp",
+   "kicad/pcm/pcm_task_manager.cpp"
+  ]
+ },
+ {
+  "msgid": "The given repository URL does not look like a valid KiCad package repository. Please double check the URL.",
+  "refs": [
+   "kicad/pcm/pcm.cpp"
+  ]
+ },
+ {
+  "msgid": "This plugin requires the KiCad API, which is currently disabled in preferences. Would you like to enable it?",
+  "refs": [
+   "kicad/pcm/pcm.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Default",
+  "refs": [
+   "pagelayout_editor/dialogs/panel_pl_editor_color_settings.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Drawing Sheet Editor",
+  "refs": [
+   "pagelayout_editor/pl_editor_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Calculator Tools",
+  "refs": [
+   "pcb_calculator/pcb_calculator_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Layers",
+  "refs": [
+   "pcbnew/dialogs/dialog_imported_layers_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Automatically match any unmatched layers to their KiCad equivalent.",
+  "refs": [
+   "pcbnew/dialogs/dialog_imported_layers_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Keep KiCad layer names",
+  "refs": [
+   "pcbnew/dialogs/dialog_imported_layers_base.cpp"
+  ]
+ },
+ {
+  "msgid": "If checked, layers will keep their standard KiCad names instead of being renamed to the imported layer names.",
+  "refs": [
+   "pcbnew/dialogs/dialog_imported_layers_base.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Layer",
+  "refs": [
+   "pcbnew/dialogs/dialog_map_layers.cpp"
+  ]
+ },
+ {
+  "msgid": "Use KiCad font to plot text",
+  "refs": [
+   "pcbnew/dialogs/dialog_plot_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Check to use KiCad stroke font\nUncheck to plot single-line ASCII texts as editable text (using DXF font)",
+  "refs": [
+   "pcbnew/dialogs/dialog_plot_base.cpp"
+  ]
+ },
+ {
+  "msgid": "Sends production files to manufacturer from KiCad",
+  "refs": [
+   "pcbnew/dialogs/dialog_produce_pcb_base.cpp"
+  ]
+ },
+ {
+  "msgid": "### Documentation\n\nFor the full documentation see [https://docs.kicad.org](https://go.kicad.org/docs/GetMajorMinorVersion/en/pcbnew/pcbnew.html#custom_design_rules).",
+  "refs": [
+   "pcbnew/dialogs/panel_setup_rules_help_10documentation.h"
+  ]
+ },
+ {
+  "msgid": "### Properties\n\nMany properties of objects are available for testing in custom rule expressions. See the full documentation at [https://docs.kicad.org](https://go.kicad.org/docs/GetMajorMinorVersion/en/pcbnew/pcbnew.html#custom_design_rules) for the complete list.\n<br><br><br>\n\n",
+  "refs": [
+   "pcbnew/dialogs/panel_setup_rules_help_7properties.h"
+  ]
+ },
+ {
+  "msgid": "All KiCad Board Files",
+  "refs": [
+   "pcbnew/files.cpp"
+  ]
+ },
+ {
+  "msgid": "Import Non KiCad Board File",
+  "refs": [
+   "pcbnew/files.cpp"
+  ]
+ },
+ {
+  "msgid": "If the zones on this board are refilled the Copper Edge Clearance setting will be used (see Board Setup > Design Rules > Constraints).\n This may result in different fills from previous KiCad versions which used the line thicknesses of the board boundary on the Edge Cuts layer.",
+  "refs": [
+   "pcbnew/files.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Footprint Editor",
+  "refs": [
+   "pcbnew/footprint_edit_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Cannot reconcile imported footprints: no KiCad footprint writer.",
+  "refs": [
+   "pcbnew/footprint_import_reconciler.cpp"
+  ]
+ },
+ {
+  "msgid": "Writing/modifying legacy libraries (.mod files) is not allowed\nPlease save the current library to the new .pretty format\nand update your footprint lib table\nto save your footprint (a .kicad_mod file) in the .pretty library folder",
+  "refs": [
+   "pcbnew/footprint_libraries_utils.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad Footprint Library Browser",
+  "refs": [
+   "pcbnew/footprint_viewer_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Clipboard content is not KiCad compatible",
+  "refs": [
+   "pcbnew/kicad_clipboard.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad PCB Editor",
+  "refs": [
+   "pcbnew/pcb_edit_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Cannot update the PCB because PCB editor is opened in stand-alone mode. In order to create or update PCBs from schematics, you must launch the KiCad project manager and create a project.",
+  "refs": [
+   "pcbnew/pcb_edit_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Received an error while reading netlist.  Please report this issue to the KiCad team using the menu Help->Report Bug.",
+  "refs": [
+   "pcbnew/pcb_edit_frame.cpp"
+  ]
+ },
+ {
+  "msgid": "Dimension found on an Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp",
+   "pcbnew/pcb_io/altium/altium_pcb.cpp",
+   "pcbnew/pcb_io/altium/altium_pcb.cpp",
+   "pcbnew/pcb_io/altium/altium_pcb.cpp",
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Dashed outline found on an Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Loading library '%s':\nFootprint %s contains a dashed outline on Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Footprint %s contains a dashed outline on Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Loading library '%s':\nFootprint %s pad %s has a hole-rotation of %d degrees. KiCad only supports 90 degree rotations.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Footprint %s pad %s has a hole-rotation of %d degrees. KiCad only supports 90 degree rotations.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Non-copper pad %s found on an Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Loading library '%s':\nFootprint %s non-copper pad %s found on an Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "Footprint %s non-copper pad %s found on an Altium layer (%d) with no KiCad equivalent. It has been moved to KiCad layer Eco1_User.",
+  "refs": [
+   "pcbnew/pcb_io/altium/altium_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains Trunk routing elements, which have no KiCad equivalent. These elements were not loaded.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains variants which has no KiCad equivalent. Only the variant '%s' was loaded.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "CADSTAR fonts are different to the ones in KiCad. This will likely result in alignment issues that may cause DRC errors. Please review the imported text elements carefully and correct manually if required.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR layer '%s' has no KiCad equivalent. All elements on this layer have been mapped to KiCad layer '%s' instead.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR layer '%s' has been assumed to be a technical layer. All elements on this layer have been mapped to KiCad layer '%s'.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad design rules are different from CADSTAR ones. Only the compatible design rules were imported. It is recommended that you review the design rules that have been applied.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR area '%s' in library component '%s' does not have a KiCad equivalent. The area is neither a via nor route keepout area. The area was not imported.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR pad definition '%s' is a complex pad stack, which is not supported in KiCad. Please review the imported pads as they may require manual correction.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Dimension ID %s is an angled dimension, which has no KiCad equivalent. An aligned dimension was loaded instead.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Dimension ID %s has 'External' style in CADSTAR. External dimension styles are not yet supported in KiCad. The dimension object was imported with an internal dimension style instead.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Dimension %s is an angular dimension which has no KiCad equivalent. The object was not imported.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR area '%s' is marked as a placement area in CADSTAR. Placement areas are not supported in KiCad. Only the supported elements for the area were imported.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR area '%s' does not have a KiCad equivalent. Pure Placement areas are not supported.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has the setting 'Allow in No Routing Areas' enabled. This setting has no KiCad equivalent, so it has been ignored.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has the setting 'Box Isolated Pins' enabled. This setting has no KiCad equivalent, so it has been ignored.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has the setting 'Automatic Repour' enabled. This setting has no KiCad equivalent, so it has been ignored.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has a non-zero value defined for the 'Sliver Width' setting. There is no KiCad equivalent for this, so this setting was ignored.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has different settings for 'Retain Poured Copper - Disjoint' and 'Retain Poured Copper - Isolated'. KiCad does not distinguish between these two settings. The setting for disjoint copper has been applied as the minimum island area of the KiCad Zone.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has different settings for thermal relief in pads and vias. KiCad only supports one single setting for both. The setting for pads has been applied.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR template '%s' has thermal reliefs in the original design but the spoke width (%.2f mm) is thinner than the minimum thickness of the zone (%.2f mm). KiCad requires the minimum thickness of the zone to be preserved. Therefore the minimum thickness has been applied as the new spoke width and will be applied next time the zones are filled.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains COPPER elements, which have no direct KiCad equivalent. These have been imported as a KiCad Zone if solid or hatch filled, or as a KiCad Track if the shape was an unfilled outline (open or closed).",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR via code '%s' has different shape from a circle defined. KiCad only supports circular vias so this via type has been changed to be a via with circular shape of %.2f mm diameter.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR Hatching code '%s' has %d hatches defined. KiCad only supports 2 hatches (crosshatching) 90 degrees apart. The imported hatching is crosshatched.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR Hatching code '%s' has different line widths for each hatch. KiCad only supports one width for the hatching. The imported hatching uses the width defined in the first hatch definition, i.e. %.2f mm.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR Hatching code '%s' has different step sizes for each hatch. KiCad only supports one step size for the hatching. The imported hatching uses the step size defined in the first hatching definition, i.e. %.2f mm.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The hatches in CADSTAR Hatching code '%s' have an angle  difference of %.1f degrees. KiCad only supports hatching 90 degrees apart.  The imported hatching has two hatches 90 degrees apart, oriented %.1f degrees from horizontal.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "Dimension ID %s uses a type of unit that is not supported in KiCad. Millimeters were applied instead.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains nets with a 'Net Class' assigned. KiCad does not have an equivalent to CADSTAR's Net Class so these elements were not imported. Note: KiCad's version of 'Net Class' is closer to CADSTAR's 'Net Route Code' (which has been imported for all nets).",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "The CADSTAR design contains nets with a 'Spacing Class' assigned. KiCad does not have an equivalent to CADSTAR's Spacing Class so these elements were not imported. Please review the design rules as copper pours may be affected by this.",
+  "refs": [
+   "pcbnew/pcb_io/cadstar/cadstar_pcb_archive_loader.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad footprint file",
+  "refs": [
+   "pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h"
+  ]
+ },
+ {
+  "msgid": "KiCad only supports 32 signal layers.",
+  "refs": [
+   "pcbnew/pcb_io/pcad/pcad_pcb.cpp"
+  ]
+ },
+ {
+  "msgid": "<table>\n    <tr>\n        <th>Markup</th>\n        <th></th>\n        <th>Result</th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>^{superscript}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp><sup>superscript</sup>&nbsp;</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>Driver Board^{Rev A}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Driver Board<sup>Rev A</sup></samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>_{subscript}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp><sub>subscript</sub>&nbsp;</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>D_{0} - D_{15}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>D<sub>0</sub> - D<sub>15</sub></samp></td>\n    </tr>\n    <tr>\n        <td></td>\n    </tr>\n    <tr>\n        <td> &nbsp;<br><samp>~{overbar}</samp><br> &nbsp;<br><samp>~{CLK}</samp></td>\n        <td></td>\n        <td> <samp><u>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</u></samp><br> <samp>overbar</samp><br> <samp><u>&nbsp;&nbsp;&nbsp;</u></samp><br> <samp>CLK</samp></td>\n    </tr>\n    <tr>\n        <td></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${variable}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp><i>variable_value</i></samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${PROJECTNAME}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>MyBoard</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>PCB Variables</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${FILENAME}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>board.kicad_pcb</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${FILEPATH}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>/path/to/board.kicad_pcb</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${LAYER}</samp> (in text/tables)</td>\n        <td></td>\n        <td>&nbsp;<br><samp>F.Cu, B.Cu, F.SilkS...</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>Footprint Cross-References</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${refdes:field}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp><i>field_value</i> of footprint <i>refdes</i></samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:REFERENCE}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>U1</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:VALUE}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>STM32F407VGT6</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:FOOTPRINT_LIBRARY}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Package_QFP</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:FOOTPRINT_NAME}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>LQFP-100_14x14mm_P0.5mm</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>Pad/Pin Functions</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${refdes:NET_NAME(pad)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Net name connected to pad</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:NET_NAME(5)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>VCC</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${refdes:SHORT_NET_NAME(pad)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Short net name or NC</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${J1:SHORT_NET_NAME(3)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>GND</samp> or <samp>NC</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${refdes:NET_CLASS(pad)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Net class for pad</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${J1:NET_CLASS(1)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Power</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${refdes:PIN_NAME(pad)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Pin function/name</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:PIN_NAME(5)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>USART1_TX</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>Table Variables</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${ROW}</samp> (in tables)</td>\n        <td></td>\n        <td>&nbsp;<br><samp>1, 2, 3...</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${COL}</samp> (in tables)</td>\n        <td></td>\n        <td>&nbsp;<br><samp>1, 2, 3...</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${ADDR}</samp> (in tables)</td>\n        <td></td>\n        <td>&nbsp;<br><samp>A1, B2, C3...</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>Math Expressions</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{expression}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp><i>evaluated_result</i></samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{2 + 3}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>5</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{${ROW} - 1}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>3</samp> (when ROW=4)</td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>String Comparison & Conditional Text</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{\"text\" == \"text\"}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>1</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{\"text\" != \"other\"}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>1</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{if(condition, true_val, false_val)}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Conditional text display</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{if(\"${LAYER}\" == \"F.Cu\", \"TOP\", \"BOTTOM\")}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>TOP</samp> (on front layer) or <samp>BOTTOM</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>@{if(${ROW} > 5, \"High\", \"Low\")}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Numeric comparisons work too</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>Escape Sequences</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>\\${LITERAL}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>${LITERAL}</samp> (not expanded)</td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>Price: \\$25.00</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Price: $25.00</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>\\@{x+y}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>@{x+y}</samp> (not evaluated)</td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n    <tr>\n        <th>Nested Variables</th>\n        <th></th>\n        <th></th>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U1:NET_NAME(@{${ROW}-2})}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Dynamic net lookup in tables</samp></td>\n    </tr>\n    <tr>\n        <td>&nbsp;<br><samp>${U${ROW}:VALUE}</samp></td>\n        <td></td>\n        <td>&nbsp;<br><samp>Dynamic footprint reference</samp></td>\n    </tr>\n    <tr>\n        <td><br></td>\n    </tr>\n</table>\n<p></p>\n<p></p>\n<i>Note that markup has precedence over variable expansion.</i>\n<p></p>\n<p><b>Footprint Cross-References:</b> Reference fields and pads on other footprints using <samp>${refdes:field}</samp> or <samp>${refdes:function(pad)}</samp> syntax.</p>\n<p><b>Nested Variables:</b> Variables can contain other variables. Inner variables are expanded first. Maximum nesting depth: 10 levels.</p>\n<p><b>Error Messages:</b></p>\n<ul>\n<li><samp>&lt;UNRESOLVED: token&gt;</samp> - Variable or function cannot be resolved</li>\n<li><samp>&lt;Unknown reference: U1&gt;</samp> - Footprint not found</li>\n</ul>\n\n",
+  "refs": [
+   "pcbnew/pcb_text_help_md.h"
+  ]
+ },
+ {
+  "msgid": "HPGL plotting is no longer supported as of KiCad 10.0",
+  "refs": [
+   "pcbnew/plot_board_layers.cpp"
+  ]
+ },
+ {
+  "msgid": "KiCad board netlist files",
+  "refs": [
+   "pcbnew/tools/board_editor_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Cannot update schematic because Pcbnew is opened in stand-alone mode. In order to create or update PCBs from schematics, you must launch the KiCad project manager and create a project.",
+  "refs": [
+   "pcbnew/tools/board_editor_control.cpp"
+  ]
+ },
+ {
+  "msgid": "Import Non-KiCad Board File...",
+  "refs": [
+   "pcbnew/tools/pcb_actions.cpp"
+  ]
+ },
+ {
+  "msgid": "Create a component from a bitmap for use with KiCad",
+  "refs": [
+   "resources/linux/launchers/org.kicad.bitmap2component.desktop.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Schematic Editor (Standalone)",
+  "refs": [
+   "resources/linux/launchers/org.kicad.eeschema.desktop.in"
+  ]
+ },
+ {
+  "msgid": "Standalone schematic editor for KiCad schematics",
+  "refs": [
+   "resources/linux/launchers/org.kicad.eeschema.desktop.in"
+  ]
+ },
+ {
+  "msgid": "KiCad PCB Calculator",
+  "refs": [
+   "resources/linux/launchers/org.kicad.pcbcalculator.desktop.in"
+  ]
+ },
+ {
+  "msgid": "KiCad PCB Editor (Standalone)",
+  "refs": [
+   "resources/linux/launchers/org.kicad.pcbnew.desktop.in"
+  ]
+ },
+ {
+  "msgid": "Standalone circuit board editor for KiCad boards",
+  "refs": [
+   "resources/linux/launchers/org.kicad.pcbnew.desktop.in"
+  ]
+ },
+ {
+  "msgid": "KiCad is a free and open-source electronics design automation (EDA) suite. It features schematic capture, integrated circuit simulation, printed circuit board (PCB) layout, 3D rendering, and plotting/data export to numerous formats. KiCad also includes a high-quality component library featuring thousands of symbols, footprints, and 3D models. KiCad has minimal system requirements and runs on Linux, Windows, and macOS.",
+  "refs": [
+   "resources/linux/metainfo/org.kicad.kicad.metainfo.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad PCB Layout Editor",
+  "refs": [
+   "resources/linux/metainfo/org.kicad.kicad.metainfo.xml.in"
+  ]
+ },
+ {
+  "msgid": "The KiCad Developers",
+  "refs": [
+   "resources/linux/metainfo/org.kicad.kicad.metainfo.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Project",
+  "refs": [
+   "resources/linux/mime/kicad-kicad.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Schematic",
+  "refs": [
+   "resources/linux/mime/kicad-kicad.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Printed Circuit Board",
+  "refs": [
+   "resources/linux/mime/kicad-kicad.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Footprint",
+  "refs": [
+   "resources/linux/mime/kicad-kicad.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Schematic Symbol",
+  "refs": [
+   "resources/linux/mime/kicad-kicad.xml.in"
+  ]
+ },
+ {
+  "msgid": "KiCad Drawing Sheet",
+  "refs": [
+   "resources/linux/mime/kicad-kicad.xml.in"
+  ]
+ }
+]

@@ -1,0 +1,90 @@
+diff --git a/src/wasm/clipbrd.cpp b/src/wasm/clipbrd.cpp
+--- a/src/wasm/clipbrd.cpp
++++ b/src/wasm/clipbrd.cpp
+@@ -75,6 +75,38 @@ EM_JS(void, js_writeTextToClipboardStart, (int token, const char* text), {
+     });
+ });
+ 
++// iS1: write a PNG image to the clipboard (KiCad's Export › Drawing to Clipboard, an image of a
++// selection). The bytes are copied out of the wasm heap first (a Blob can't take a view of shared
++// memory). Wait result: 0 = success, 1 = no API, 2 = permission denied, 3 = other error, 4 = timeout
++EM_JS(void, js_writePngToClipboardStart, (int token, const unsigned char* data, int len), {
++    const finish = (v) => globalThis.__wxScheduler.resolveWait(token, v);
++
++    if (typeof navigator === 'undefined' || typeof navigator.clipboard === 'undefined' ||
++        typeof navigator.clipboard.write !== 'function' || typeof ClipboardItem === 'undefined') {
++        console.warn('[wxClipboard] Clipboard API for images not available');
++        Promise.resolve().then(() => finish(1));
++        return;
++    }
++
++    const bytes = new Uint8Array(len);
++    bytes.set(HEAPU8.subarray(data, data + len));
++    const item = new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) });
++    const timeoutPromise = new Promise((_, reject) => {
++        setTimeout(() => reject(new Error('Clipboard operation timed out')), 4000);
++    });
++
++    Promise.race([navigator.clipboard.write([item]), timeoutPromise]).then(() => finish(0)).catch((err) => {
++        if (err.name === 'NotAllowedError') {
++            console.warn('[wxClipboard] Clipboard image write permission denied: ' + err.message);
++            return finish(2);
++        }
++        if (err.message && err.message.includes('timed out'))
++            return finish(4);
++        console.error('[wxClipboard] Clipboard image write error: ' + err.message);
++        finish(3);
++    });
++});
++
+ // Read text from clipboard.
+ // Wait result: malloc'd text pointer, or 0 on failure (caller frees).
+ EM_JS(void, js_readTextFromClipboardStart, (int token), {
+@@ -189,6 +221,16 @@ static int wxClipboardWriteText(const char* text)
+     return wxWasmYieldUntil(token);
+ }
+ 
++// iS1: see js_writePngToClipboardStart.
++static int wxClipboardWritePng(const unsigned char* data, size_t len)
++{
++    const int token = wxWasmBeginWait("clipboard");
++    if (token <= 0)
++        return 3;
++    js_writePngToClipboardStart(token, data, (int) len);
++    return wxWasmYieldUntil(token);
++}
++
+ static char* wxClipboardReadText()
+ {
+     const int token = wxWasmBeginWait("clipboard");
+@@ -335,7 +377,29 @@ bool wxClipboard::AddData(wxDataObject *data)
+         return true;
+     }
+ 
+-    // For non-text formats, we only support local cache for now
++    // iS1: an image (wxBitmapDataObject: its data is the bitmap as PNG, dataobj.cpp) goes to the
++    // browser's clipboard as image/png, as on the desktop (KiCad's Export › Drawing to Clipboard).
++    if (data->IsSupported(wxDF_BITMAP))
++    {
++        size_t size = data->GetDataSize(wxDF_BITMAP);
++        bool ok = false;
++        if (size > 0)
++        {
++            unsigned char* buf = new unsigned char[size];
++            if (data->GetDataHere(wxDF_BITMAP, buf))
++            {
++                int result = wxClipboardWritePng(buf, size);
++                ok = result == 0;
++                if (!ok)
++                    wxLogWarning(wxT("The image could not be copied to the browser clipboard"));
++            }
++            delete[] buf;
++        }
++        delete data;
++        return ok;
++    }
++
++    // For other non-text formats, we only support local cache for now
+     wxLogDebug(wxT("wxClipboard::AddData - non-text format not supported in WASM"));
+     delete data;
+     return false;

@@ -1,0 +1,52 @@
+wasm: a right press nobody handled sends wxEVT_CONTEXT_MENU (as wxGTK), so KiCad's panels open their menus
+
+--- a/src/wasm/app.cpp
++++ b/src/wasm/app.cpp
+@@ -18,6 +18,7 @@
+ #include "wx/nonownedwnd.h"
+ #include "wx/toplevel.h"
+ #include "wx/utils.h"
++#include "wx/weakref.h"
+ #include "wx/window.h"
+ 
+ #include "wx/private/eventloopsourcesmanager.h"
+@@ -280,6 +281,13 @@
+     }
+ }
+ 
++// A right button press nobody handled becomes the context menu event (see
++// SendMouseEventToWindow).
++static bool wxWasmWantsContextMenu(wxEventType type, bool pressHandled)
++{
++    return type == wxEVT_RIGHT_DOWN && !pressHandled;
++}
++
+ void wxApp::SendMouseEventToWindow(wxMouseEvent *event, wxWindow *window)
+ {
+     if (window->IsEnabled())
+@@ -298,7 +306,24 @@
+         event->SetEventObject(window);
+         event->SetId(window->GetId());
+ 
+-        window->HandleWindowEvent(*event);
++        // The window may be destroyed by its own handler (a closing panel).
++        wxWeakRef<wxWindow> alive(window);
++        const bool handled = window->HandleWindowEvent(*event);
++
++        // The context menu event of the native ports, which this port never
++        // sent: KiCad's panels (the hierarchy navigator's empty space, the
++        // layer manager, the fields grid, the properties panel) open their
++        // menus from wxEVT_CONTEXT_MENU. As wxGTK does it: after a right press
++        // nobody handled (a widget that opens its own menu on the press, like
++        // the generic tree's item right click, handles it, so there is one
++        // menu), at the pointer's screen position. A wxCommandEvent: it
++        // climbs to the parent that binds it.
++        if (alive && wxWasmWantsContextMenu(event->GetEventType(), handled))
++        {
++            wxContextMenuEvent menu(wxEVT_CONTEXT_MENU, window->GetId(), mousePosition);
++            menu.SetEventObject(window);
++            window->HandleWindowEvent(menu);
++        }
+     }
+ }
+ 

@@ -1,0 +1,1526 @@
+diff --git a/wasm/bindings/is1_agent_common.h b/wasm/bindings/is1_agent_common.h
+index 705b9c1..27f5f17 100644
+--- a/wasm/bindings/is1_agent_common.h
++++ b/wasm/bindings/is1_agent_common.h
+@@ -58,7 +58,7 @@ namespace is1_agent
+ {
+ using json = nlohmann::json;
+ 
+-inline int version() { return 2; }   // 2: layers/stackup, libraries, sheets, Specctra
++inline int version() { return 4; }   // 2: layers/stackup, libraries, sheets, Specctra; 3: import_altium; 4: import_project
+ 
+ inline std::string u8( const wxString& aText ) { return std::string( aText.utf8_str() ); }
+ inline wxString    wx( const std::string& aText ) { return wxString::FromUTF8( aText.c_str() ); }
+diff --git a/wasm/bindings/is1_agent_pcb.h b/wasm/bindings/is1_agent_pcb.h
+index 865e95e..d027ba1 100644
+--- a/wasm/bindings/is1_agent_pcb.h
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -1151,6 +1151,7 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+ } // namespace is1_agent
+ 
+ #include "is1_agent_pcb2.h"
++#include "is1_import_project_pcb.h"
+ 
+ namespace is1_agent
+ {
+@@ -1199,6 +1200,10 @@ inline std::string call( std::string aJson )
+         onCoroutine( fr, id, [fr, req]() { return fillZones( fr, req ); } );
+     else if( op == "board_setup_set" )
+         onCoroutine( fr, id, [fr, req]() { return boardSetupSet( fr, req ); } );
++    else if( op == "import_project" )   // fifth patch: Import non-KiCad project (is1_import_project_pcb.h)
++        onCoroutine( fr, id, [fr, req, id]() { return pcb_import::importProject( fr, req, id ); } );
++    else if( op == "import_altium" )    // its first form, kind altium
++        onCoroutine( fr, id, [fr, req, id]() { return pcb_import::importAltium( fr, req, id ); } );
+     else if( pcb2::dispatch( fr, op, req, id ) )
+         ;
+     else
+diff --git a/wasm/bindings/is1_agent_sch.h b/wasm/bindings/is1_agent_sch.h
+index 2a54731..7f373ff 100644
+--- a/wasm/bindings/is1_agent_sch.h
++++ b/wasm/bindings/is1_agent_sch.h
+@@ -972,4 +972,8 @@ EMSCRIPTEN_BINDINGS( is1_agent_sch )
+     emscripten::function( "is1SchAgentVersion", &is1_agent::version );
+ }
+ 
++// Import non-KiCad project, the schematic half (fifth patch): called by the board editor's
++// import_project operation, not from JS.
++#include "is1_import_project_sch.h"
++
+ #endif // __EMSCRIPTEN__
+diff --git a/wasm/bindings/is1_import_project.h b/wasm/bindings/is1_import_project.h
+new file mode 100644
+index 0000000..4953ddd
+--- /dev/null
++++ b/wasm/bindings/is1_import_project.h
+@@ -0,0 +1,22 @@
++/*
++ * iS1 ECAD Editor: Import non-KiCad project (fifth patch: Altium, EAGLE, CADSTAR, EasyEDA Std and
++ * Pro), shared by its two halves. Part of iS1's changes to PCBJam (GPL-3.0-or-later), kept as a
++ * patch in the iS1 PDM Web repository.
++ *
++ * The schematic half (is1_import_project_sch.h, in eeschema_embind.cpp) registers itself here; the
++ * board half (is1_import_project_pcb.h, in pcbnew_embind.cpp) calls it when present. Programs that
++ * link the board bindings without the schematic ones (occ_service) find it empty.
++ */
++#pragma once
++
++#include <string>
++
++class REPORTER;
++
++using IS1_SCH_IMPORT = std::string ( * )( const std::string& aRequest, REPORTER& aReporter );
++
++inline IS1_SCH_IMPORT& is1SchImport()
++{
++    static IS1_SCH_IMPORT fn = nullptr;
++    return fn;
++}
+diff --git a/wasm/bindings/is1_import_project_pcb.h b/wasm/bindings/is1_import_project_pcb.h
+new file mode 100644
+index 0000000..98828d0
+--- /dev/null
++++ b/wasm/bindings/is1_import_project_pcb.h
+@@ -0,0 +1,1000 @@
++/*
++ * iS1 ECAD Editor: Import non-KiCad project (fifth patch), the board editor's "import_project"
++ * operation. Part of iS1's changes to PCBJam (GPL-3.0-or-later), kept as a patch in the iS1 PDM
++ * Web repository (scripts/is1-ecad/patches/pcbjam/) and published with the source archive.
++ *
++ *   import_project {kind?, source, name?, sch_id?, pcb_id?}  change: a project of another EDA tool,
++ *                 its files in the engine's file system, imported into a NEW KiCad project
++ *                 <name>.kicad_pro (default: the source's name) in the same folder, as KiCad's
++ *                 desktop "Import Non-KiCad Project" does it (kicad/import_project.cpp,
++ *                 kicad/import_proj.cpp IMPORT_PROJ_HELPER):
++ *                 - kind altium: source the .PrjPcb; its documents read as AltiumProjectHandler
++ *                   reads them (wxFileConfig, [DocumentN] DocumentPath; the first board, every
++ *                   schematic, the libraries), the properties project_file and sch0..schN, and
++ *                   MAIL_ADD_LOCAL_LIB's steps for the .SchLib/.PcbLib files;
++ *                 - kind eagle: the .sch and the .brd of source's name (either may be the source);
++ *                 - kind cadstar: the .csa and the .cpa of source's name;
++ *                 - kind easyeda: an EasyEDA Std backup (.zip; .json), schematic and board from it;
++ *                 - kind easyedapro: an EasyEDA Pro project (.epro, .zip); with more than one
++ *                   board/schematic pair the caller's sch_id/pcb_id, else the first (the desktop
++ *                   asks; the report names the others);
++ *                 - kind left out: from the source's extension (a .zip with project.json is Pro);
++ *                 - the project made the active one (KICAD_MANAGER_FRAME::CreateNewProject/LoadProject);
++ *                 - the footprint cache nickname (IMPORT_PROJ_PROPS::MakeCacheNickname of the name);
++ *                 - the schematic: is1_import_project_sch.h (SCH_EDIT_FRAME::importFile and
++ *                   SaveProject without the frame);
++ *                 - the board: PCB_EDIT_FRAME::OpenProjectFiles(KICTL_NONKICAD_ONLY|KICTL_IMPORT_LIB)'s
++ *                   import steps (the plugin with its default layer mapping, as kicad-cli and
++ *                   ADVANCED_CFG m_ImportSkipLayerMapping do; the imported footprints reconciled
++ *                   into the project's library by FOOTPRINT_IMPORT_RECONCILER; the board's design
++ *                   settings into the project) and SavePcbFile's writes;
++ *                 - the project file saved; a plain-text report <name>-<kind>-import.txt (sources,
++ *                   counts, every importer message by severity).
++ *                 The source files are only read. Result: {files: [absolute paths written],
++ *                 report_file, schematic, board, schematic_result, board_result, summary,
++ *                 messages}; the page uploads the files or hands them to its caller. Refused when
++ *                 the KiCad project exists already (EXISTS) or the session is read-only.
++ *   import_altium {project_file, name?}  the same with kind altium (the first form of it).
++ *
++ * The importers' messages (unsupported objects, substitutions, ...) are collected instead of
++ * DIALOG_HTML_REPORTER and the status bar's warning list.
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <collectors.h>
++#include <footprint_import_reconciler.h>
++#include <import_proj_properties.h>
++#include <io/common/plugin_common_choose_project.h>
++#include <io/easyedapro/easyedapro_import_utils.h>
++#include <kiway.h>
++#include <libraries/library_manager.h>
++#include <libraries/library_table.h>
++#include <pgm_base.h>
++#include <project.h>
++#include <project_pcb.h>
++#include <settings/settings_manager.h>
++#include <wildcards_and_files_ext.h>
++#include <pcb_shape.h>
++#include <wx/ffile.h>
++#include <wx/fileconf.h>
++#include <wx/wfstream.h>
++#include <wx/zipstrm.h>
++
++// The schematic half, in the schematic kiface's translation unit (is1_import_altium_sch.h),
++// registered in is1_import_altium.h (absent where only the board bindings are linked).
++#include "is1_import_project.h"
++
++namespace is1_agent
++{
++namespace pcb_import
++{
++
++/** What one import reads: the desktop's IMPORT_PROJ_HELPER state for one kind. */
++struct IMPORT_SOURCE
++{
++    std::string        kind;            // altium, eagle, cadstar, easyeda, easyedapro
++    wxString           label;           // the tool's name, for messages and the report
++    std::set<wxString> schematics;      // Altium: the project's .SchDoc files
++    wxString           schFile;         // the others: the schematic file (an archive may have none)
++    std::set<wxString> schLibs;
++    std::set<wxString> pcbLibs;
++    wxString           board;
++    int                boardType = PCB_IO_MGR::ALTIUM_DESIGNER;
++    std::map<std::string, std::string> props;   // the kind's own properties (EasyEDA Pro's ids)
++    std::vector<wxString>              notes;   // for the report
++};
++
++inline const std::vector<std::string>& importKinds()
++{
++    static const std::vector<std::string> kinds{ "altium", "eagle", "cadstar", "easyeda", "easyedapro" };
++    return kinds;
++}
++
++inline wxString labelOf( const std::string& aKind )
++{
++    if( aKind == "altium" )     return wxS( "Altium" );
++    if( aKind == "eagle" )      return wxS( "EAGLE" );
++    if( aKind == "cadstar" )    return wxS( "CADSTAR" );
++    if( aKind == "easyeda" )    return wxS( "EasyEDA Std" );
++    if( aKind == "easyedapro" ) return wxS( "EasyEDA Pro" );
++    return wxString( aKind );
++}
++
++/** A zip archive with this entry (EasyEDA Pro's project.json). */
++inline bool zipHas( const wxString& aZip, const wxString& aEntry )
++{
++    wxFFileInputStream in( aZip );
++
++    if( !in.IsOk() )
++        return false;
++
++    wxZipInputStream            zip( in );
++    std::unique_ptr<wxZipEntry> entry;
++
++    while( zip.IsOk() && ( entry.reset( zip.GetNextEntry() ), entry ) )
++    {
++        if( entry->GetName() == aEntry )
++            return true;
++    }
++
++    return false;
++}
++
++/** The kind of a source file by its extension (the desktop's menu entries and their wildcards). */
++inline std::string kindOf( const wxFileName& aSource )
++{
++    const wxString ext = aSource.GetExt().Lower();
++
++    if( ext == wxS( "prjpcb" ) )
++        return "altium";
++
++    if( ext == wxS( "sch" ) || ext == wxS( "brd" ) )
++        return "eagle";
++
++    if( ext == wxS( "csa" ) || ext == wxS( "cpa" ) )
++        return "cadstar";
++
++    if( ext == wxS( "epro" ) )
++        return "easyedapro";
++
++    if( ext == wxS( "zip" ) )
++        return zipHas( aSource.GetFullPath(), wxS( "project.json" ) ) ? "easyedapro" : "easyeda";
++
++    if( ext == wxS( "json" ) )
++        return "easyeda";
++
++    return std::string();
++}
++
++/** IMPORT_PROJ_HELPER::AltiumProjectHandler's reading of the .PrjPcb. */
++inline IMPORT_SOURCE readProject( const wxFileName& aProject )
++{
++    wxFileConfig config( wxEmptyString, wxEmptyString, wxEmptyString, aProject.GetFullPath(),
++                         wxCONFIG_USE_NO_ESCAPE_CHARACTERS );
++
++    IMPORT_SOURCE out;
++    out.kind = "altium";
++    out.label = labelOf( out.kind );
++    wxString       groupname;
++    long           groupid;
++
++    auto matchPcbExt = []( const wxString& aExt ) -> int
++    {
++        if( !aExt.CmpNoCase( wxS( "PcbDoc" ) ) )
++            return PCB_IO_MGR::ALTIUM_DESIGNER;
++
++        if( !aExt.CmpNoCase( wxS( "CSPcbDoc" ) ) )
++            return PCB_IO_MGR::ALTIUM_CIRCUIT_STUDIO;
++
++        if( !aExt.CmpNoCase( wxS( "CMPcbDoc" ) ) )
++            return PCB_IO_MGR::ALTIUM_CIRCUIT_MAKER;
++
++        if( !aExt.CmpNoCase( wxS( "SWPcbDoc" ) ) )
++            return PCB_IO_MGR::SOLIDWORKS_PCB;
++
++        return -1;
++    };
++
++    for( bool more = config.GetFirstGroup( groupname, groupid ); more;
++         more = config.GetNextGroup( groupname, groupid ) )
++    {
++        if( !groupname.StartsWith( wxS( "Document" ) ) )
++            continue;
++
++        wxString number = groupname.Mid( 8 );
++        long     docNumber;
++
++        if( !number.ToLong( &docNumber ) )
++            continue;
++
++        wxString path = config.Read( groupname + wxS( "/DocumentPath" ), wxEmptyString );
++
++        if( path.empty() )
++            continue;
++
++        wxFileName fname( path, wxPATH_WIN );
++
++        if( !fname.IsAbsolute() )
++            fname.MakeAbsolute( aProject.GetPath() );
++
++        int pcbType = matchPcbExt( fname.GetExt() );
++
++        if( pcbType >= 0 && out.board.empty() )
++        {
++            out.board = fname.GetFullPath();
++            out.boardType = pcbType;
++        }
++
++        if( !fname.GetExt().CmpNoCase( "SCHDOC" ) )
++            out.schematics.insert( fname.GetFullPath() );
++
++        if( !fname.GetExt().CmpNoCase( "PCBLIB" ) )
++            out.pcbLibs.insert( fname.GetFullPath() );
++
++        if( !fname.GetExt().CmpNoCase( "SCHLIB" ) )
++            out.schLibs.insert( fname.GetFullPath() );
++    }
++
++    return out;
++}
++
++/** An Altium document named in the project but missing here: the file name as it is in the
++ *  folder when only its case differs (Altium is case-insensitive, the engine's file system not). */
++inline wxString existingCase( const wxString& aPath )
++{
++    wxFileName fn( aPath );
++
++    if( fn.FileExists() || !wxFileName::DirExists( fn.GetPath() ) )
++        return aPath;
++
++    wxDir    dir( fn.GetPath() );
++    wxString name;
++
++    for( bool more = dir.GetFirst( &name, wxEmptyString, wxDIR_FILES ); more; more = dir.GetNext( &name ) )
++    {
++        if( name.IsSameAs( fn.GetFullName(), false ) )
++            return wxFileName( fn.GetPath(), name ).GetFullPath();
++    }
++
++    return aPath;
++}
++
++/** MAIL_ADD_LOCAL_LIB's board handler (pcbnew/cross-probing.cpp), for the .PcbLib files. */
++inline json addLocalLibraries( const wxString& aSourceDir, const std::set<wxString>& aFiles,
++                               REPORTER& aReporter )
++{
++    json                          added = json::array();
++    LIBRARY_MANAGER&              manager = Pgm().GetLibraryManager();
++    PROJECT&                      prj = Pgm().GetSettingsManager().Prj();
++    FOOTPRINT_LIBRARY_ADAPTER*    adapter = PROJECT_PCB::FootprintLibAdapter( &prj );
++    std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::FOOTPRINT,
++                                                            LIBRARY_TABLE_SCOPE::PROJECT );
++
++    if( !optTable.has_value() || aFiles.empty() )
++        return added;
++
++    LIBRARY_TABLE*        table = optTable.value();
++    const wxString        projectPath = prj.GetProjectPath();
++    std::vector<wxString> toLoad;
++
++    for( const wxString& file : aFiles )
++    {
++        wxFileName             fn( file );
++        PCB_IO_MGR::PCB_FILE_T type = PCB_IO_MGR::GuessPluginTypeFromLibPath( fn.GetFullPath() );
++
++        if( type == PCB_IO_MGR::FILE_TYPE_NONE )
++        {
++            aReporter.Report( wxString::Format( wxS( "Footprint library %s: unknown file type, not added." ),
++                                                fn.GetFullName() ),
++                              RPT_SEVERITY_WARNING );
++            continue;
++        }
++
++        wxFileName relFn( fn );
++        bool       isProjectLocal = !aSourceDir.IsEmpty() && relFn.MakeRelativeTo( aSourceDir )
++                              && !relFn.IsAbsolute() && !relFn.GetFullPath().StartsWith( wxS( ".." ) );
++
++        wxString libTableUri;
++
++        if( isProjectLocal )
++        {
++            if( !fn.FileExists() )
++            {
++                aReporter.Report( wxString::Format( wxS( "Footprint library %s is listed in the project "
++                                                         "but is not in its folder: not added." ),
++                                                    fn.GetFullName() ),
++                                  RPT_SEVERITY_WARNING );
++                continue;
++            }
++
++            wxFileName projectFn( projectPath, fn.GetFullName() );
++
++            if( fn.GetFullPath() != projectFn.GetFullPath() && !projectFn.FileExists()
++                && !wxCopyFile( fn.GetFullPath(), projectFn.GetFullPath(), false ) )
++            {
++                aReporter.Report( wxString::Format( wxS( "Error copying footprint library '%s'." ),
++                                                    fn.GetFullPath() ),
++                                  RPT_SEVERITY_ERROR );
++                continue;
++            }
++
++            libTableUri = wxS( "${KIPRJMOD}/" ) + fn.GetFullName();
++        }
++        else
++        {
++            libTableUri = fn.GetFullPath();
++        }
++
++        if( !table->HasRow( fn.GetName() ) )
++        {
++            LIBRARY_TABLE_ROW& row = table->InsertRow();
++            row.SetNickname( fn.GetName() );
++            row.SetURI( libTableUri );
++            row.SetType( PCB_IO_MGR::ShowType( type ) );
++            toLoad.emplace_back( fn.GetName() );
++            added.push_back( u8( fn.GetName() ) );
++        }
++    }
++
++    if( !toLoad.empty() )
++    {
++        bool saved = true;
++
++        table->Save().map_error(
++                [&]( const LIBRARY_ERROR& aError )
++                {
++                    aReporter.Report( wxS( "Error saving the project footprint library table: " ) + aError.message,
++                                      RPT_SEVERITY_ERROR );
++                    saved = false;
++                } );
++
++        if( saved )
++        {
++            manager.AbortAsyncLoads();
++            manager.LoadProjectTables( { LIBRARY_TABLE_TYPE::FOOTPRINT } );
++
++            if( adapter )
++            {
++                for( const wxString& nick : toLoad )
++                    adapter->LoadOne( nick );
++            }
++        }
++    }
++
++    return added;
++}
++
++/** PCB_EDIT_FRAME::inferLegacyEdgeClearance (protected there), without the message. */
++inline int edgeClearanceOf( BOARD* aBoard )
++{
++    PCB_LAYER_COLLECTOR collector;
++    collector.SetLayerId( Edge_Cuts );
++    collector.Collect( aBoard, GENERAL_COLLECTOR::AllBoardItems );
++
++    int edgeWidth = -1;
++
++    for( int i = 0; i < collector.GetCount(); i++ )
++    {
++        if( collector[i]->Type() == PCB_SHAPE_T )
++        {
++            int itemWidth = static_cast<PCB_SHAPE*>( collector[i] )->GetWidth();
++            edgeWidth = edgeWidth != -1 && edgeWidth != itemWidth ? std::max( edgeWidth, itemWidth ) : itemWidth;
++        }
++    }
++
++    return std::max( 0, edgeWidth / 2 );
++}
++
++/** OpenProjectFiles' import of a non-KiCad board and SavePcbFile's write. */
++inline json importBoard( PCB_EDIT_FRAME* fr, const IMPORT_SOURCE& aProject,
++                         const std::map<std::string, UTF8>& aProps, REPORTER& aReporter )
++{
++    PROJECT& prj = Pgm().GetSettingsManager().Prj();
++
++    IO_RELEASER<PCB_IO> pi( PCB_IO_MGR::FindPlugin( (PCB_IO_MGR::PCB_FILE_T) aProject.boardType ) );
++
++    if( !pi )
++        return fail( "UNSUPPORTED", "This editor build has no importer for " + u8( wxFileName( aProject.board ).GetFullName() ) );
++
++    // An EasyEDA archive holds a board, a schematic or both: no board is not an error.
++    if( ( aProject.kind == "easyeda" || aProject.kind == "easyedapro" ) && !pi->CanReadBoard( aProject.board ) )
++        return json{ { "status", "absent" } };
++
++    // No dialog to choose among a file's boards: the caller chose (pcb_id), else the first.
++    if( PROJECT_CHOOSER_PLUGIN* chooser = dynamic_cast<PROJECT_CHOOSER_PLUGIN*>( pi.get() ) )
++    {
++        chooser->RegisterCallback(
++                []( const std::vector<IMPORT_PROJECT_DESC>& aList )
++                {
++                    return aList.empty() ? aList : std::vector<IMPORT_PROJECT_DESC>{ aList.front() };
++                } );
++    }
++
++    std::map<std::string, UTF8> props = aProps;
++    props["page_width"] = std::to_string( fr->GetPageSizeIU().x );
++    props["page_height"] = std::to_string( fr->GetPageSizeIU().y );
++
++    LOAD_INFO_REPORTER_SCOPE loadScope( &aReporter );
++    pi->SetReporter( &aReporter );
++
++    std::unique_ptr<BOARD>                  board( pi->LoadBoard( aProject.board, nullptr, &props, &prj ) );
++    std::vector<std::unique_ptr<FOOTPRINT>> importedLibFootprints;
++
++    if( !board )
++        return fail( "FAILED", "The " + u8( aProject.label ) + " board importer returned nothing" );
++
++    try
++    {
++        for( FOOTPRINT* fp : pi->GetImportedCachedLibraryFootprints() )
++            importedLibFootprints.emplace_back( fp );
++    }
++    catch( const IO_ERROR& )
++    {
++        // no cached library, reconcile from placed only
++    }
++
++    if( fr->GetPcbNewSettings() && fr->GetPcbNewSettings()->m_ImportKeepKiCadLayerNames )
++    {
++        for( PCB_LAYER_ID layer : board->GetEnabledLayers().Seq() )
++            board->SetLayerName( layer, wxEmptyString );
++    }
++
++    // SetBoard: the board's settings become the project's.
++    board->SetProject( &prj );
++
++    if( board->m_LegacyDesignSettingsLoaded )
++    {
++        prj.SetReadOnly( false );
++
++        if( !board->m_LegacyCopperEdgeClearanceLoaded )
++            board->GetDesignSettings().m_CopperEdgeClearance = edgeClearanceOf( board.get() );
++    }
++
++    if( !board->SynchronizeComponentClasses( std::unordered_set<wxString>() ) )
++        aReporter.Report( wxS( "Could not load component class assignment rules" ), RPT_SEVERITY_WARNING );
++
++    board->BuildListOfNets();
++
++    // extract a project fp library and re-link board FPIDs so update-from-schematic works
++    FOOTPRINT_IMPORT_RECONCILE_RESULT fpResult;
++
++    if( FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &prj ) )
++    {
++        wxString              cacheNick;
++        std::vector<wxString> sourceLibs;
++        IMPORT_PROJ_PROPS::ReadFootprintProps( &props, cacheNick, sourceLibs );
++
++        FOOTPRINT_IMPORT_RECONCILER reconciler( *adapter, prj.GetProjectPath(), &aReporter );
++
++        try
++        {
++            fpResult = reconciler.Reconcile( board.get(), std::move( importedLibFootprints ), cacheNick, sourceLibs );
++        }
++        catch( const IO_ERROR& ioe )
++        {
++            aReporter.Report( wxS( "Could not reconcile imported footprint libraries: " ) + ioe.What(),
++                              RPT_SEVERITY_ERROR );
++        }
++    }
++
++    wxFileName fn( prj.GetProjectPath(), prj.GetProjectName(), FILEEXT::KiCadPcbFileExtension );
++    board->SetFileName( fn.GetFullPath() );
++
++    board->SynchronizeProperties();
++    board->SynchronizeNetsAndNetClasses( false );
++
++    IO_RELEASER<PCB_IO> writer( PCB_IO_MGR::FindPlugin( PCB_IO_MGR::KICAD_SEXP ) );
++    writer->SaveBoard( fn.GetFullPath(), board.get(), nullptr );
++
++    int tracks = 0, vias = 0;
++
++    for( PCB_TRACK* track : board->Tracks() )
++        ( track->Type() == PCB_VIA_T ? vias : tracks )++;
++
++    json layers = json::array();
++
++    for( PCB_LAYER_ID layer : board->GetEnabledLayers().Seq() )
++        layers.push_back( json{ { "name", u8( board->GetLayerName( layer ) ) }, { "kicad", u8( LSET::Name( layer ) ) } } );
++
++    json result{ { "status", "done" },
++                 { "file", u8( fn.GetFullPath() ) },
++                 { "footprints", (int) board->Footprints().size() },
++                 { "nets", std::max( 0, (int) board->GetNetCount() - 1 ) },
++                 { "tracks", tracks },
++                 { "vias", vias },
++                 { "zones", (int) board->Zones().size() },
++                 { "drawings", (int) board->Drawings().size() },
++                 { "copper_layers", board->GetCopperLayerCount() },
++                 { "layers", layers },
++                 { "footprint_library", json{ { "linked_to_source", fpResult.m_linkedToSource },
++                                              { "linked_to_cache", fpResult.m_linkedToCache },
++                                              { "unresolved", fpResult.m_unresolved },
++                                              { "saved_to_cache", fpResult.m_savedToCache },
++                                              { "cache", u8( fpResult.m_cacheNickname ) } } } };
++
++    // The design settings go back to the project file before the board goes.
++    Pgm().GetSettingsManager().SaveProject();
++    board->ClearProject();
++    return result;
++}
++
++/** Every file under aDir (relative), for "what did the import write". */
++inline std::set<wxString> filesUnder( const wxString& aDir )
++{
++    std::set<wxString> out;
++    wxArrayString      names;
++    wxDir::GetAllFiles( aDir, &names );
++
++    for( const wxString& path : names )
++        out.insert( path );
++
++    return out;
++}
++
++inline wxString severityName( const std::string& aSeverity )
++{
++    return aSeverity == "error" ? wxS( "Error" ) : aSeverity == "warning" ? wxS( "Warning" )
++                                                   : aSeverity == "action" ? wxS( "Action" ) : wxS( "Info" );
++}
++
++inline wxString reportText( const IMPORT_SOURCE& aSource, const wxString& aProjectFile, const wxString& aName,
++                            const json& aSch, const json& aSchMessages, const json& aPcb, const json& aPcbMessages,
++                            const std::vector<wxString>& aMissing )
++{
++    wxString t;
++    auto     line = [&]( const wxString& s ) { t << s << wxS( "\n" ); };
++    auto     num = [&]( const json& o, const char* k ) { return o.is_object() && o.contains( k ) && o[k].is_number() ? wxString::Format( "%d", o[k].get<int>() ) : wxString( "-" ); };
++
++    const wxString title = aSource.label + wxS( " import report (iS1 ECAD Editor)" );
++    line( title );
++    line( wxString( '=', title.length() ) );
++    line( wxEmptyString );
++    line( wxS( "Source:  " ) + wxFileName( aProjectFile ).GetFullName() + wxS( " (unchanged: the " ) + aSource.label
++          + wxS( " files are only read)" ) );
++
++    for( const wxString& f : { aSource.schFile, aSource.board } )
++    {
++        if( !f.IsEmpty() && f != aProjectFile && aSource.kind != "altium" )
++            line( wxS( "         " ) + wxFileName( f ).GetFullName() );
++    }
++
++    line( wxS( "Result:  " ) + aName + wxS( ".kicad_pro, a KiCad copy to edit; changes are not written back to " ) + aSource.label );
++    line( wxS( "Engine:  KiCad " ) + GetBuildVersion() + wxS( ", the importers of KiCad's \"Import Non-KiCad Project\"" ) );
++    line( wxS( "Date:    " ) + wxDateTime::Now().FormatISOCombined( ' ' ) );
++    line( wxEmptyString );
++
++    for( const wxString& m : aMissing )
++        line( wxS( "Missing: " ) + m + wxS( " (named in the project, not in its folder)" ) );
++
++    for( const wxString& n : aSource.notes )
++        line( wxS( "Note:    " ) + n );
++
++    if( !aMissing.empty() || !aSource.notes.empty() )
++        line( wxEmptyString );
++
++    line( wxS( "Schematic" ) );
++    line( wxS( "---------" ) );
++
++    if( aSch.is_null() || aSch.value( "status", "" ) == "absent" )
++        line( wxS( "  No schematic in the project." ) );
++    else if( aSch.value( "status", "" ) != "done" )
++        line( wxS( "  Not imported: " ) + wx( aSch.value( "error", std::string( "failed" ) ) ) );
++    else
++        line( wxS( "  Sheets: " ) + num( aSch, "sheets" ) + wxS( ", top-level sheets: " ) + num( aSch, "top_level_sheets" )
++              + wxS( ", symbols: " ) + num( aSch, "symbols" ) );
++
++    line( wxEmptyString );
++    line( wxS( "Board" ) );
++    line( wxS( "-----" ) );
++
++    if( aPcb.is_null() || aPcb.value( "status", "" ) == "absent" )
++        line( wxS( "  No board in the project." ) );
++    else if( aPcb.value( "status", "" ) != "done" )
++        line( wxS( "  Not imported: " ) + wx( aPcb.value( "error", std::string( "failed" ) ) ) );
++    else
++    {
++        line( wxS( "  Footprints: " ) + num( aPcb, "footprints" ) + wxS( ", nets: " ) + num( aPcb, "nets" )
++              + wxS( ", tracks: " ) + num( aPcb, "tracks" ) + wxS( ", vias: " ) + num( aPcb, "vias" )
++              + wxS( ", zones: " ) + num( aPcb, "zones" ) + wxS( ", copper layers: " ) + num( aPcb, "copper_layers" ) );
++
++        const json fl = aPcb.value( "footprint_library", json::object() );
++        line( wxS( "  Footprint library: " ) + num( fl, "saved_to_cache" ) + wxS( " footprints in " )
++              + wx( fl.value( "cache", std::string() ) ) + wxS( ", " ) + num( fl, "linked_to_source" )
++              + wxS( " linked to the project's own libraries, " ) + num( fl, "unresolved" ) + wxS( " unresolved" ) );
++    }
++
++    auto messages = [&]( const wxString& aTitle, const json& aList )
++    {
++        line( wxEmptyString );
++        line( aTitle );
++        line( wxString( '-', aTitle.length() ) );
++
++        if( !aList.is_array() || aList.empty() )
++        {
++            line( wxS( "  None." ) );
++            return;
++        }
++
++        for( const char* sev : { "error", "warning", "action", "info" } )
++        {
++            for( const json& m : aList )
++            {
++                if( m.value( "severity", "" ) == sev )
++                    line( wxS( "  [" ) + severityName( sev ) + wxS( "] " ) + wx( m.value( "text", std::string() ) ).Trim() );
++            }
++        }
++    };
++
++    messages( wxS( "Schematic importer messages" ), aSchMessages );
++    messages( wxS( "Board importer messages" ), aPcbMessages );
++
++    line( wxEmptyString );
++    line( wxS( "Check the copy before you rely on it: run ERC and DRC (Verify), compare against the " ) + aSource.label + wxS( " " ) );
++    line( wxS( "outputs, and review the items listed above." ) );
++    return t;
++}
++
++/** The desktop's ImportIndividualFile: the file of the source's name with this extension, in any
++ *  letter case (the engine's file system is case-sensitive, the tools' users mostly are not). */
++inline wxString sibling( const wxFileName& aSource, const wxString& aExt )
++{
++    wxFileName candidate( aSource );
++    candidate.SetExt( aExt );
++
++    if( candidate.FileExists() )
++        return candidate.GetFullPath();
++
++    candidate.SetExt( aExt.Upper() );
++    const wxString found = existingCase( candidate.GetFullPath() );
++    return wxFileName::FileExists( found ) ? found : wxString();
++}
++
++/** What an import of aKind reads from aSource: IMPORT_PROJ_HELPER::ImportFiles' handlers. */
++inline json resolveSource( const std::string& aKind, const wxFileName& aSource, const json& aReq,
++                           IMPORT_SOURCE& aOut, std::vector<wxString>& aMissing )
++{
++    if( aKind == "altium" )
++    {
++        if( aSource.GetExt().CmpNoCase( wxS( "PrjPcb" ) ) != 0 )
++            return fail( "INVALID", "source: an Altium project (.PrjPcb)" );
++
++        aOut = readProject( aSource );
++
++        std::set<wxString> schematics;
++
++        for( const wxString& s : aOut.schematics )
++        {
++            const wxString found = existingCase( s );
++
++            if( wxFileName::FileExists( found ) )
++                schematics.insert( found );
++            else
++                aMissing.push_back( wxFileName( s ).GetFullName() );
++        }
++
++        aOut.schematics = schematics;
++
++        if( !aOut.board.IsEmpty() )
++        {
++            aOut.board = existingCase( aOut.board );
++
++            if( !wxFileName::FileExists( aOut.board ) )
++            {
++                aMissing.push_back( wxFileName( aOut.board ).GetFullName() );
++                aOut.board.Clear();
++            }
++        }
++
++        for( std::set<wxString>* libs : { &aOut.schLibs, &aOut.pcbLibs } )
++        {
++            std::set<wxString> found;
++
++            for( const wxString& l : *libs )
++                found.insert( existingCase( l ) );
++
++            *libs = found;
++        }
++
++        if( aOut.schematics.empty() && aOut.board.IsEmpty() )
++            return fail( "EMPTY", "The Altium project names no schematic (.SchDoc) or board (.PcbDoc) that is in its folder" );
++
++        return json();
++    }
++
++    aOut = IMPORT_SOURCE();
++    aOut.kind = aKind;
++    aOut.label = labelOf( aKind );
++
++    if( aKind == "eagle" || aKind == "cadstar" )
++    {
++        // OnImportEagleFiles {sch}/{brd}, OnImportCadstarArchiveFiles {csa}/{cpa}
++        const bool     eagle = aKind == "eagle";
++        const wxString schExt = eagle ? wxS( "sch" ) : wxS( "csa" );
++        const wxString pcbExt = eagle ? wxS( "brd" ) : wxS( "cpa" );
++        const wxString ext = aSource.GetExt().Lower();
++
++        if( ext != schExt && ext != pcbExt )
++            return fail( "INVALID", "source: " + u8( aOut.label ) + " files are ." + u8( schExt ) + " and ." + u8( pcbExt ) );
++
++        aOut.schFile = sibling( aSource, schExt );
++        aOut.board = sibling( aSource, pcbExt );
++        aOut.boardType = eagle ? PCB_IO_MGR::EAGLE : PCB_IO_MGR::CADSTAR_PCB_ARCHIVE;
++
++        if( aOut.schFile.IsEmpty() )
++            aOut.notes.push_back( wxS( "No schematic " ) + aSource.GetName() + wxS( "." ) + schExt + wxS( " next to the source: the board only." ) );
++
++        if( aOut.board.IsEmpty() )
++            aOut.notes.push_back( wxS( "No board " ) + aSource.GetName() + wxS( "." ) + pcbExt + wxS( " next to the source: the schematic only." ) );
++
++        if( aOut.schFile.IsEmpty() && aOut.board.IsEmpty() )
++            return fail( "EMPTY", "Neither " + u8( aSource.GetName() ) + "." + u8( schExt ) + " nor ." + u8( pcbExt ) + " is in the folder" );
++
++        return json();
++    }
++
++    if( aKind == "easyeda" || aKind == "easyedapro" )
++    {
++        // OnImportEasyEdaFiles / OnImportEasyEdaProFiles: {INPUT} for both halves
++        aOut.schFile = aSource.GetFullPath();
++        aOut.board = aSource.GetFullPath();
++        aOut.boardType = aKind == "easyeda" ? PCB_IO_MGR::EASYEDA : PCB_IO_MGR::EASYEDAPRO;
++
++        if( aKind == "easyedapro" && ( aSource.GetExt().Lower() == wxS( "epro" ) || aSource.GetExt().Lower() == wxS( "zip" ) ) )
++        {
++            // EasyEDAProProjectHandler: one board/schematic pair; the dialog's choice is the
++            // caller's sch_id/pcb_id here, else the first pair.
++            nlohmann::json project = EASYEDAPRO::ReadProjectOrDeviceFile( aSource.GetFullPath() );
++            std::vector<IMPORT_PROJECT_DESC> pairs = EASYEDAPRO::ProjectToSelectorDialog( project, false, false );
++
++            const wxString wantSch = wx( aReq.value( "sch_id", std::string() ) );
++            const wxString wantPcb = wx( aReq.value( "pcb_id", std::string() ) );
++            const IMPORT_PROJECT_DESC* chosen = nullptr;
++
++            for( const IMPORT_PROJECT_DESC& d : pairs )
++            {
++                if( ( !wantSch.IsEmpty() && d.SchematicId == wantSch ) || ( !wantPcb.IsEmpty() && d.PCBId == wantPcb ) )
++                {
++                    chosen = &d;
++                    break;
++                }
++            }
++
++            if( !chosen && ( !wantSch.IsEmpty() || !wantPcb.IsEmpty() ) )
++                return fail( "INVALID", "sch_id/pcb_id: not in this EasyEDA Pro project" );
++
++            if( !chosen && !pairs.empty() )
++            {
++                chosen = &pairs.front();
++
++                if( pairs.size() > 1 )
++                {
++                    wxString others;
++
++                    for( size_t i = 1; i < pairs.size(); i++ )
++                        others << ( i > 1 ? wxS( ", " ) : wxS( "" ) ) << pairs[i].ComboName;
++
++                    aOut.notes.push_back( wxS( "The project has " ) + wxString::Format( "%d", (int) pairs.size() )
++                                          + wxS( " board/schematic pairs: imported " ) + chosen->ComboName
++                                          + wxS( "; not imported: " ) + others + wxS( "." ) );
++                }
++            }
++
++            aOut.props["sch_id"] = chosen ? u8( chosen->SchematicId ) : std::string();
++            aOut.props["pcb_id"] = chosen ? u8( chosen->PCBId ) : std::string();
++        }
++
++        return json();
++    }
++
++    return fail( "INVALID", "kind: altium, eagle, cadstar, easyeda or easyedapro" );
++}
++
++inline json importProject( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    if( PCBJAM_READ_ONLY::IsReadOnly() )
++        return fail( "READ_ONLY", "This session is read-only: the user cannot change this project" );
++
++    const wxFileName srcFile( wx( aReq.value( "source", aReq.value( "project_file", std::string() ) ) ) );
++
++    if( !srcFile.IsAbsolute() || !srcFile.FileExists() )
++        return fail( "INVALID", "source: the absolute path of the project's file in the engine's file system" );
++
++    std::string kind = aReq.value( "kind", std::string() );
++
++    if( kind.empty() )
++        kind = kindOf( srcFile );
++
++    if( std::find( importKinds().begin(), importKinds().end(), kind ) == importKinds().end() )
++        return fail( "INVALID", "kind: altium, eagle, cadstar, easyeda or easyedapro (" + u8( srcFile.GetFullName() ) + " is none of them)" );
++
++    wxString name = wx( aReq.value( "name", std::string() ) );
++
++    if( name.IsEmpty() )
++        name = srcFile.GetName();
++
++    if( name.Find( '/' ) != wxNOT_FOUND || name.StartsWith( wxS( "." ) ) )
++        return fail( "INVALID", "name: a file name without folders" );
++
++    const wxString dir = srcFile.GetPath();
++
++    for( const wxString& ext : { FILEEXT::ProjectFileExtension, FILEEXT::KiCadSchematicFileExtension,
++                                 FILEEXT::KiCadPcbFileExtension } )
++    {
++        if( wxFileName( dir, name, ext ).FileExists() )
++            return fail( "EXISTS", "A KiCad project " + u8( name ) + " exists in this folder already: open it instead" );
++    }
++
++    IMPORT_SOURCE         project;
++    std::vector<wxString> missing;
++    json                  refused;
++
++    try
++    {
++        refused = resolveSource( kind, srcFile, aReq, project, missing );
++    }
++    catch( const IO_ERROR& e )
++    {
++        refused = fail( "INVALID", "The source cannot be read: " + u8( e.What() ) );
++    }
++    catch( const std::exception& e )
++    {
++        refused = fail( "INVALID", std::string( "The source cannot be read: " ) + e.what() );
++    }
++
++    if( !refused.is_null() )
++        return refused;
++
++    const bool hasSch = kind == "altium" ? !project.schematics.empty() : !project.schFile.IsEmpty();
++    const bool hasPcb = !project.board.IsEmpty();
++
++    const std::set<wxString> before = filesUnder( dir );
++
++    // ── the new project, active (KICAD_MANAGER_FRAME::CreateNewProject + LoadProject; the board
++    //    editor here holds no document of its own: the import is booted without a file)
++    SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
++    const wxFileName  proFile( dir, name, FILEEXT::ProjectFileExtension );
++
++    fr->GetBoard()->ClearProject();
++    mgr.UnloadProject( &mgr.Prj(), false );
++    mgr.LoadProject( proFile.GetFullPath() );
++    mgr.Prj().SetReadOnly( false );
++
++    // ── the properties IMPORT_PROJ_HELPER passes to both editors
++    wxArrayString sourceNicks;
++
++    for( const wxString& path : project.pcbLibs )
++    {
++        wxString nick = wxFileName( path ).GetName();
++
++        if( !nick.IsEmpty() )
++            sourceNicks.Add( nick );
++    }
++
++    std::map<std::string, UTF8> props;
++    props[IMPORT_PROJ_PROPS::FP_CACHE_NICKNAME] = IMPORT_PROJ_PROPS::MakeCacheNickname( name );
++
++    if( kind == "altium" )
++    {
++        props[IMPORT_PROJ_PROPS::SOURCE_FP_LIBS] = IMPORT_PROJ_PROPS::JoinList( sourceNicks );
++        props["project_file"] = srcFile.GetFullPath();
++
++        int ii = 0;
++
++        for( const wxString& path : project.schematics )
++            props["sch" + std::to_string( ii++ )] = path.ToStdString();
++    }
++
++    for( const auto& [k, v] : project.props )
++        props[k] = UTF8( v );
++
++    // ── MAIL_ADD_LOCAL_LIB to the board editor (the schematic's are in its request)
++    LINE_REPORTER pcbReporter;
++    LINE_REPORTER schReporter;
++    const json    fpLibs = addLocalLibraries( dir, project.pcbLibs, pcbReporter );
++
++    // ── the schematic
++    json sch;
++
++    if( hasSch )
++    {
++        json req{ { "kind", kind },
++                  { "file", kind == "altium" ? std::string() : u8( project.schFile ) },
++                  { "source_dir", u8( dir ) },
++                  { "sch_libs", json::array() },
++                  { "properties", json::object() } };
++
++        for( const wxString& l : project.schLibs )
++            req["sch_libs"].push_back( u8( l ) );
++
++        for( const auto& [k, v] : props )
++            req["properties"][k] = std::string( v.c_str() );
++
++        IS1_SCH_IMPORT schImport = is1SchImport();
++
++        sch = schImport ? json::parse( schImport( req.dump(), schReporter ), nullptr, false )
++                        : fail( "UNSUPPORTED", "This program has no schematic importer" );
++
++        if( sch.is_discarded() )
++            sch = fail( "FAILED", "The schematic import gave no answer" );
++    }
++
++    // ── the board
++    json pcb;
++
++    if( hasPcb )
++        pcb = run( [&]() { return importBoard( fr, project, props, pcbReporter ); } );
++
++    mgr.SaveProject();
++
++    // ── the report next to the project
++    const wxFileName reportFile( dir, name + wxS( "-" ) + wx( kind ) + wxS( "-import" ), wxS( "txt" ) );
++    {
++        wxFFile out( reportFile.GetFullPath(), wxS( "wb" ) );
++
++        if( out.IsOpened() )
++            out.Write( reportText( project, srcFile.GetFullPath(), name, sch, schReporter.m_lines, pcb, pcbReporter.m_lines, missing ),
++                       wxConvUTF8 );
++    }
++
++    // ── what the import wrote: new files only (the originals are only read)
++    json files = json::array();
++
++    for( const wxString& path : filesUnder( dir ) )
++    {
++        const wxString base = wxFileName( path ).GetFullName();
++
++        if( before.count( path ) || base.StartsWith( wxS( "~" ) ) || base.EndsWith( wxS( ".lck" ) )
++            || path.Contains( wxS( "-backups/" ) ) || path.Contains( wxS( "/.history" ) ) )
++        {
++            continue;
++        }
++
++        files.push_back( u8( path ) );
++    }
++
++    json counts{ { "errors", 0 }, { "warnings", 0 } };
++
++    for( const json* list : { &schReporter.m_lines, &pcbReporter.m_lines } )
++    {
++        for( const json& m : *list )
++        {
++            if( m.value( "severity", "" ) == "error" )
++                counts["errors"] = counts["errors"].get<int>() + 1;
++            else if( m.value( "severity", "" ) == "warning" )
++                counts["warnings"] = counts["warnings"].get<int>() + 1;
++        }
++    }
++
++    auto statusOf = []( const json& r ) { return r.is_object() ? r.value( "status", std::string() ) : std::string(); };
++    const bool schDone = statusOf( sch ) == "done";
++    const bool pcbDone = statusOf( pcb ) == "done";
++
++    if( !schDone && !pcbDone )
++    {
++        if( statusOf( sch ) != "error" && statusOf( pcb ) != "error" )
++            return fail( "EMPTY", "The " + u8( project.label ) + " file holds neither a schematic nor a board" );
++
++        return fail( "FAILED", "Neither the schematic nor the board could be imported: "
++                                       + ( sch.is_object() ? sch.value( "error", std::string() ) : std::string() ) + " "
++                                       + ( pcb.is_object() ? pcb.value( "error", std::string() ) : std::string() ) );
++    }
++
++    (void) aOperation;
++
++    json notes = json::array();
++
++    for( const wxString& n : project.notes )
++        notes.push_back( u8( n ) );
++
++    return done( json{ { "kind", kind },
++                       { "project", u8( proFile.GetFullPath() ) },
++                       { "name", u8( name ) },
++                       { "schematic", schDone ? json( u8( wxFileName( dir, name, FILEEXT::KiCadSchematicFileExtension ).GetFullPath() ) ) : json() },
++                       { "board", pcbDone ? json( u8( wxFileName( dir, name, FILEEXT::KiCadPcbFileExtension ).GetFullPath() ) ) : json() },
++                       { "report_file", u8( reportFile.GetFullPath() ) },
++                       { "files", files },
++                       { "missing", [&]() { json m = json::array(); for( const wxString& s : missing ) m.push_back( u8( s ) ); return m; }() },
++                       { "notes", notes },
++                       { "sym_libraries", sch.is_object() ? sch.value( "sym_libraries", json::array() ) : json::array() },
++                       { "fp_libraries", fpLibs },
++                       { "schematic_result", sch },
++                       { "board_result", pcb },
++                       { "summary", counts },
++                       { "messages", json{ { "schematic", capList( schReporter.m_lines, 200 ) },
++                                           { "board", capList( pcbReporter.m_lines, 200 ) } } } } );
++}
++
++/** The first form: import_altium {project_file, name?}. */
++inline json importAltium( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    json req = aReq;
++    req["kind"] = "altium";
++    return importProject( fr, req, aOperation );
++}
++
++} // namespace pcb_import
++} // namespace is1_agent
++
++#endif // __EMSCRIPTEN__
+diff --git a/wasm/bindings/is1_import_project_sch.h b/wasm/bindings/is1_import_project_sch.h
+new file mode 100644
+index 0000000..ef6c215
+--- /dev/null
++++ b/wasm/bindings/is1_import_project_sch.h
+@@ -0,0 +1,437 @@
++/*
++ * iS1 ECAD Editor: Import non-KiCad project, the schematic half (fifth patch). Part of iS1's
++ * changes to PCBJam (GPL-3.0-or-later), kept as a patch in the iS1 PDM Web repository
++ * (scripts/is1-ecad/patches/pcbjam/) and published with the source archive.
++ *
++ * KiCad's desktop "Import Non-KiCad Project" (kicad/import_proj.cpp) has the project manager send
++ * the schematic editor MAIL_ADD_LOCAL_LIB (Altium: the project's .SchLib files as project symbol
++ * libraries) and MAIL_IMPORT_FILE (the plugin type, the file, and the properties: Altium's
++ * "project_file" and "sch0".."schN", EasyEDA Pro's "sch_id", the footprint cache nickname), after
++ * which SCH_EDIT_FRAME::importFile loads it and the user saves (SCH_EDIT_FRAME::SaveProject). This
++ * runs the same steps without a schematic frame (the import is booted in the board editor, which
++ * then imports the board): the same plugin, the same properties, the same footprint-field
++ * reconciliation, the same file names, and SaveProject's writes (every screen through
++ * SCH_IO_KICAD_SEXPR, the empty drawing sheet, the project's sheets and top-level sheets). The
++ * importer's messages go to the caller's report instead of DIALOG_HTML_REPORTER.
++ *
++ * Called by is1_import_project_pcb.h (the board editor's "import_project" operation) on KiCad's
++ * main loop, with the target project already active; the two halves are one wasm image (the
++ * merged editor), so this is a plain function call across the two kiface translation units.
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <drawing_sheet/ds_data_model.h>
++#include <base_screen.h>
++#include <import_proj_properties.h>
++#include <io/common/plugin_common_choose_project.h>
++#include <kiway.h>
++#include <libraries/library_manager.h>
++#include <libraries/library_table.h>
++#include <pgm_base.h>
++#include <project.h>
++#include <project/project_file.h>
++#include <project_sch.h>
++#include <sch_footprint_field_reconciler.h>
++#include <sch_io/sch_io.h>
++#include <sch_io/sch_io_mgr.h>
++#include <sch_screen.h>
++#include <sch_sheet.h>
++#include <sch_sheet_path.h>
++#include <sch_symbol.h>
++#include <schematic.h>
++#include <schematic_settings.h>
++#include <settings/settings_manager.h>
++#include <wildcards_and_files_ext.h>
++
++namespace is1_agent
++{
++namespace sch_import
++{
++
++/** MAIL_ADD_LOCAL_LIB's schematic handler (eeschema/cross-probing.cpp), for the project's .SchLib
++ *  files: project-local ones by ${KIPRJMOD}, a row each in the project symbol library table. */
++inline json addLocalLibraries( const wxString& aSourceDir, const std::vector<std::string>& aFiles,
++                               REPORTER& aReporter )
++{
++    json                          added = json::array();
++    LIBRARY_MANAGER&              manager = Pgm().GetLibraryManager();
++    PROJECT&                      prj = Pgm().GetSettingsManager().Prj();
++    SYMBOL_LIBRARY_ADAPTER*       adapter = PROJECT_SCH::SymbolLibAdapter( &prj );
++    std::optional<LIBRARY_TABLE*> optTable = manager.Table( LIBRARY_TABLE_TYPE::SYMBOL,
++                                                            LIBRARY_TABLE_SCOPE::PROJECT );
++
++    if( !optTable.has_value() || aFiles.empty() )
++        return added;
++
++    LIBRARY_TABLE*        table = optTable.value();
++    const wxString        projectPath = prj.GetProjectPath();
++    std::vector<wxString> toLoad;
++
++    for( const std::string& file : aFiles )
++    {
++        wxFileName             fn( wx( file ) );
++        SCH_IO_MGR::SCH_FILE_T type = SCH_IO_MGR::GuessPluginTypeFromLibPath( fn.GetFullPath() );
++
++        if( type == SCH_IO_MGR::SCH_FILE_UNKNOWN )
++        {
++            aReporter.Report( wxString::Format( wxS( "Symbol library %s: unknown file type, not added." ),
++                                                fn.GetFullName() ),
++                              RPT_SEVERITY_WARNING );
++            continue;
++        }
++
++        wxString libTableUri;
++        bool     isProjectLocal = fn.GetFullPath().StartsWith( aSourceDir );
++
++        if( isProjectLocal )
++        {
++            if( !fn.FileExists() )
++            {
++                aReporter.Report( wxString::Format( wxS( "Symbol library %s is listed in the project "
++                                                         "but is not in its folder: not added." ),
++                                                    fn.GetFullName() ),
++                                  RPT_SEVERITY_WARNING );
++                continue;
++            }
++
++            wxFileName projectFn( projectPath, fn.GetFullName() );
++
++            if( fn.GetFullPath() != projectFn.GetFullPath() && !projectFn.FileExists() )
++                wxCopyFile( fn.GetFullPath(), projectFn.GetFullPath() );
++
++            libTableUri = wxS( "${KIPRJMOD}/" ) + fn.GetFullName();
++        }
++        else
++        {
++            libTableUri = fn.GetFullPath();
++        }
++
++        if( !table->HasRow( fn.GetName() ) )
++        {
++            LIBRARY_TABLE_ROW& row = table->InsertRow();
++            row.SetNickname( fn.GetName() );
++            row.SetURI( libTableUri );
++            row.SetType( SCH_IO_MGR::ShowType( type ) );
++            toLoad.emplace_back( fn.GetName() );
++            added.push_back( u8( fn.GetName() ) );
++        }
++    }
++
++    if( !toLoad.empty() )
++    {
++        bool saved = true;
++
++        table->Save().map_error(
++                [&]( const LIBRARY_ERROR& aError )
++                {
++                    aReporter.Report( wxS( "Error saving the project symbol library table: " ) + aError.message,
++                                      RPT_SEVERITY_ERROR );
++                    saved = false;
++                } );
++
++        if( saved )
++        {
++            manager.AbortAsyncLoads();
++            manager.LoadProjectTables( { LIBRARY_TABLE_TYPE::SYMBOL } );
++
++            if( adapter )
++            {
++                for( const wxString& nick : toLoad )
++                    adapter->LoadOne( nick );
++            }
++        }
++    }
++
++    return added;
++}
++
++
++/** The plugin of an import kind (the board half's kinds). */
++inline SCH_IO_MGR::SCH_FILE_T pluginOf( const std::string& aKind )
++{
++    if( aKind == "altium" )     return SCH_IO_MGR::SCH_ALTIUM;
++    if( aKind == "eagle" )      return SCH_IO_MGR::SCH_EAGLE;
++    if( aKind == "cadstar" )    return SCH_IO_MGR::SCH_CADSTAR_ARCHIVE;
++    if( aKind == "easyeda" )    return SCH_IO_MGR::SCH_EASYEDA;
++    if( aKind == "easyedapro" ) return SCH_IO_MGR::SCH_EASYEDAPRO;
++    return SCH_IO_MGR::SCH_FILE_UNKNOWN;
++}
++
++/** SCH_EDIT_FRAME::importFile and SaveProject, without the frame.
++ *  {kind, file (absolute; empty for Altium, whose documents are in the properties), source_dir,
++ *   sch_libs, properties} */
++inline json importSchematic( const json& aReq, REPORTER& aReporter )
++{
++    // The schematic kiface starts lazily (KIWAY::KiFACE): the import runs in the board editor.
++    Kiway.KiFACE( KIWAY::FACE_SCH );
++
++    SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
++    PROJECT&          prj = mgr.Prj();
++
++    std::map<std::string, UTF8> props;
++
++    // A named copy: items() of the temporary aReq.value() returns would outlive it (range-for keeps
++    // only the proxy alive before C++23) and the importer would get no properties.
++    const json given = aReq.value( "properties", json::object() );
++
++    for( const auto& [key, value] : given.items() )
++    {
++        if( value.is_string() )
++            props[key] = UTF8( value.get<std::string>() );
++    }
++
++    const std::string            kind = aReq.value( "kind", std::string( "altium" ) );
++    const SCH_IO_MGR::SCH_FILE_T type = pluginOf( kind );
++    const wxString               file = wx( aReq.value( "file", std::string() ) );
++
++    if( type == SCH_IO_MGR::SCH_FILE_UNKNOWN )
++        return fail( "INVALID", "kind: altium, eagle, cadstar, easyeda or easyedapro" );
++
++    if( type == SCH_IO_MGR::SCH_ALTIUM && ( !props.count( "project_file" ) || !props.count( "sch0" ) ) )
++        return fail( "INVALID", "properties: project_file and sch0..schN (the Altium project's schematics)" );
++
++    if( type != SCH_IO_MGR::SCH_ALTIUM && ( !wxFileName( file ).IsAbsolute() || !wxFileName::FileExists( file ) ) )
++        return fail( "INVALID", "file: the absolute path of the schematic in the engine's file system" );
++
++    const wxString sourceDir = wx( aReq.value( "source_dir", std::string() ) );
++    const json     libs = addLocalLibraries( sourceDir, strings( aReq.value( "sch_libs", json::array() ) ),
++                                             aReporter );
++
++    std::unique_ptr<SCHEMATIC> schematic = std::make_unique<SCHEMATIC>( &prj );
++
++    // Font substitutions and symbol-link updates (LOAD_INFO_REPORTER) join the importer's messages.
++    LOAD_INFO_REPORTER_SCOPE loadScope( &aReporter );
++
++    IO_RELEASER<SCH_IO> pi( SCH_IO_MGR::FindPlugin( type ) );
++
++    if( !pi )
++        return fail( "UNSUPPORTED", "This editor build has no " + u8( SCH_IO_MGR::ShowType( type ) ) + " schematic importer" );
++
++    // An EasyEDA archive holds a board, a schematic or both: no schematic is not an error.
++    if( type != SCH_IO_MGR::SCH_ALTIUM && !pi->CanReadSchematicFile( file ) )
++        return json{ { "status", "absent" } };
++
++    // No dialog to choose among a file's projects: the caller chose (sch_id), else the first.
++    if( PROJECT_CHOOSER_PLUGIN* chooser = dynamic_cast<PROJECT_CHOOSER_PLUGIN*>( pi.get() ) )
++    {
++        chooser->RegisterCallback(
++                []( const std::vector<IMPORT_PROJECT_DESC>& aList )
++                {
++                    return aList.empty() ? aList : std::vector<IMPORT_PROJECT_DESC>{ aList.front() };
++                } );
++    }
++
++    pi->SetReporter( &aReporter );
++
++    SCH_SHEET* loadedSheet = pi->LoadSchematicFile( file, schematic.get(), nullptr, &props );
++
++    if( !loadedSheet )
++        return fail( "FAILED", "The " + u8( SCH_IO_MGR::ShowType( type ) ) + " schematic importer returned nothing" );
++
++    schematic->SetTopLevelSheets( { loadedSheet } );
++
++    // re-link footprint fields to the project lib so update-from-schematic works
++    SCH_FP_FIELD_RECONCILE_RESULT fpResult;
++    {
++        wxString              cacheNick;
++        std::vector<wxString> sourceFpLibs;
++        IMPORT_PROJ_PROPS::ReadFootprintProps( &props, cacheNick, sourceFpLibs );
++
++        SCH_FOOTPRINT_FIELD_RECONCILER fpReconciler( cacheNick, sourceFpLibs, &aReporter );
++        fpResult = fpReconciler.Reconcile( *schematic );
++    }
++
++    // Non-KiCad schematics do not use a drawing-sheet (or if they do, it works differently to
++    // KiCad), so set it to an empty one.
++    DS_DATA_MODEL& drawingSheet = DS_DATA_MODEL::GetTheInstance();
++    drawingSheet.SetEmptyLayout();
++    BASE_SCREEN::m_DrawingSheetFileName = "empty.kicad_wks";
++
++    wxFileName newfilename;
++    newfilename.SetPath( prj.GetProjectPath() );
++    newfilename.SetName( prj.GetProjectName() );
++    newfilename.SetExt( FILEEXT::KiCadSchematicFileExtension );
++
++    if( SCH_SHEET* topSheet = schematic->GetTopLevelSheet() )
++        topSheet->SetFileName( newfilename.GetFullName() );
++
++    SCH_SCREEN* rootScreen = schematic->RootScreen();
++
++    if( !rootScreen )
++        return fail( "FAILED", "The imported schematic has no root sheet" );
++
++    rootScreen->SetFileName( newfilename.GetFullPath() );
++    rootScreen->SetContentModified();
++    rootScreen->TestDanglingEnds();
++
++    // ── SaveProject: every screen as a .kicad_sch
++    SCH_SCREENS screens( schematic->Root() );
++    screens.BuildClientSheetPathList();
++
++    IO_RELEASER<SCH_IO> writer( SCH_IO_MGR::FindPlugin( SCH_IO_MGR::SCH_KICAD ) );
++    json                files = json::array();
++    int                 symbolCount = 0;
++
++    for( size_t i = 0; i < screens.GetCount(); i++ )
++    {
++        SCH_SCREEN* screen = screens.GetScreen( i );
++
++        if( !screen )
++            continue;
++
++        wxFileName tmpFn = screen->GetFileName();
++
++        if( !tmpFn.IsOk() )
++            continue;
++
++        if( tmpFn.GetExt() != FILEEXT::KiCadSchematicFileExtension )
++        {
++            tmpFn.SetExt( FILEEXT::KiCadSchematicFileExtension );
++
++            for( EDA_ITEM* item : screen->Items().OfType( SCH_SHEET_T ) )
++            {
++                SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
++                wxFileName sheetFileName = sheet->GetFileName();
++
++                if( !sheetFileName.IsOk() || sheetFileName.GetExt() == FILEEXT::KiCadSchematicFileExtension )
++                    continue;
++
++                sheetFileName.SetExt( FILEEXT::KiCadSchematicFileExtension );
++                sheet->SetFileName( sheetFileName.GetFullPath() );
++            }
++
++            screen->SetFileName( tmpFn.GetFullPath() );
++        }
++
++        std::vector<SCH_SHEET_PATH>& clients = screen->GetClientSheetPaths();
++        screen->SetVirtualPageNumber( clients.size() == 1 ? 1 : 0 );
++
++        // A new schematic file: a unique ID (as SaveProject for a file name it hasn't had).
++        screen->AssignNewUuid();
++
++        const wxString path = prj.AbsolutePath( tmpFn.GetFullPath() );
++
++        writer->SaveSchematicFile( path, screens.GetSheet( i ), schematic.get() );
++        files.push_back( u8( path ) );
++
++        for( EDA_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
++        {
++            (void) item;
++            symbolCount++;
++        }
++    }
++
++    // ── saveProjectSettings: the drawing sheet, the sheet names and the top-level sheets
++    PROJECT_FILE& projectFile = prj.GetProjectFile();
++
++    if( projectFile.m_SchematicSettings )
++        projectFile.m_SchematicSettings->m_SchDrawingSheetFileName = BASE_SCREEN::m_DrawingSheetFileName;
++
++    {
++        wxFileName layoutfn( prj.GetProjectPath(), wxS( "empty.kicad_wks" ) );
++
++        if( !layoutfn.FileExists() )
++        {
++            try
++            {
++                drawingSheet.Save( layoutfn.GetFullPath() );
++                files.push_back( u8( layoutfn.GetFullPath() ) );
++            }
++            catch( const IO_ERROR& ioe )
++            {
++                aReporter.Report( wxS( "Failed to save the empty drawing sheet: " ) + ioe.What(),
++                                  RPT_SEVERITY_WARNING );
++            }
++        }
++    }
++
++    if( SCH_SCREEN* screen = schematic->RootScreen() )
++        projectFile.m_IP2581Bom.schRevision = screen->GetTitleBlock().GetRevision();
++
++    std::vector<FILE_INFO_PAIR>& sheetNames = projectFile.GetSheets();
++    sheetNames.clear();
++    int sheetCount = 0;
++
++    for( SCH_SHEET_PATH& sheetPath : schematic->Hierarchy() )
++    {
++        SCH_SHEET* sheet = sheetPath.Last();
++
++        if( sheet && !sheet->IsVirtualRootSheet() )
++        {
++            sheetNames.emplace_back( std::make_pair( sheet->m_Uuid, sheet->GetName() ) );
++            sheetCount++;
++        }
++    }
++
++    const std::vector<SCH_SHEET*>& topLevelSheets = schematic->GetTopLevelSheets();
++
++    if( !topLevelSheets.empty() )
++    {
++        std::vector<TOP_LEVEL_SHEET_INFO>& projectSheets = projectFile.GetTopLevelSheets();
++        projectSheets.clear();
++
++        for( SCH_SHEET* sheet : topLevelSheets )
++        {
++            TOP_LEVEL_SHEET_INFO info;
++            info.uuid = sheet->m_Uuid;
++            info.name = sheet->GetName();
++
++            wxFileName sheetFn( sheet->GetScreen() ? sheet->GetScreen()->GetFileName() : wxString() );
++
++            if( sheetFn.IsAbsolute() )
++                sheetFn.MakeRelativeTo( prj.GetProjectPath() );
++
++            info.filename = sheetFn.GetFullPath();
++            projectSheets.push_back( std::move( info ) );
++        }
++    }
++
++    // Restore the virtual page numbers SaveProject changed for serialization.
++    for( const SCH_SHEET_PATH& sheet : schematic->Hierarchy() )
++        sheet.LastScreen()->SetVirtualPageNumber( sheet.GetVirtualPageNumber() );
++
++    json variants = json::array();
++
++    for( const wxString& name : schematic->GetVariantNames() )
++        variants.push_back( u8( name ) );
++
++    // The schematic goes: the editor opens the saved files afresh.
++    schematic->Reset();
++    schematic.reset();
++
++    return json{ { "status", "done" },
++                 { "files", files },
++                 { "sym_libraries", libs },
++                 { "sheets", sheetCount },
++                 { "top_level_sheets", (int) topLevelSheets.size() },
++                 { "symbols", symbolCount },
++                 { "variants", variants },
++                 { "footprint_fields", json{ { "relinked_to_cache", fpResult.m_relinkedToCache },
++                                             { "kept_source", fpResult.m_keptSource } } } };
++}
++
++} // namespace sch_import
++} // namespace is1_agent
++
++
++/** The board editor's import_project calls this (is1_import_project_pcb.h): a JSON request, a JSON
++ *  answer ({status: done, ...}, {status: absent} or {status: error, code, error}); the messages go
++ *  to aReporter. */
++#include "is1_import_project.h"
++
++static std::string is1ImportSchematic( const std::string& aRequest, REPORTER& aReporter )
++{
++    const is1_agent::json req = is1_agent::json::parse( aRequest, nullptr, false );
++
++    if( req.is_discarded() || !req.is_object() )
++        return is1_agent::dump( is1_agent::fail( "INVALID", "bad request" ) );
++
++    return is1_agent::dump( is1_agent::run( [&]() { return is1_agent::sch_import::importSchematic( req, aReporter ); } ) );
++}
++
++// The board half finds it here (is1_import_project.h).
++static const bool is1SchImportRegistered = ( is1SchImport() = &is1ImportSchematic, true );
++
++#endif // __EMSCRIPTEN__

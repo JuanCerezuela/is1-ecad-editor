@@ -1,0 +1,1400 @@
+diff --git a/wasm/bindings/is1_agent_common.h b/wasm/bindings/is1_agent_common.h
+index fcc610f..705b9c1 100644
+--- a/wasm/bindings/is1_agent_common.h
++++ b/wasm/bindings/is1_agent_common.h
+@@ -58,7 +58,7 @@ namespace is1_agent
+ {
+ using json = nlohmann::json;
+ 
+-inline int version() { return 1; }
++inline int version() { return 2; }   // 2: layers/stackup, libraries, sheets, Specctra
+ 
+ inline std::string u8( const wxString& aText ) { return std::string( aText.utf8_str() ); }
+ inline wxString    wx( const std::string& aText ) { return wxString::FromUTF8( aText.c_str() ); }
+diff --git a/wasm/bindings/is1_agent_pcb.h b/wasm/bindings/is1_agent_pcb.h
+index 9a5f90e..7474ff6 100644
+--- a/wasm/bindings/is1_agent_pcb.h
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -1123,6 +1123,18 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+ 
+ // ── the entry ──────────────────────────────────────────────────────────────────────────────
+ 
++// The second patch's operations (layers and stackup, libraries, sheets, Specctra): a header
++// of their own, included here so they can use everything above.
++} // namespace pcb
++} // namespace is1_agent
++
++#include "is1_agent_pcb2.h"
++
++namespace is1_agent
++{
++namespace pcb
++{
++
+ inline std::string call( std::string aJson )
+ {
+     const json req = json::parse( aJson, nullptr, false );
+@@ -1165,6 +1177,8 @@ inline std::string call( std::string aJson )
+         onCoroutine( fr, id, [fr, req]() { return fillZones( fr, req ); } );
+     else if( op == "board_setup_set" )
+         onCoroutine( fr, id, [fr, req]() { return boardSetupSet( fr, req ); } );
++    else if( pcb2::dispatch( fr, op, req, id ) )
++        ;
+     else
+     {
+         finish( id, fail( "INVALID", "Unknown op " + op ) );
+diff --git a/wasm/bindings/is1_agent_pcb2.h b/wasm/bindings/is1_agent_pcb2.h
+new file mode 100644
+index 0000000..9aede17
+--- /dev/null
++++ b/wasm/bindings/is1_agent_pcb2.h
+@@ -0,0 +1,787 @@
++/*
++ * iS1 ECAD Editor: more board operations for the agent (second patch). Included by
++ * is1_agent_pcb.h before its dispatcher, outside any namespace; uses that file's helpers.
++ *
++ *   stackup          the physical stackup in detail (index, type, layer, thickness, material,
++ *                    epsilon_r, loss tangent, color, sublayers) and its fab options
++ *   set_layer_count  {count, delete_items?}  change, NO undo (as Board Setup > Board Stackup):
++ *                    copper layer count; refused while items are on layers that would go,
++ *                    unless delete_items (those go in one commit first, which has an undo step)
++ *   set_stackup      {layers: [{index, sublayer?, thickness, material, epsilon_r, loss_tangent,
++ *                    color}], finish, impedance_controlled, edge_plating, edge_connector}
++ *                    change, NO undo (as PANEL_SETUP_BOARD_STACKUP::TransferDataFromWindow)
++ *   fp_libraries     the project's footprint libraries (fp-lib-table rows, writable)
++ *   fp_lib_create    {name}  change: <project>/<name>.pretty + a row in the project fp-lib-table
++ *   footprint_get    {lib, name}  a footprint of a library as KiCad text
++ *   footprint_save   {lib, sexpr, name?, overwrite?}  change: into a PROJECT library
++ *   export_dsn       Specctra DSN of the board (DSN::ExportBoardToSpecctraFile) for an
++ *                    autorouter, as text
++ *   import_ses       {ses}  change: a routed Specctra session (DSN::ImportSpecctraSession) as
++ *                    ONE commit (one undo step): applied to a copy of the board, then the
++ *                    difference (unlocked tracks/vias replaced, moved footprints) committed
++ *
++ * Library changes write files in the engine's file system (the library, the table); the
++ * result lists them ("files": absolute paths) and the page uploads them to the PDM.
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <collectors.h>
++#include <libraries/library_manager.h>
++#include <libraries/library_table.h>
++#include <footprint_library_adapter.h>
++#include <pgm_base.h>
++#include <project_pcb.h>
++#include <specctra_import_export/specctra.h>
++
++namespace is1_agent
++{
++namespace pcb2
++{
++using namespace is1_agent::pcb;
++
++// ── board setup: layers and stackup ────────────────────────────────────────────────────────
++
++inline const char* stackupType( BOARD_STACKUP_ITEM_TYPE aType )
++{
++    switch( aType )
++    {
++    case BS_ITEM_TYPE_COPPER:      return "copper";
++    case BS_ITEM_TYPE_DIELECTRIC:  return "dielectric";
++    case BS_ITEM_TYPE_SOLDERPASTE: return "solder_paste";
++    case BS_ITEM_TYPE_SOLDERMASK:  return "solder_mask";
++    case BS_ITEM_TYPE_SILKSCREEN:  return "silkscreen";
++    default:                       return "undefined";
++    }
++}
++
++inline json stackupJson( BOARD* aBoard )
++{
++    BOARD_DESIGN_SETTINGS& bds = aBoard->GetDesignSettings();
++    BOARD_STACKUP&         stackup = bds.GetStackupDescriptor();
++    json                   items = json::array();
++    int                    index = 0;
++
++    for( BOARD_STACKUP_ITEM* item : stackup.GetList() )
++    {
++        json sub = json::array();
++
++        for( int i = 0; i < item->GetSublayersCount(); i++ )
++        {
++            sub.push_back( { { "sublayer", i },
++                             { "thickness_mm", mm( item->GetThickness( i ) ) },
++                             { "material", u8( item->GetMaterial( i ) ) },
++                             { "epsilon_r", item->GetEpsilonR( i ) },
++                             { "loss_tangent", item->GetLossTangent( i ) },
++                             { "color", u8( item->GetColor( i ) ) } } );
++        }
++
++        items.push_back( { { "index", index++ },
++                           { "type", stackupType( item->GetType() ) },
++                           { "type_name", u8( item->GetTypeName() ) },
++                           { "layer", item->GetBrdLayerId() != UNDEFINED_LAYER
++                                              ? u8( aBoard->GetLayerName( item->GetBrdLayerId() ) )
++                                              : u8( item->GetLayerName() ) },
++                           { "thickness_editable", item->IsThicknessEditable() },
++                           { "material_editable", item->IsMaterialEditable() },
++                           { "sublayers", sub } } );
++    }
++
++    const char* edge = stackup.m_EdgeConnectorConstraints == BS_EDGE_CONNECTOR_IN_USE     ? "in_use"
++                       : stackup.m_EdgeConnectorConstraints == BS_EDGE_CONNECTOR_BEVELLED ? "bevelled"
++                                                                                            : "none";
++
++    return json{ { "copper_layers", aBoard->GetCopperLayerCount() },
++                 { "board_thickness_mm", mm( bds.GetBoardThickness() ) },
++                 { "has_stackup", bds.m_HasStackup },
++                 { "finish", u8( stackup.m_FinishType ) },
++                 { "impedance_controlled", stackup.m_HasDielectricConstrains },
++                 { "edge_plating", stackup.m_EdgePlating },
++                 { "edge_connector", edge },
++                 { "items", items } };
++}
++
++inline json stackupRead( PCB_EDIT_FRAME* fr )
++{
++    json out = stackupJson( fr->GetBoard() );
++    out["kind"] = "stackup";
++    return done( out );
++}
++
++// ShowBoardSetupDialog after OK (pcb_edit_frame.cpp), as boardSetupSet does.
++inline void afterSetup( PCB_EDIT_FRAME* fr )
++{
++    BOARD* board = fr->GetBoard();
++    board->SynchronizeTuningProfileProperties();
++    board->SynchronizeNetsAndNetClasses( true );
++    board->SynchronizeComponentClasses( std::unordered_set<wxString>() );
++    board->BuildConnectivity();
++    fr->OnModify();
++    fr->Prj().IncrementNetclassesTicker();
++    board->InitializeClearanceCache();
++    fr->GetCanvas()->Refresh();
++    fr->UpdateUserInterface();
++    static_cast<EDA_DRAW_FRAME*>( fr )->ReCreateAuxiliaryToolbar();   // protected in PCB_EDIT_FRAME
++    fr->GetToolManager()->ResetTools( TOOL_BASE::MODEL_RELOAD );
++
++    TOOL_EVENT toolEvent( TC_COMMAND, TA_MODEL_CHANGE, AS_ACTIVE );
++    toolEvent.SetHasPosition( false );
++    fr->GetToolManager()->ProcessEvent( toolEvent );
++}
++
++// PANEL_SETUP_LAYERS::TransferDataFromWindow, without its dialogs: items on layers that go are
++// listed and refused, or (delete_items) removed in one commit before the change.
++inline json setLayerCount( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    const int count = aReq.value( "count", 0 );
++
++    if( count < 2 || count > 32 || count % 2 )
++        return fail( "INVALID", "count: an even number of copper layers from 2 to 32" );
++
++    BOARD*                 board = fr->GetBoard();
++    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
++    const int              before = board->GetCopperLayerCount();
++
++    if( count == before )
++        return fail( "INVALID", "The board already has " + std::to_string( count ) + " copper layers" );
++
++    const LSET oldEnabled = board->GetEnabledLayers();
++    const LSET newCopper = LSET::AllCuMask( count );
++    const LSET newEnabled = ( oldEnabled & ~LSET::AllCuMask() ) | newCopper;
++    const LSET removed = oldEnabled & ~newEnabled;
++
++    // What lives on the layers that go (getRemovedLayersWithItems / the dialog's item list).
++    std::vector<BOARD_ITEM*> items;
++    json                     listed = json::array();
++    std::set<BOARD_ITEM*>    seen;
++
++    for( PCB_LAYER_ID layer : removed.Seq() )
++    {
++        PCB_LAYER_COLLECTOR collector;
++        collector.SetLayerId( layer );
++        collector.Collect( board, GENERAL_COLLECTOR::BoardLevelItems );
++
++        for( int i = 0; i < collector.GetCount(); i++ )
++        {
++            BOARD_ITEM* item = collector[i];
++
++            if( item->Type() == PCB_FOOTPRINT_T || item->GetParentFootprint() || !seen.insert( item ).second )
++                continue;
++
++            items.push_back( item );
++
++            if( listed.size() < 50 )
++                listed.push_back( { { "id", u8( item->m_Uuid.AsString() ) },
++                                    { "item", u8( item->GetItemDescription( fr, true ) ) },
++                                    { "layer", u8( board->GetLayerName( layer ) ) } } );
++        }
++
++        for( FOOTPRINT* fp : board->Footprints() )
++        {
++            for( PAD* pad : fp->Pads() )
++            {
++                if( pad->HasExplicitDefinitionForLayer( layer ) )
++                    return fail( "BLOCKED", "Pad " + u8( pad->GetNumber() ) + " of " + u8( fp->GetReference() )
++                                                    + " is defined on " + u8( board->GetLayerName( layer ) )
++                                                    + ": change that footprint first, or let the user use Board Setup" );
++            }
++        }
++    }
++
++    if( !items.empty() && !aReq.value( "delete_items", false ) )
++    {
++        json out = fail( "ITEMS_ON_LAYERS", std::to_string( items.size() )
++                                                    + " items are on layers that would go; give delete_items: true "
++                                                      "(only when the user agreed) or move them first" );
++        out["items"] = listed;
++        return out;
++    }
++
++    for( BOARD_ITEM* item : items )
++    {
++        if( pluginHeld( item ) )
++            return fail( "HELD", "A collaborator is editing an item on a layer that would go" );
++    }
++
++    int deleted = 0;
++
++    if( !items.empty() )
++    {
++        BOARD_COMMIT commit( fr );
++
++        for( BOARD_ITEM* item : items )
++        {
++            commit.Remove( item );
++            deleted++;
++        }
++
++        commit.Push( _( "Remove Items on Removed Layers" ) );
++    }
++
++    // transferDataFromWindow
++    board->SetCopperLayerCount( count );
++    board->SetEnabledLayers( newEnabled );
++    board->SetVisibleLayers( board->GetVisibleLayers() | ( newEnabled ^ oldEnabled ) );
++
++    for( FOOTPRINT* fp : board->Footprints() )
++    {
++        for( PAD* pad : fp->Pads() )
++        {
++            if( pad->HasHole() && pad->IsOnCopperLayer() )
++                pad->SetLayerSet( pad->GetLayerSet() | LSET::InternalCuMask() );
++        }
++    }
++
++    // The physical stackup follows the layers (PANEL_SETUP_BOARD_STACKUP rebuilds it the same way).
++    BOARD_STACKUP& stackup = bds.GetStackupDescriptor();
++    stackup.SynchronizeWithBoard( &bds );
++
++    if( bds.m_HasStackup )
++        bds.SetBoardThickness( stackup.BuildBoardThicknessFromStackup() );
++
++    afterSetup( fr );
++
++    json out = stackupJson( board );
++    out["kind"] = "set_layer_count";
++    out["from"] = before;
++    out["to"] = count;
++    out["items_deleted"] = deleted;
++    out["note"] = "The layer count has no undo step (as Board Setup)"
++                  + std::string( deleted ? "; the deleted items can be restored with one undo step only before other changes" : "" )
++                  + ". New inner layers have default dielectric thicknesses: check the stackup";
++    return done( out );
++}
++
++inline json setStackup( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    BOARD*                 board = fr->GetBoard();
++    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
++    BOARD_STACKUP&         stackup = bds.GetStackupDescriptor();
++    const auto&            list = stackup.GetList();
++    json                   ignored = json::array();
++    std::vector<std::string> changed;
++
++    if( list.empty() )
++        stackup.BuildDefaultStackupList( &bds, board->GetCopperLayerCount() );
++
++    if( aReq.contains( "layers" ) && aReq["layers"].is_array() )
++    {
++        for( const json& l : aReq["layers"] )
++        {
++            const int index = l.value( "index", -1 );
++
++            if( index < 0 || index >= (int) list.size() )
++            {
++                ignored.push_back( { { "entry", l }, { "reason", "no stackup item with that index (ecad_inspect board_stackup lists them)" } } );
++                continue;
++            }
++
++            BOARD_STACKUP_ITEM* item = list[index];
++            const int           sub = l.value( "sublayer", 0 );
++
++            if( sub < 0 || sub >= item->GetSublayersCount() )
++            {
++                ignored.push_back( { { "entry", l }, { "reason", "no such sublayer" } } );
++                continue;
++            }
++
++            if( l.contains( "thickness" ) && l["thickness"].is_number() )
++            {
++                if( !item->IsThicknessEditable() )
++                    ignored.push_back( { { "entry", l }, { "reason", "this item's thickness is not editable" } } );
++                else
++                    item->SetThickness( iu( l["thickness"].get<double>() ), sub );
++            }
++
++            if( l.contains( "material" ) && l["material"].is_string() )
++            {
++                if( !item->IsMaterialEditable() )
++                    ignored.push_back( { { "entry", l }, { "reason", "this item's material is not editable" } } );
++                else
++                    item->SetMaterial( wx( l["material"].get<std::string>() ), sub );
++            }
++
++            if( l.contains( "epsilon_r" ) && l["epsilon_r"].is_number() )
++                item->SetEpsilonR( l["epsilon_r"].get<double>(), sub );
++
++            if( l.contains( "loss_tangent" ) && l["loss_tangent"].is_number() )
++                item->SetLossTangent( l["loss_tangent"].get<double>(), sub );
++
++            if( l.contains( "color" ) && l["color"].is_string() )
++                item->SetColor( wx( l["color"].get<std::string>() ), sub );
++
++            changed.push_back( "item " + std::to_string( index ) );
++        }
++    }
++
++    if( aReq.contains( "finish" ) && aReq["finish"].is_string() )
++    {
++        stackup.m_FinishType = wx( aReq["finish"].get<std::string>() );
++        changed.push_back( "finish" );
++    }
++
++    if( aReq.contains( "impedance_controlled" ) && aReq["impedance_controlled"].is_boolean() )
++    {
++        stackup.m_HasDielectricConstrains = aReq["impedance_controlled"].get<bool>();
++        changed.push_back( "impedance_controlled" );
++    }
++
++    if( aReq.contains( "edge_plating" ) && aReq["edge_plating"].is_boolean() )
++    {
++        stackup.m_EdgePlating = aReq["edge_plating"].get<bool>();
++        changed.push_back( "edge_plating" );
++    }
++
++    if( aReq.contains( "edge_connector" ) && aReq["edge_connector"].is_string() )
++    {
++        const std::string e = aReq["edge_connector"].get<std::string>();
++        stackup.m_EdgeConnectorConstraints = e == "in_use"     ? BS_EDGE_CONNECTOR_IN_USE
++                                             : e == "bevelled" ? BS_EDGE_CONNECTOR_BEVELLED
++                                                               : BS_EDGE_CONNECTOR_NONE;
++        changed.push_back( "edge_connector" );
++    }
++
++    if( changed.empty() )
++        return fail( "INVALID", "Nothing to change: give layers [{index, thickness, material, epsilon_r, loss_tangent, color}], finish, impedance_controlled, edge_plating or edge_connector" );
++
++    bds.m_HasStackup = true;
++    bds.SetBoardThickness( stackup.BuildBoardThicknessFromStackup() );
++    afterSetup( fr );
++
++    json out = stackupJson( board );
++    out["kind"] = "set_stackup";
++    out["changed"] = changed;
++
++    if( !ignored.empty() )
++        out["ignored"] = ignored;
++
++    out["note"] = "The stackup has no undo step (as Board Setup); the board thickness follows it";
++    return done( out );
++}
++
++// ── footprint libraries of the project ─────────────────────────────────────────────────────
++
++inline LIBRARY_TABLE* projectTable( LIBRARY_TABLE_TYPE aType )
++{
++    std::optional<LIBRARY_TABLE*> t = Pgm().GetLibraryManager().Table( aType, LIBRARY_TABLE_SCOPE::PROJECT );
++    return t ? *t : nullptr;
++}
++
++/** The project directory with a trailing slash, as KiCad names it. */
++inline wxString projectDir( PROJECT& aProject )
++{
++    wxString dir = aProject.GetProjectPath();
++
++    if( !dir.EndsWith( wxS( "/" ) ) )
++        dir += wxS( "/" );
++
++    return dir;
++}
++
++/** A project library: in the project table, its files under the project folder. */
++inline bool projectLibrary( PROJECT& aProject, LIBRARY_TABLE_TYPE aType, const wxString& aNick, wxString& aPath )
++{
++    LIBRARY_TABLE* table = projectTable( aType );
++
++    if( !table )
++        return false;
++
++    for( const LIBRARY_TABLE_ROW& row : table->Rows() )
++    {
++        if( row.Nickname() != aNick )
++            continue;
++
++        aPath = LIBRARY_MANAGER::GetFullURI( &row, true );
++        return aPath.StartsWith( projectDir( aProject ) );
++    }
++
++    return false;
++}
++
++inline json fpLibraries( PCB_EDIT_FRAME* fr )
++{
++    LIBRARY_TABLE* table = projectTable( LIBRARY_TABLE_TYPE::FOOTPRINT );
++    json           libs = json::array();
++
++    if( table )
++    {
++        for( const LIBRARY_TABLE_ROW& row : table->Rows() )
++        {
++            const wxString path = LIBRARY_MANAGER::GetFullURI( &row, true );
++            libs.push_back( { { "name", u8( row.Nickname() ) },
++                              { "uri", u8( row.URI() ) },
++                              { "type", u8( row.Type() ) },
++                              { "writable", path.StartsWith( projectDir( fr->Prj() ) ) } } );
++        }
++    }
++
++    return done( json{ { "kind", "fp_libraries" }, { "table", table ? u8( table->Path() ) : "" }, { "libraries", libs },
++                       { "note", "Only project libraries (writable: true) can be changed; KiCad's own libraries are read-only" } } );
++}
++
++inline bool validLibName( const std::string& aName )
++{
++    if( aName.empty() || aName.size() > 80 )
++        return false;
++
++    for( char c : aName )
++    {
++        if( !( isalnum( (unsigned char) c ) || c == '_' || c == '-' || c == '.' ) )
++            return false;
++    }
++
++    return aName[0] != '.';
++}
++
++inline json fpLibCreate( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    const std::string name = aReq.value( "name", "" );
++
++    if( !validLibName( name ) )
++        return fail( "INVALID", "name: letters, digits, _ - . (e.g. \"MyProject_Footprints\")" );
++
++    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &fr->Prj() );
++    LIBRARY_TABLE*             table = projectTable( LIBRARY_TABLE_TYPE::FOOTPRINT );
++
++    if( !table )
++        return fail( "FAILED", "The project has no footprint library table KiCad can write" );
++
++    if( adapter->HasLibrary( wx( name ) ) )
++        return fail( "EXISTS", "A footprint library named " + name + " exists already" );
++
++    const wxString dirPath = projectDir( fr->Prj() ) + wx( name ) + wxS( ".pretty" );
++
++    if( wxFileName::DirExists( dirPath ) )
++        return fail( "EXISTS", name + ".pretty exists in the project folder: add it with fp_lib_add" );
++
++    // SYMBOL_LIBRARY_MANAGER::addLibrary's steps, for footprints.
++    LIBRARY_TABLE_ROW& row = table->InsertRow();
++    row.SetNickname( wx( name ) );
++    row.SetURI( wxS( "${KIPRJMOD}/" ) + wx( name ) + wxS( ".pretty" ) );
++    row.SetType( PCB_IO_MGR::ShowType( PCB_IO_MGR::KICAD_SEXP ) );
++    row.SetDescription( wx( aReq.value( "description", "" ) ) );
++
++    std::string error;
++    table->Save().map_error( [&]( const LIBRARY_ERROR& aError ) { error = u8( aError.message ); } );
++
++    if( !error.empty() )
++    {
++        table->Rows().erase( table->Rows().end() - 1 );
++        return fail( "FAILED", "KiCad could not save the footprint library table: " + error );
++    }
++
++    if( !adapter->CreateLibrary( wx( name ) ) )
++    {
++        table->Rows().erase( table->Rows().end() - 1 );
++        table->Save();
++        return fail( "FAILED", "KiCad could not create " + name + ".pretty" );
++    }
++
++    adapter->LoadOne( wx( name ) );
++
++    return done( json{ { "kind", "fp_lib_create" }, { "library", name },
++                       { "files", { u8( table->Path() ) } },
++                       { "note", "An empty library: add footprints with footprint_save. Its folder reaches the PDM with its first footprint" } } );
++}
++
++inline json footprintGet( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    const wxString lib = wx( aReq.value( "lib", "" ) ), name = wx( aReq.value( "name", "" ) );
++
++    if( lib.IsEmpty() || name.IsEmpty() )
++        return fail( "INVALID", "Give lib and name" );
++
++    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &fr->Prj() );
++    std::unique_ptr<FOOTPRINT> fp( adapter->LoadFootprint( lib, name, true ) );
++
++    if( !fp )
++        return fail( "NOT_FOUND", "No footprint " + u8( name ) + " in " + u8( lib ) );
++
++    PCB_IO_KICAD_SEXPR io( CTL_FOR_LIBRARY );
++    io.Format( fp.get() );
++    wxString path;
++
++    return done( json{ { "kind", "footprint_get" }, { "lib", u8( lib ) }, { "name", u8( name ) },
++                       { "writable", projectLibrary( fr->Prj(), LIBRARY_TABLE_TYPE::FOOTPRINT, lib, path ) },
++                       { "sexpr", io.GetStringOutput( true ) } } );
++}
++
++inline json footprintSave( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    const wxString lib = wx( aReq.value( "lib", "" ) );
++    wxString       libPath;
++
++    if( !projectLibrary( fr->Prj(), LIBRARY_TABLE_TYPE::FOOTPRINT, lib, libPath ) )
++        return fail( "READ_ONLY", "Only the project's own footprint libraries can be written (fp_libraries; fp_lib_create makes one)" );
++
++    std::unique_ptr<BOARD_ITEM> item;
++
++    try
++    {
++        PCB_IO_KICAD_SEXPR io;
++        item.reset( io.Parse( wx( aReq.value( "sexpr", "" ) ) ) );
++    }
++    catch( const IO_ERROR& e )
++    {
++        return fail( "INVALID", "KiCad could not read the footprint text: " + u8( e.What() ) );
++    }
++
++    FOOTPRINT* fp = dynamic_cast<FOOTPRINT*>( item.get() );
++
++    if( !fp )
++        return fail( "INVALID", "sexpr must be one (footprint \"NAME\" ...)" );
++
++    wxString name = wx( aReq.value( "name", "" ) );
++
++    if( name.IsEmpty() )
++        name = fp->GetFPID().GetLibItemName();
++
++    if( name.IsEmpty() || !validLibName( u8( name ) ) )
++        return fail( "INVALID", "A footprint name: letters, digits, _ - ." );
++
++    fp->SetFPID( LIB_ID( lib, name ) );
++    fp->SetReference( fp->GetReference().IsEmpty() ? wxString( wxS( "REF**" ) ) : fp->GetReference() );
++
++    FOOTPRINT_LIBRARY_ADAPTER* adapter = PROJECT_PCB::FootprintLibAdapter( &fr->Prj() );
++
++    if( !adapter->IsLibraryLoaded( lib ) )
++        adapter->LoadOne( lib );
++
++    if( adapter->SaveFootprint( lib, fp, aReq.value( "overwrite", false ) ) != FOOTPRINT_LIBRARY_ADAPTER::SAVE_OK )
++        return fail( "EXISTS", u8( name ) + " exists in " + u8( lib ) + ": give overwrite: true to replace it" );
++
++    return done( json{ { "kind", "footprint_save" }, { "lib_id", u8( lib ) + ":" + u8( name ) },
++                       { "pads", (int) fp->Pads().size() },
++                       { "files", { u8( libPath + wxS( "/" ) + name + wxS( ".kicad_mod" ) ) } },
++                       { "note", "Boards use it with add_footprint or change_footprint" } } );
++}
++
++// ── Specctra (autorouter) ──────────────────────────────────────────────────────────────────
++
++inline json exportDsn( PCB_EDIT_FRAME* fr, int aOperation )
++{
++    BOARD*       board = fr->GetBoard();
++    BASE_SCREEN* screen = fr->GetScreen();
++    const bool   wasModified = screen->IsContentModified();
++    const wxString path = outDir( aOperation ) + wxS( "/board.dsn" );
++
++    // PCB_EDIT_FRAME::ExportSpecctraFile without its message box.
++    try
++    {
++        DSN::ExportBoardToSpecctraFile( board, path );
++    }
++    catch( const IO_ERROR& e )
++    {
++        if( !wasModified )
++            screen->SetContentModified( false );
++
++        return fail( "FAILED", "KiCad could not export the board for the autorouter: " + u8( e.What() ) );
++    }
++
++    // Its two footprint flips cancel out (specctra_export.cpp).
++    if( !wasModified )
++        screen->SetContentModified( false );
++
++    std::string dsn = readText( path );
++    wxRemoveFile( path );
++
++    int unrouted = 0;
++
++    if( std::shared_ptr<CONNECTIVITY_DATA> conn = board->GetConnectivity() )
++        unrouted = conn->GetUnconnectedCount( false );
++
++    return done( json{ { "kind", "export_dsn" }, { "dsn", dsn }, { "unrouted", unrouted },
++                       { "tracks", (int) board->Tracks().size() } } );
++}
++
++inline json importSes( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    const std::string ses = aReq.value( "ses", "" );
++
++    if( ses.find( "(session" ) == std::string::npos )
++        return fail( "INVALID", "ses: the Specctra session text the autorouter wrote ((session ...))" );
++
++    BOARD*         board = fr->GetBoard();
++    const wxString dir = outDir( aOperation );
++    const wxString boardPath = dir + wxS( "/board.kicad_pcb" );
++    const wxString sesPath = dir + wxS( "/board.ses" );
++
++    {
++        std::ofstream out( sesPath.utf8_string(), std::ios::binary );
++        out << ses;
++    }
++
++    // DSN::ImportSpecctraSession replaces the tracks in place with no undo
++    // (PCB_EDIT_FRAME::ImportSpecctraSession clears the undo list): run it on a copy, then
++    // commit the difference to the real board.
++    std::unique_ptr<BOARD> copy;
++
++    try
++    {
++        PCB_IO_KICAD_SEXPR io;
++        io.SaveBoard( boardPath, board );
++        copy.reset( io.LoadBoard( boardPath, nullptr, nullptr, nullptr ) );   // no project: the copy must not take over its settings
++
++        if( !copy )
++            return fail( "FAILED", "KiCad could not copy the board" );
++
++        DSN::ImportSpecctraSession( copy.get(), sesPath );
++    }
++    catch( const IO_ERROR& e )
++    {
++        return fail( "FAILED", "KiCad could not read the session: " + u8( e.What() ) );
++    }
++
++    std::set<KIID> kept;      // locked tracks survive the import (FromSESSION)
++    std::vector<PCB_TRACK*> remove;
++
++    for( PCB_TRACK* t : board->Tracks() )
++    {
++        if( t->IsLocked() )
++            kept.insert( t->m_Uuid );
++        else
++            remove.push_back( t );
++    }
++
++    for( PCB_TRACK* t : remove )
++    {
++        if( pluginHeld( t ) )
++            return fail( "HELD", "A collaborator is editing tracks of this board" );
++    }
++
++    BOARD_COMMIT commit( fr );
++    int          removedTracks = 0, addedTracks = 0, addedVias = 0, moved = 0;
++    json         missingNets = json::array();
++
++    for( PCB_TRACK* t : remove )
++    {
++        commit.Remove( t );
++        removedTracks++;
++    }
++
++    for( PCB_TRACK* t : copy->Tracks() )
++    {
++        if( kept.count( t->m_Uuid ) )
++            continue;
++
++        PCB_TRACK*    added = static_cast<PCB_TRACK*>( t->Duplicate( IGNORE_PARENT_GROUP ) );
++        NETINFO_ITEM* net = board->FindNet( t->GetNetname() );
++
++        if( !net && !t->GetNetname().IsEmpty() && missingNets.size() < 20 )
++            missingNets.push_back( u8( t->GetNetname() ) );
++
++        added->SetParent( board );
++        added->SetNet( net ? net : NETINFO_LIST::OrphanedItem() );
++        commit.Add( added );
++
++        if( added->Type() == PCB_VIA_T )
++            addedVias++;
++        else
++            addedTracks++;
++    }
++
++    // The session's placement (the router may move or flip parts).
++    for( FOOTPRINT* routed : copy->Footprints() )
++    {
++        FOOTPRINT* fp = nullptr;
++
++        for( FOOTPRINT* f : board->Footprints() )
++        {
++            if( f->m_Uuid == routed->m_Uuid )
++            {
++                fp = f;
++                break;
++            }
++        }
++
++        if( !fp || ( fp->GetPosition() == routed->GetPosition() && fp->GetOrientation() == routed->GetOrientation()
++                     && fp->GetLayer() == routed->GetLayer() ) )
++            continue;
++
++        commit.Modify( fp, nullptr, RECURSE_MODE::RECURSE );
++
++        if( fp->GetLayer() != routed->GetLayer() )
++            fp->Flip( fp->GetPosition(), FLIP_DIRECTION::TOP_BOTTOM );
++
++        fp->SetOrientation( routed->GetOrientation() );
++        fp->SetPosition( routed->GetPosition() );
++        moved++;
++    }
++
++    commit.Push( _( "Import Specctra Session" ) );
++
++    board->GetConnectivity()->ClearRatsnest();
++    board->BuildConnectivity();
++    fr->GetCanvas()->Refresh();
++
++    const int unrouted = board->GetConnectivity()->GetUnconnectedCount( false );
++
++    json out{ { "kind", "import_ses" },
++              { "tracks_removed", removedTracks },
++              { "tracks_added", addedTracks },
++              { "vias_added", addedVias },
++              { "footprints_moved", moved },
++              { "locked_kept", kept.size() },
++              { "unrouted", unrouted },
++              { "note", "One undo step; run ecad_checks drc and fill_zones next" } };
++
++    if( !missingNets.empty() )
++        out["nets_not_on_board"] = missingNets;
++
++    return done( out );
++}
++
++// ── the extra ops (is1_agent_pcb.h's dispatcher asks here first) ──────────────────────────
++
++inline bool dispatch( PCB_EDIT_FRAME* fr, const std::string& op, const json& req, int id )
++{
++    if( op == "stackup" )
++        onMain( fr, id, [fr]() { return stackupRead( fr ); } );
++    else if( op == "set_layer_count" )
++        onCoroutine( fr, id, [fr, req]() { return setLayerCount( fr, req ); } );
++    else if( op == "set_stackup" )
++        onCoroutine( fr, id, [fr, req]() { return setStackup( fr, req ); } );
++    else if( op == "fp_libraries" )
++        onMain( fr, id, [fr]() { return fpLibraries( fr ); } );
++    else if( op == "fp_lib_create" )
++        onCoroutine( fr, id, [fr, req]() { return fpLibCreate( fr, req ); } );
++    else if( op == "footprint_get" )
++        onCoroutine( fr, id, [fr, req]() { return footprintGet( fr, req ); } );
++    else if( op == "footprint_save" )
++        onCoroutine( fr, id, [fr, req]() { return footprintSave( fr, req ); } );
++    else if( op == "export_dsn" )
++        onMain( fr, id, [fr, id]() { return exportDsn( fr, id ); } );
++    else if( op == "import_ses" )
++        onCoroutine( fr, id, [fr, req, id]() { return importSes( fr, req, id ); } );
++    else
++        return false;
++
++    return true;
++}
++
++} // namespace pcb2
++} // namespace is1_agent
++
++#endif // __EMSCRIPTEN__
+diff --git a/wasm/bindings/is1_agent_sch.h b/wasm/bindings/is1_agent_sch.h
+index 00e15e2..2a54731 100644
+--- a/wasm/bindings/is1_agent_sch.h
++++ b/wasm/bindings/is1_agent_sch.h
+@@ -897,6 +897,18 @@ inline json addSymbol( SCH_EDIT_FRAME* fr, const json& aReq )
+ 
+ // ── the entry ──────────────────────────────────────────────────────────────────────────────
+ 
++// The second patch's operations (layers and stackup, libraries, sheets, Specctra): a header
++// of their own, included here so they can use everything above.
++} // namespace sch
++} // namespace is1_agent
++
++#include "is1_agent_sch2.h"
++
++namespace is1_agent
++{
++namespace sch
++{
++
+ inline std::string call( std::string aJson )
+ {
+     const json req = json::parse( aJson, nullptr, false );
+@@ -939,6 +951,8 @@ inline std::string call( std::string aJson )
+         onCoroutine( fr, id, [fr, req]() { return annotate( fr, req ); } );
+     else if( op == "add_symbol" )
+         onCoroutine( fr, id, [fr, req]() { return addSymbol( fr, req ); } );
++    else if( sch2::dispatch( fr, op, req, id ) )
++        ;
+     else
+     {
+         finish( id, fail( "INVALID", "Unknown op " + op ) );
+diff --git a/wasm/bindings/is1_agent_sch2.h b/wasm/bindings/is1_agent_sch2.h
+new file mode 100644
+index 0000000..7cf4d75
+--- /dev/null
++++ b/wasm/bindings/is1_agent_sch2.h
+@@ -0,0 +1,524 @@
++/*
++ * iS1 ECAD Editor: more schematic operations for the agent (second patch). Included by
++ * is1_agent_sch.h before its dispatcher, outside any namespace; uses that file's helpers.
++ *
++ *   new_sheet        {name, file?, x, y, width?, height?, pins?: [{name, shape, side}],
++ *                    labels?: true}  change: a hierarchical sheet on the sheet on screen with a
++ *                    NEW .kicad_sch (SCH_EDIT_FRAME::InitSheet, as Draw Sheet with a new file name),
++ *                    its pins, and the matching hierarchical labels inside the new sheet; one
++ *                    commit. PCBJam's sheet-created hook writes the child file and the page
++ *                    uploads it (collab-start persistCreatedSheet)
++ *   add_sheet_pins   {sheet, pins: [{name, shape, side}], labels?: true}  change: pins on a
++ *                    sheet of the sheet on screen (and labels in its sheet file)
++ *   sym_libraries    the project's symbol libraries (sym-lib-table rows, writable)
++ *   sym_lib_create   {name}  change: <project>/<name>.kicad_sym + a row in the project table
++ *                    (SYMBOL_LIBRARY_MANAGER::addLibrary's steps)
++ *   symbol_get       {lib, name}  a library symbol as KiCad text (FormatLibSymbol)
++ *   symbol_save      {lib, sexpr, overwrite?}  change: symbols (ParseLibSymbols) into a PROJECT
++ *                    library (SYMBOL_LIBRARY_ADAPTER::SaveSymbol)
++ *
++ * Library changes list the files they wrote ("files": absolute paths); the page uploads them.
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <libraries/library_manager.h>
++#include <libraries/library_table.h>
++#include <pgm_base.h>
++#include <sch_io/sch_io_mgr.h>
++#include <sch_sheet_pin.h>
++#include <tools/sch_tool_utils.h>
++
++namespace is1_agent
++{
++namespace sch2
++{
++using namespace is1_agent::sch;
++
++// ── hierarchical sheets ────────────────────────────────────────────────────────────────────
++
++inline LABEL_FLAG_SHAPE shapeOf( const std::string& aShape )
++{
++    if( aShape == "output" )      return L_OUTPUT;
++    if( aShape == "bidirectional" || aShape == "bidi" ) return L_BIDI;
++    if( aShape == "tristate" )    return L_TRISTATE;
++    if( aShape == "passive" || aShape == "unspecified" ) return L_UNSPECIFIED;
++    return L_INPUT;
++}
++
++/** Pins on the sheet's left (inputs) and right (outputs) edges, one grid pitch apart, and the
++ *  same names as hierarchical labels in its own sheet (SCH_DRAWING_TOOLS::AutoplaceSheetPins's
++ *  layout, in reverse). The sheet grows to fit. */
++inline json addPins( SCH_EDIT_FRAME* fr, SCH_COMMIT& aCommit, SCH_SHEET* aSheet, const json& aPins, bool aLabels )
++{
++    SCHEMATIC_SETTINGS& settings = fr->Schematic().Settings();
++    const int           pitch = schIUScale.MilsToIU( 100 );
++    const VECTOR2I      origin = aSheet->GetPosition();
++    int                 left = 0, right = 0;
++    json                added = json::array(), skipped = json::array();
++
++    for( SCH_SHEET_PIN* existing : aSheet->GetPins() )
++        ( existing->GetSide() == SHEET_SIDE::RIGHT ? right : left )++;
++
++    std::vector<std::tuple<std::string, LABEL_FLAG_SHAPE, bool>> todo;
++
++    for( const json& p : aPins )
++    {
++        const std::string name = p.is_string() ? p.get<std::string>() : p.value( "name", "" );
++
++        if( name.empty() || aSheet->HasPin( wx( name ) ) )
++        {
++            skipped.push_back( name.empty() ? "(no name)" : name + " (exists)" );
++            continue;
++        }
++
++        const LABEL_FLAG_SHAPE shape = shapeOf( p.is_object() ? p.value( "shape", "input" ) : "input" );
++        const std::string      side = p.is_object() ? p.value( "side", "" ) : "";
++        const bool             onRight = side.empty() ? shape == L_OUTPUT : side == "right";
++        todo.emplace_back( name, shape, onRight );
++    }
++
++    // Grow the sheet if the pins would run past its bottom edge.
++    int needLeft = left, needRight = right;
++
++    for( const auto& [name, shape, onRight] : todo )
++        ( onRight ? needRight : needLeft )++;
++
++    const int needHeight = ( std::max( needLeft, needRight ) + 1 ) * pitch;
++
++    if( needHeight > aSheet->GetSize().y )
++        aSheet->SetSize( VECTOR2I( aSheet->GetSize().x, needHeight ) );
++
++    SCH_SCREEN* child = aSheet->GetScreen();
++    int         labelRow = 0;
++
++    for( const auto& [name, shape, onRight] : todo )
++    {
++        const int row = onRight ? ++right : ++left;
++        const VECTOR2I at( onRight ? origin.x + aSheet->GetSize().x : origin.x, origin.y + row * pitch );
++
++        SCH_SHEET_PIN* pin = new SCH_SHEET_PIN( aSheet, at, wx( name ) );
++        pin->SetTextSize( VECTOR2I( settings.m_DefaultTextSize, settings.m_DefaultTextSize ) );
++        pin->SetShape( shape );
++        pin->SetSide( onRight ? SHEET_SIDE::RIGHT : SHEET_SIDE::LEFT );
++        pin->SetPosition( at );   // constrained on the edge
++        aSheet->AddPin( pin );
++        added.push_back( { { "name", name }, { "side", onRight ? "right" : "left" }, { "at", pos( pin->GetPosition() ) } } );
++
++        if( aLabels && child )
++        {
++            bool exists = false;
++
++            for( SCH_ITEM* item : child->Items().OfType( SCH_HIER_LABEL_T ) )
++                exists |= static_cast<SCH_HIERLABEL*>( item )->GetText() == wx( name );
++
++            if( !exists )
++            {
++                // A column at the left of the child sheet: inputs face right, outputs left.
++                const VECTOR2I labelAt( schIUScale.MilsToIU( onRight ? 3000 : 1000 ),
++                                        schIUScale.MilsToIU( 1000 ) + labelRow++ * pitch );
++                SCH_HIERLABEL* label = new SCH_HIERLABEL( labelAt, wx( name ) );
++                label->SetShape( shape );
++                label->SetTextSize( VECTOR2I( settings.m_DefaultTextSize, settings.m_DefaultTextSize ) );
++                label->SetSpinStyle( onRight ? SPIN_STYLE::RIGHT : SPIN_STYLE::LEFT );
++                aCommit.Add( label, child );
++            }
++        }
++    }
++
++    return json{ { "pins", added }, { "skipped", skipped } };
++}
++
++inline SCH_SHEET* findChildSheet( SCH_SCREEN* aScreen, const std::string& aWhich )
++{
++    const wxString which = wx( aWhich );
++
++    for( SCH_ITEM* item : aScreen->Items().OfType( SCH_SHEET_T ) )
++    {
++        SCH_SHEET* sheet = static_cast<SCH_SHEET*>( item );
++
++        if( sheet->GetName() == which || sheet->m_Uuid.AsString() == which || sheet->GetFileName() == which )
++            return sheet;
++    }
++
++    return nullptr;
++}
++
++inline json newSheet( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    const std::string name = aReq.value( "name", "" );
++
++    if( name.empty() || name.size() > 100 )
++        return fail( "INVALID", "Give the sheet's name, e.g. \"Power supply\"" );
++
++    if( !aReq.value( "x", json() ).is_number() || !aReq.value( "y", json() ).is_number() )
++        return fail( "INVALID", "Give x and y in mm (top-left corner on the sheet on screen; keep to the 1.27 mm grid)" );
++
++    // The file: given, or from the name (spaces → _), next to the parent sheet.
++    std::string file = aReq.value( "file", "" );
++
++    if( file.empty() )
++    {
++        for( char c : name )
++            file += ( isalnum( (unsigned char) c ) || c == '-' || c == '_' ) ? c : '_';
++
++        file += ".kicad_sch";
++    }
++
++    if( file.size() < 11 || file.substr( file.size() - 10 ) != ".kicad_sch" || file.find( '/' ) != std::string::npos
++        || file.find( '\\' ) != std::string::npos || file[0] == '.' )
++        return fail( "INVALID", "file: a name ending in .kicad_sch, in the project folder (no folders)" );
++
++    SCHEMATIC&  sch = fr->Schematic();
++    SCH_SCREEN* screen = fr->GetScreen();
++    wxFileName  abs( wx( file ) );
++    abs.MakeAbsolute( wxFileName( screen->GetFileName() ).GetPath() );
++    const wxString absPath = abs.GetFullPath();
++
++    SCH_SCREEN* existing = nullptr;
++
++    if( sch.Root().SearchHierarchy( absPath, &existing ) || wxFileExists( absPath ) )
++        return fail( "EXISTS", file + " exists already: pick another file name (another instance of an existing sheet is drawn by the user)" );
++
++    if( findChildSheet( screen, name ) )
++        return fail( "EXISTS", "This sheet already has a sheet named " + name );
++
++    const double width = aReq.value( "width", 0.0 ), height = aReq.value( "height", 0.0 );
++    const VECTOR2I at( iu( aReq["x"].get<double>() ), iu( aReq["y"].get<double>() ) );
++    const VECTOR2I size( width > 0 ? iu( width ) : schIUScale.MilsToIU( 2000 ),
++                         height > 0 ? iu( height ) : schIUScale.MilsToIU( 1000 ) );
++
++    // SCH_DRAWING_TOOLS::DrawSheet and the Sheet Properties dialog's new-file path.
++    EESCHEMA_SETTINGS* cfg = fr->eeconfig();
++    SCH_SHEET*         sheet = new SCH_SHEET( fr->GetCurrentSheet().Last(), at, size );
++    sheet->SetScreen( nullptr );
++    sheet->GetField( FIELD_T::SHEET_NAME )->SetText( wx( name ) );
++    sheet->GetField( FIELD_T::SHEET_FILENAME )->SetText( wx( file ) );
++
++    if( cfg )
++    {
++        sheet->SetBorderWidth( schIUScale.MilsToIU( cfg->m_Drawing.default_line_thickness ) );
++        sheet->SetBorderColor( cfg->m_Drawing.default_sheet_border_color );
++        sheet->SetBackgroundColor( cfg->m_Drawing.default_sheet_background_color );
++    }
++
++    fr->InitSheet( sheet, absPath );
++
++    SCH_COMMIT commit( fr );
++    json       pins = json::object();
++
++    if( aReq.contains( "pins" ) && aReq["pins"].is_array() )
++        pins = addPins( fr, commit, sheet, aReq["pins"], aReq.value( "labels", true ) );
++
++    sheet->AutoplaceFields( screen, AUTOPLACE_AUTO );
++
++    fr->AddToScreen( sheet, screen );
++    commit.Added( sheet, screen );
++    sch.RefreshHierarchy();
++
++    // The next free page number (DrawSheet).
++    std::set<int> used;
++
++    for( const SCH_SHEET_PATH& path : sch.Hierarchy() )
++    {
++        long n = 0;
++
++        if( path.GetPageNumber().ToLong( &n ) && n > 0 )
++            used.insert( (int) n );
++    }
++
++    int page = 1;
++
++    while( used.count( page ) )
++        page++;
++
++    SCH_SHEET_PATH instance = fr->GetCurrentSheet();
++    instance.push_back( sheet );
++    instance.SetPageNumber( wxString::Format( wxS( "%d" ), page ) );
++
++    commit.Push( _( "Draw Sheet" ) );
++
++    return done( json{ { "kind", "new_sheet" },
++                       { "sheet", { { "id", u8( sheet->m_Uuid.AsString() ) }, { "name", name }, { "file", file },
++                                    { "page", page }, { "at", pos( sheet->GetPosition() ) },
++                                    { "size", { { "w", mm( sheet->GetSize().x ) }, { "h", mm( sheet->GetSize().y ) } } } } },
++                       { "pins", pins },
++                       { "files", { u8( absPath ) } },
++                       { "note", "One undo step. Connect the sheet pins on this sheet with wires; inside the new sheet the "
++                                 "hierarchical labels are at the left (ecad_inspect sheet_items with its path). The new file "
++                                 "reaches the PDM with Save to PDM" } } );
++}
++
++inline json addSheetPins( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    SCH_SCREEN* screen = fr->GetScreen();
++    SCH_SHEET*  sheet = findChildSheet( screen, aReq.value( "sheet", "" ) );
++
++    if( !sheet )
++        return fail( "MISSING", "No sheet " + aReq.value( "sheet", "" ) + " on the sheet on screen (name, id or file)" );
++
++    if( pluginHeld( sheet ) )
++        return fail( "HELD", "A collaborator is editing that sheet symbol" );
++
++    if( !aReq.contains( "pins" ) || !aReq["pins"].is_array() || aReq["pins"].empty() )
++        return fail( "INVALID", "Give pins: [{name, shape: input|output|bidirectional|tristate|passive, side?: left|right}]" );
++
++    SCH_COMMIT commit( fr );
++    commit.Modify( sheet, screen );
++    json result = addPins( fr, commit, sheet, aReq["pins"], aReq.value( "labels", true ) );
++    commit.Push( _( "Add Sheet Pins" ) );
++
++    result["kind"] = "add_sheet_pins";
++    result["sheet"] = u8( sheet->GetName() );
++    return done( result );
++}
++
++// ── symbol libraries of the project ────────────────────────────────────────────────────────
++
++inline LIBRARY_TABLE* projectTable()
++{
++    std::optional<LIBRARY_TABLE*> t = Pgm().GetLibraryManager().Table( LIBRARY_TABLE_TYPE::SYMBOL, LIBRARY_TABLE_SCOPE::PROJECT );
++    return t ? *t : nullptr;
++}
++
++inline wxString projectDir( PROJECT& aProject )
++{
++    wxString dir = aProject.GetProjectPath();
++
++    if( !dir.EndsWith( wxS( "/" ) ) )
++        dir += wxS( "/" );
++
++    return dir;
++}
++
++inline bool projectLibrary( PROJECT& aProject, const wxString& aNick, wxString& aPath )
++{
++    LIBRARY_TABLE* table = projectTable();
++
++    if( !table )
++        return false;
++
++    for( const LIBRARY_TABLE_ROW& row : table->Rows() )
++    {
++        if( row.Nickname() == aNick )
++        {
++            aPath = LIBRARY_MANAGER::GetFullURI( &row, true );
++            return aPath.StartsWith( projectDir( aProject ) );
++        }
++    }
++
++    return false;
++}
++
++inline bool validName( const std::string& aName )
++{
++    if( aName.empty() || aName.size() > 80 || aName[0] == '.' )
++        return false;
++
++    for( char c : aName )
++    {
++        if( !( isalnum( (unsigned char) c ) || c == '_' || c == '-' || c == '.' ) )
++            return false;
++    }
++
++    return true;
++}
++
++inline json symLibraries( SCH_EDIT_FRAME* fr )
++{
++    LIBRARY_TABLE* table = projectTable();
++    json           libs = json::array();
++
++    if( table )
++    {
++        for( const LIBRARY_TABLE_ROW& row : table->Rows() )
++        {
++            libs.push_back( { { "name", u8( row.Nickname() ) },
++                              { "uri", u8( row.URI() ) },
++                              { "type", u8( row.Type() ) },
++                              { "writable", LIBRARY_MANAGER::GetFullURI( &row, true ).StartsWith( projectDir( fr->Prj() ) ) } } );
++        }
++    }
++
++    return done( json{ { "kind", "sym_libraries" }, { "table", table ? u8( table->Path() ) : "" }, { "libraries", libs },
++                       { "note", "Only project libraries (writable: true) can be changed; KiCad's own libraries are read-only" } } );
++}
++
++inline json symLibCreate( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    const std::string name = aReq.value( "name", "" );
++
++    if( !validName( name ) )
++        return fail( "INVALID", "name: letters, digits, _ - . (e.g. \"MyProject_Symbols\")" );
++
++    SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &fr->Prj() );
++    LIBRARY_TABLE*          table = projectTable();
++
++    if( !table )
++        return fail( "FAILED", "The project has no symbol library table KiCad can write" );
++
++    if( adapter->HasLibrary( wx( name ) ) )
++        return fail( "EXISTS", "A symbol library named " + name + " exists already" );
++
++    const wxString file = projectDir( fr->Prj() ) + wx( name ) + wxS( ".kicad_sym" );
++
++    if( wxFileExists( file ) )
++        return fail( "EXISTS", name + ".kicad_sym exists in the project folder" );
++
++    LIBRARY_TABLE_ROW& row = table->InsertRow();
++    row.SetNickname( wx( name ) );
++    row.SetURI( wxS( "${KIPRJMOD}/" ) + wx( name ) + wxS( ".kicad_sym" ) );
++    row.SetType( SCH_IO_MGR::ShowType( SCH_IO_MGR::SCH_KICAD ) );
++    row.SetDescription( wx( aReq.value( "description", "" ) ) );
++
++    std::string error;
++    table->Save().map_error( [&]( const LIBRARY_ERROR& aError ) { error = u8( aError.message ); } );
++
++    if( !error.empty() )
++    {
++        table->Rows().erase( table->Rows().end() - 1 );
++        return fail( "FAILED", "KiCad could not save the symbol library table: " + error );
++    }
++
++    if( !adapter->CreateLibrary( wx( name ) ) )
++    {
++        table->Rows().erase( table->Rows().end() - 1 );
++        (void) table->Save();
++        return fail( "FAILED", "KiCad could not create " + name + ".kicad_sym" );
++    }
++
++    adapter->LoadOne( wx( name ) );
++
++    return done( json{ { "kind", "sym_lib_create" }, { "library", name },
++                       { "files", { u8( table->Path() ), u8( file ) } },
++                       { "note", "An empty library: add symbols with symbol_save" } } );
++}
++
++inline json symbolGet( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    const wxString lib = wx( aReq.value( "lib", "" ) ), name = wx( aReq.value( "name", "" ) );
++
++    if( lib.IsEmpty() || name.IsEmpty() )
++        return fail( "INVALID", "Give lib and name" );
++
++    SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &fr->Prj() );
++    LIB_SYMBOL*             symbol = adapter->LoadSymbol( lib, name );   // owned by the library cache
++
++    if( !symbol )
++        return fail( "NOT_FOUND", "No symbol " + u8( name ) + " in " + u8( lib ) );
++
++    STRING_FORMATTER formatter;
++    SCH_IO_KICAD_SEXPR::FormatLibSymbol( symbol, formatter );
++    wxString path;
++
++    return done( json{ { "kind", "symbol_get" }, { "lib", u8( lib ) }, { "name", u8( name ) },
++                       { "writable", projectLibrary( fr->Prj(), lib, path ) },
++                       { "sexpr", formatter.GetString() } } );
++}
++
++inline json symbolSave( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    const wxString lib = wx( aReq.value( "lib", "" ) );
++    wxString       libPath;
++
++    if( !projectLibrary( fr->Prj(), lib, libPath ) )
++        return fail( "READ_ONLY", "Only the project's own symbol libraries can be written (sym_libraries; sym_lib_create makes one)" );
++
++    std::string              text = aReq.value( "sexpr", "" );
++    std::vector<LIB_SYMBOL*> parsed;
++
++    try
++    {
++        parsed = SCH_IO_KICAD_SEXPR::ParseLibSymbols( text, "agent" );
++    }
++    catch( const IO_ERROR& e )
++    {
++        return fail( "INVALID", "KiCad could not read the symbol text: " + u8( e.What() ) );
++    }
++
++    if( parsed.empty() )
++    {
++        return fail( "INVALID", "sexpr must hold (symbol \"NAME\" ...) definitions as in a .kicad_sym" );
++    }
++
++    SYMBOL_LIBRARY_ADAPTER* adapter = PROJECT_SCH::SymbolLibAdapter( &fr->Prj() );
++    const bool              overwrite = aReq.value( "overwrite", false );
++    json                    saved = json::array(), skipped = json::array();
++
++    for( LIB_SYMBOL* symbol : parsed )
++    {
++        LIB_ID id = symbol->GetLibId();
++        id.SetLibNickname( lib );
++        id.SetLibItemName( symbol->GetName() );
++        symbol->SetLibId( id );
++        const std::string name = u8( symbol->GetName() );
++
++        // SaveSymbol hands the symbol to the library's cache when it writes it.
++        if( adapter->SaveSymbol( lib, symbol, overwrite ) == SYMBOL_LIBRARY_ADAPTER::SAVE_OK )
++        {
++            saved.push_back( u8( lib ) + ":" + name );
++        }
++        else
++        {
++            skipped.push_back( name );
++            delete symbol;
++        }
++    }
++
++    if( saved.empty() )
++        return fail( "EXISTS", "Nothing saved: " + skipped.dump() + " exist in " + u8( lib ) + " (overwrite: true replaces them) or could not be written" );
++
++    adapter->LoadOne( lib );
++
++    json out{ { "kind", "symbol_save" }, { "saved", saved }, { "files", { u8( libPath ) } },
++              { "note", "Place it with ecad_schematic add_symbol. Symbols already placed keep their old copy until the user updates them from the library" } };
++
++    if( !skipped.empty() )
++        out["skipped"] = skipped;
++
++    return done( out );
++}
++
++// ── the extra ops (is1_agent_sch.h's dispatcher asks here first) ──────────────────────────
++
++inline bool dispatch( SCH_EDIT_FRAME* fr, const std::string& op, const json& req, int id )
++{
++    if( op == "new_sheet" )
++        onCoroutine( fr, id, [fr, req]() { return newSheet( fr, req ); } );
++    else if( op == "add_sheet_pins" )
++        onCoroutine( fr, id, [fr, req]() { return addSheetPins( fr, req ); } );
++    else if( op == "sym_libraries" )
++        onMain( fr, id, [fr]() { return symLibraries( fr ); } );
++    else if( op == "sym_lib_create" )
++        onCoroutine( fr, id, [fr, req]() { return symLibCreate( fr, req ); } );
++    else if( op == "symbol_get" )
++        onCoroutine( fr, id, [fr, req]() { return symbolGet( fr, req ); } );
++    else if( op == "symbol_save" )
++        onCoroutine( fr, id, [fr, req]() { return symbolSave( fr, req ); } );
++    else
++        return false;
++
++    return true;
++}
++
++} // namespace sch2
++} // namespace is1_agent
++
++#endif // __EMSCRIPTEN__

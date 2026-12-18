@@ -1,0 +1,16 @@
+diff --git a/eeschema/dialogs/dialog_erc.cpp b/eeschema/dialogs/dialog_erc.cpp
+--- a/eeschema/dialogs/dialog_erc.cpp
++++ b/eeschema/dialogs/dialog_erc.cpp
+@@ -108,6 +108,12 @@
+ 
+     m_markerProvider = std::make_shared<SHEETLIST_ERC_ITEMS_PROVIDER>( &m_parent->Schematic() );
+ 
++    // iS1: errors and warnings are shown until the user unticks them (the boxes' state is kept
++    // per user by DIALOG_SHIM and restored over these); with every box unticked, as a first
++    // run left them, Run ERC listed "Violations (0)" on a schematic with errors.
++    m_showErrors->SetValue( true );
++    m_showWarnings->SetValue( true );
++
+     m_markerTreeModel = new ERC_TREE_MODEL( parent, m_markerDataView );
+     m_markerDataView->AssociateModel( m_markerTreeModel );
+     m_markerTreeModel->Update( m_markerProvider, getSeverities() );

@@ -99,8 +99,8 @@ PCBJAM_REPO=https://github.com/JuanCerezuela/pcbjam.git
 PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10: its kicad is 10.0.7 + 168 PCBJam
 #   commits; patches/kicad/0000-kicad-10.0.9.patch moves it to KiCad 10.0.9 (below)
 PCBJAM_VERSION=0.4.5
-IS1_REVISION=30                                            # ours: bump with every change of the rebrand
-#   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink)
+IS1_REVISION=31                                            # ours: bump with every change of the rebrand
+#   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink; 31: the agent gets no file contents, error reports say less, the engine-settled signal)
 # The submodule commits PCBJam's commit pins (its gitlinks): checked, never followed elsewhere.
 SUBMODULES=(
   "kicad f8ddacd657a389c9918168ca3f7a42b49672282d"                  # PCBJam/kicad-source-mirror, wasm-port (GPL-3.0+)
@@ -616,9 +616,13 @@ if want assemble; then
   { echo "<!doctype html><meta charset=utf-8><title>Licences</title><ul>"
     (cd "$OUT.tmp/licenses" && find . -type f ! -name index.html | sed 's|^\./||' | sort | while read -r f; do echo "<li><a href=\"$f\">$f</a></li>"; done)
     echo "</ul>"; } >"$OUT.tmp/licenses/index.html"
+  # demoLock=1: the in-editor demo lock is in this build (demo-lock.ts in the standalone app); iS1 PDM
+  # Web gives demo readers and visitors iS1 ECAD Editor only then (server/src/ecadBuild.ts).
+  DEMO_LOCK=0; grep -rqs "Export isn't available in the demo" "$OUT.tmp/assets" && DEMO_LOCK=1
   cat >"$OUT.tmp/BUILD-INFO.txt" <<EOF
 product=iS1 ECAD Editor
 version=$VERSION
+demoLock=$DEMO_LOCK
 pcbjam=$PCBJAM_COMMIT
 $(sed 's/^\([^ ]*\) /submodule:\1=/' "$BUILD_DIR/source-$PCBJAM_COMMIT.commits" | grep -v '^submodule:\.=')
 apps=$APPS

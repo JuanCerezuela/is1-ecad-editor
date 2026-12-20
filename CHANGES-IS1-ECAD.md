@@ -416,3 +416,29 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     github.com/JuanCerezuela/pcbjam (its main is PCBJam's commit ad61129, v0.4.5, unchanged); the
     submodules (KiCad, wxWidgets, the shared packages) still come from PCBJam's repositories at
     the commits it pins (`build-is1-ecad.sh` PCBJAM_REPO).
+51. **The agent gets no file contents; error reports say less** (2026-12-18; in 0.4.5-is1.31). ecad_export_file
+    downloads the file to the user's browser instead of returning it as base64 to the model, and no
+    tool result carries file contents to the model (`src/lib/agent-safety.ts`, withoutFileBytes);
+    the confirmation of a large edit shows the agent's label quoted and marked as its own words
+    (agentWords). Error reports name the project but not the file (page address and route
+    breadcrumbs), send a rejection that isn't an Error as its type only, and redact as the server
+    does (credential fields of JSON, JWTs, API keys). `web/agent-tools.ts`, `web/agent-safety.ts`,
+    `web/error-reporting.ts`.
+52. **"settled" to the PDM page** (2026-12-19; 0.4.5-is1.31). The editor tells the page around
+    it when KiCad has come to rest: once after it is ready, after each of the agent's tool calls
+    has answered, and when the page asks (`{type: "settled", after, id?, ms, dialog?}`;
+    `src/lib/is1-engine-settled.ts`, posted by the host bridge). At rest: none of KiCad's handlers
+    parked, no wait resolved, the main thread idle, the design's shared document there and
+    unchanged, no save uploading and no tool call running, for half a second (after boot one and
+    a half). `web/engine-settled.ts`, `web/host-bridge.ts`.
+53. **Import non-KiCad project starts at once** (2026-12-19; 0.4.5-is1.31). Every import (Altium,
+    EAGLE, CADSTAR, EasyEDA) began with 30 s of nothing: the tool waited for the editor's shared
+    document, which an editor opened without a file (the import's) never gets. The import tools no
+    longer wait for it (`web/agent-read-doc.ts` waitsForDocument, `web/agent-tools.ts`).
+54. **Altium boards with components import** (2026-12-19; 0.4.5-is1.31). An Altium board whose
+    components carry a source hierarchical path that is no UUID (KiCad's own test project
+    eDP_adapter_dvt1; any board made from a schematic) ended the import with "RuntimeError:
+    unreachable": KiCad gives such an id a new random one in the handler of the failed parse
+    (`KIID::KIID( const std::string& )`), and built for WebAssembly that handler was compiled to a
+    trap. The random id is now made after the handler (`patches/kicad/0013`); the only handler of
+    the editor compiled that way.

@@ -8,6 +8,9 @@
 // events a session, one event per dead wasm instance (later traps counted as its cascade),
 // credentials scrubbed from messages, stacks and the page address, and the ids of the sent
 // events for a problem report. Workers' errors are not seen (separate realms), as before.
+// What iS1 sends less: the page's address and route changes name the project only (not the file
+// path), a rejection that isn't an Error is sent as its type only (its value may be design data),
+// and the redaction matches the server's (tokens in JSON and JWTs too: ecadTelemetry.ts redact).
 //
 //   POST ${API_BASE_URL}/api/client-errors   (credentials: same-origin)
 //   { events: [{ id, at, type, message, stack?, terminal?, cascade?, url, release, app?,
@@ -29,13 +32,16 @@ const MAX_STACK = 8000;
 export const RELEASE = `is1-ecad@${APP_TAG ?? "dev"}+${APP_GIT_SHA?.slice(0, 7) ?? "local"}`;
 const ENDPOINT = `${API_BASE_URL}/api/client-errors`;
 
-/** Query params whose values are credentials. */
-const SECRET_PARAM = /([?&](?:token|apiKey|api_key|access_token|key|secret|sig|signature|password)=)[^&\s"']+/gi;
-const BEARER = /(Bearer\s+)[A-Za-z0-9._-]+/gi;
-
-/** Scrub credentials from free text (also used by the problem-report logs). */
+/** Scrub credentials from free text (also used by the problem-report logs): the server's patterns
+ *  (iS1 PDM Web, ecadTelemetry.ts redact), which redacts again: authorization headers, credential
+ *  parameters, credential fields of JSON, JWTs and well-known API key shapes. */
 export function redact(text: string): string {
-  return text.replace(SECRET_PARAM, "$1[redacted]").replace(BEARER, "$1[redacted]");
+  return text
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
+    .replace(/([?&#;\s"']|^)((?:access_|id_|refresh_)?token|code|state|key|api_?key|apiKey|secret|password|passwd|auth|session|sig|signature|is1_session)=[^&#\s"';]*/gi, "$1$2=[redacted]")
+    .replace(/("(?:(?:access_|refresh_|id_)?token|password|secret|api_?key|apiKey|authorization)"\s*:\s*")[^"]*"/gi, '$1[redacted]"')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted-jwt]")
+    .replace(/\b(sk|pk|ghp|gho|github_pat|xox[abp])[-_][A-Za-z0-9_-]{16,}\b/g, "[redacted-key]");
 }
 
 type Breadcrumb = { at: number; kind: "click" | "route" | "fetch"; label?: string; path?: string; method?: string; status?: number };
@@ -86,9 +92,16 @@ export function currentRoute(): { scope?: string; project?: string; app?: string
   return out;
 }
 
-/** The page's address without its query and hash (they may carry credentials or names). */
-function pageUrl(): string {
-  return redact(location.origin + location.pathname);
+/** A path up to the project (/<scope>/projects/<project>): the file's path and name stay out. */
+export function projectPath(pathname: string): string {
+  const m = /^(\/[^/]+\/projects\/[^/]+)(?:\/|$)/.exec(pathname);
+  return m ? m[1]! : pathname;
+}
+
+/** The page's address without the file's path, query and hash (they may carry credentials or names):
+ *  the server finds the project from it (its slug), nothing more is needed. */
+export function pageUrl(): string {
+  return redact(location.origin + projectPath(location.pathname));
 }
 
 function crumb(c: Omit<Breadcrumb, "at">): void {
@@ -96,7 +109,7 @@ function crumb(c: Omit<Breadcrumb, "at">): void {
   crumbs.push({ at: Date.now(), ...c });
 }
 
-/** Batches of at most this many bytes: the proxy in front of the PDM may refuse larger JSON bodies (128 KiB). */
+/** Batches of at most this many bytes: a proxy in front of the PDM may refuse large JSON bodies. */
 export const BATCH_BYTES = 96 * 1024;
 /** The events as JSON bodies, each under BATCH_BYTES (an event alone is far smaller: message and stack are capped). */
 export function batches(events: unknown[], max = BATCH_BYTES): string[] {
@@ -164,14 +177,17 @@ function report(type: string, message: string, stack: string | undefined): void 
   timer ??= setTimeout(() => flush(), BATCH_MS);
 }
 
-function fromValue(value: unknown, fallback: string): { type: string; message: string; stack?: string } {
+/** What an error event says of a thrown or rejected value: an Error as it is; anything else (an
+ *  object may hold design data) by its type only. */
+export function fromValue(value: unknown, fallback: string): { type: string; message: string; stack?: string } {
   if (value instanceof Error) return { type: value.name, message: value.message || fallback, stack: value.stack };
-  if (typeof value === "string") return { type: "Error", message: value };
-  try {
-    return { type: "Error", message: JSON.stringify(value) ?? fallback };
-  } catch {
-    return { type: "Error", message: fallback };
+  if (typeof value === "string") return { type: "Error", message: value || fallback };
+  let kind: string = value === null ? "null" : Array.isArray(value) ? "Array" : typeof value;
+  if (kind === "object") {
+    const name = (Object.getPrototypeOf(value) as { constructor?: { name?: unknown } } | null)?.constructor?.name;
+    kind = typeof name === "string" && /^[A-Za-z_$][\w$]{0,40}$/.test(name) ? name : "object";
   }
+  return { type: "Error", message: `${fallback}: a value of type ${kind}` };
 }
 
 function label(el: Element): string {
@@ -217,7 +233,7 @@ export function initErrorReporting(): void {
     },
     { capture: true, passive: true },
   );
-  const route = () => crumb({ kind: "route", path: redact(location.pathname) });
+  const route = () => crumb({ kind: "route", path: redact(projectPath(location.pathname)) });
   for (const name of ["pushState", "replaceState"] as const) {
     const original = history[name].bind(history);
     history[name] = (...args: Parameters<History["pushState"]>) => {

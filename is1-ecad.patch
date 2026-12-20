@@ -9632,10 +9632,10 @@ index 0000000..94c097b
 +}
 diff --git a/web/standalone/src/lib/agent-read-doc.ts b/web/standalone/src/lib/agent-read-doc.ts
 new file mode 100644
-index 0000000..95546be
+index 0000000..938fe5c
 --- /dev/null
 +++ b/web/standalone/src/lib/agent-read-doc.ts
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,69 @@
 +// iS1 ECAD Editor: which document the agent's reads use (agent-tools.ts). Copied to
 +// web/standalone/src/lib/agent-read-doc.ts by scripts/is1-ecad/rebrand.py. No imports: the
 +// document type and the file access come from the caller (unit test: agent-read-doc.test.ts).
@@ -9694,6 +9694,16 @@ index 0000000..95546be
 + */
 +export function changeRefusal(readOnly: boolean): string | null {
 +  return readOnly ? "This is a read-only view: nothing can be changed here. Open the design to edit it (check it out) and ask again" : null;
++}
++
++/**
++ * Whether a call waits for the shared document before it runs (agent-tools.ts editorSettled: at
++ * most 30 s, for a call that comes while the editor is still loading). Import non-KiCad project
++ * runs in an editor booted WITHOUT a file: it makes the design, there is no document to wait for,
++ * and none ever comes there, so every import began with half a minute of nothing.
++ */
++export function waitsForDocument(tool: string): boolean {
++  return tool !== "ecad_import_project" && tool !== "ecad_import_altium";
 +}
 diff --git a/web/standalone/src/lib/agent-reports.ts b/web/standalone/src/lib/agent-reports.ts
 new file mode 100644
@@ -10533,12 +10543,68 @@ index 0000000..aa4dbfc
 +    results,
 +  };
 +}
+diff --git a/web/standalone/src/lib/agent-safety.ts b/web/standalone/src/lib/agent-safety.ts
+new file mode 100644
+index 0000000..f5516d5
+--- /dev/null
++++ b/web/standalone/src/lib/agent-safety.ts
+@@ -0,0 +1,50 @@
++// iS1 ECAD Editor: what the agent's tools hand to the model and what they show the user, kept safe.
++// Copied to web/standalone/src/lib/agent-safety.ts by scripts/is1-ecad/rebrand.py. No imports
++// (unit-tested on its own: agent-safety.test.ts).
++//
++// - The model never gets file contents from a tool: an export's files go to the page or to the
++//   user's downloads, the model gets their names, sizes and types (withoutFileBytes).
++// - A text the agent chose (an edit's label) appears in our dialogs only quoted and marked as the
++//   agent's own words, on one line and short (agentWords): it can't pass for the dialog's own text.
++
++/** Characters that could make an agent's text look like something else: controls, line breaks, bidi and zero-width marks. */
++const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0]/g;
++
++/**
++ * A text the agent chose, as one of our dialogs may show it: one line, no control, bidi or
++ * zero-width characters, quotes inside made plain, at most `max` characters, in quotes. The caller
++ * says around it that these are the agent's words.
++ */
++export function agentWords(text: unknown, max = 120): string {
++  let s = (typeof text === "string" ? text : "").replace(UNSAFE, " ").replace(/["\u201c\u201d\u201e\u00ab\u00bb]/g, "'").replace(/\s+/g, " ").trim();
++  if (!s) s = "(no description)";
++  if (s.length > max) s = `${s.slice(0, max - 1).trimEnd()}\u2026`;
++  return `\u201c${s}\u201d`;
++}
++
++/** What the model is told instead of a file's contents. */
++export const BYTES_LEFT_OUT = "file contents are not returned to the agent";
++
++/**
++ * A tool's result as the model may get it: every `base64` field (a file's contents) left out, its
++ * size noted, everything else as it was. Plain data in, plain data out; nothing is changed in place.
++ */
++export function withoutFileBytes(value: unknown, depth = 0): unknown {
++  if (depth > 12 || value === null || typeof value !== "object") return value;
++  if (Array.isArray(value)) return value.map((v) => withoutFileBytes(v, depth + 1));
++  if (value instanceof Uint8Array || value instanceof ArrayBuffer) return `(${value.byteLength} bytes: ${BYTES_LEFT_OUT})`;
++  const proto = Object.getPrototypeOf(value);
++  if (proto !== Object.prototype && proto !== null) return value; // a Date, a Map, ...: as it was
++  const out: Record<string, unknown> = {};
++  let dropped = false;
++  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
++    if (k === "base64" || (k === "bytes" && (v instanceof Uint8Array || v instanceof ArrayBuffer))) {
++      dropped = true;
++      if (typeof v === "string" && out.size === undefined && (value as Record<string, unknown>).size === undefined) out.size = Math.floor((v.length * 3) / 4);
++      continue;
++    }
++    out[k] = withoutFileBytes(v, depth + 1);
++  }
++  if (dropped) out.content = BYTES_LEFT_OUT;
++  return out;
++}
 diff --git a/web/standalone/src/lib/agent-tools.ts b/web/standalone/src/lib/agent-tools.ts
 new file mode 100644
-index 0000000..dde5436
+index 0000000..e9618c5
 --- /dev/null
 +++ b/web/standalone/src/lib/agent-tools.ts
-@@ -0,0 +1,1364 @@
+@@ -0,0 +1,1375 @@
 +// iS1 ECAD Editor: the tools an agent (iS1 Agent's Copilot, or the PDM's own models) uses on
 +// the open KiCad design, through the PDM page (lib/host-bridge.ts: "tools" and "call"). Copied
 +// to web/standalone/src/lib/agent-tools.ts by scripts/is1-ecad/rebrand.py, loaded on demand.
@@ -10581,7 +10647,7 @@ index 0000000..dde5436
 +import { markDeliberateNavigation } from "@/components/wasm-tool/quit-hook";
 +import { ENGINE_TOOLS, engine as engineOp, docState, lastDrc, lastErc, pendingDrc, runDrc, runErc } from "./agent-engine-tools";
 +import * as R from "./agent-reports";
-+import { changeRefusal, readDocChooser } from "./agent-read-doc";
++import { changeRefusal, readDocChooser, waitsForDocument } from "./agent-read-doc";
 +import { checkArgs } from "./agent-args";
 +import { memfsProjectDir } from "@/wasm/constants";
 +import { createDocumentAPI } from "@/plugins/document-api";
@@ -10592,6 +10658,7 @@ index 0000000..dde5436
 +import { EDIT_LIMITS, type ExportOptions } from "@pcbjam/plugin-platform/api";
 +import { currentRoute } from "./error-reporting";
 +import { withBase } from "./base-path";
++import { agentWords, withoutFileBytes } from "./agent-safety";
 +
 +export type Effect = "read" | "view" | "change";
 +export interface ToolSpec { name: string; description: string; input_schema: object; effect: Effect }
@@ -10927,8 +10994,9 @@ index 0000000..dde5436
 +  const request: EditRequest = { label: label.slice(0, 120) || "Agent edit", upsert: upsert.map((sexpr) => ({ sexpr })), remove, ...(libSymbols?.length ? { libSymbols } : {}) };
 +  try {
 +    validateEdit(request, editor());
++    // The label is the agent's own text: quoted and marked as such, never as the dialog's words.
 +    if (editSize(request) > EDIT_LIMITS.confirmAbove
-+        && !window.confirm(`The agent asks to change ${editSize(request)} items in one step ("${request.label}"). Allow it?`))
++        && !window.confirm(`The agent asks to change ${editSize(request)} items in one step.\n\nThe agent describes it as (its own words): ${agentWords(request.label)}\n\nAllow it?`))
 +      return { status: "declined", note: "The user declined the edit" };
 +    const outcome = await applyEdit(mod, request, AbortSignal.timeout(35_000));
 +    return { status: outcome.status, added: outcome.added, changed: outcome.changed, removed: outcome.removed, revision: documentApi().revision() };
@@ -11136,7 +11204,7 @@ index 0000000..dde5436
 +  },
 +  {
 +    name: "ecad_export", effect: "read",
-+    description: "Board: fabrication files written by the editor's own KiCad (kinds: gerbers, drill, ipc356, fab-components), with options. Returns the file names and sizes; the files themselves go to the PDM page (to attach), and ecad_export_file returns one as base64.",
++    description: "Board: fabrication files written by the editor's own KiCad (kinds: gerbers, drill, ipc356, fab-components), with options. Returns the file names, sizes and types (never their contents); the files themselves go to the PDM page, and ecad_export_file downloads one to the user's browser.",
 +    input_schema: obj({
 +      kinds: { type: "array", items: { type: "string", enum: ["gerbers", "drill", "ipc356", "fab-components"] } },
 +      options: { type: "object", description: "Optional", properties: {
@@ -11162,15 +11230,22 @@ index 0000000..dde5436
 +  },
 +  {
 +    name: "ecad_export_file", effect: "read",
-+    description: "One file of a recent ecad_export, as base64 (at most 4 MB; larger files go to the page only).",
++    description: "Download one file of a recent ecad_export to the user's browser (their downloads folder). Returns its name, size and type; the agent never gets the file's contents.",
 +    input_schema: obj({ export_id: S.str("From ecad_export"), name: S.str("File name from its list") }, ["export_id", "name"]),
 +    run: (a) => {
 +      const runs = exportStore.get(String(a.export_id));
 +      if (!runs) throw new Error("No such export (only the last three are kept): run ecad_export again");
 +      const file = runs.flatMap((r) => r.files).find((f) => f.name === a.name);
 +      if (!file) throw new Error(`No file ${String(a.name)} in that export`);
-+      if (file.bytes.length > 4 * 1024 * 1024) throw new Error(`${file.name} is ${file.bytes.length} bytes: too large to return; the page has it`);
-+      return new WithFiles({ name: file.name, size: file.bytes.length, mime: mimeOf(file.name), base64: base64(file.bytes) }, [{ name: file.name, mime: mimeOf(file.name), base64: base64(file.bytes) }]);
++      // To the user, not into the model's context (design data must not leave through the agent).
++      const link = document.createElement("a");
++      link.href = URL.createObjectURL(new Blob([file.bytes as BlobPart], { type: mimeOf(file.name) }));
++      link.download = file.name.split("/").pop() || "export";
++      document.body.appendChild(link);
++      link.click();
++      link.remove();
++      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
++      return { name: file.name, size: file.bytes.length, mime: mimeOf(file.name), downloaded: true, note: "The file went to the user's downloads; its contents are not returned to the agent" };
 +    },
 +  },
 +  {
@@ -11595,7 +11670,7 @@ index 0000000..dde5436
 +      const checked = checkArgs(t.input_schema, input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {}, g ? { tool, action: action ?? "", outside: [] } : undefined);
 +      if (checked instanceof Error) throw checked;
 +      const value = await t.run(checked);
-+      entries.push({ call: label, ok: true, result: value instanceof WithFiles ? value.result : value });
++      entries.push({ call: label, ok: true, result: withoutFileBytes(value instanceof WithFiles ? value.result : value) });
 +    } catch (e) {
 +      entries.push({ call: label, ok: false, error: (e as Error).message });
 +    }
@@ -11847,14 +11922,15 @@ index 0000000..dde5436
 +const DOC_WAIT_MS = 30_000;
 +const SETTLE_MS = 60_000;
 +const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-+async function editorSettled(): Promise<void> {
++async function editorSettled(forDocument = true): Promise<void> {
 +  const t0 = Date.now();
 +  // A read-only session reads the file on screen when it has no document (agent-read-doc.ts): no wait.
 +  const has = () => {
 +    const w = window as unknown as { __pcbjamCollabDoc?: Y.Doc | null; __is1EcadReadOnly?: boolean };
 +    return !!w.__pcbjamCollabDoc || w.__is1EcadReadOnly === true;
 +  };
-+  while (!has() && Date.now() - t0 < DOC_WAIT_MS) await pause(250);
++  // (Not for Import non-KiCad project: its editor has no file and never gets a document.)
++  while (forDocument && !has() && Date.now() - t0 < DOC_WAIT_MS) await pause(250);
 +  // A read-only view reads the file KiCad shows (agent-read-doc.ts), not an opening in progress.
 +  if ((window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true) return;
 +  let dialogSince = 0;
@@ -11895,9 +11971,10 @@ index 0000000..dde5436
 +    // Its arguments as its schema says (agent-args.ts): never "undefined" in a field or a move to 0 for null.
 +    const a = checkArgs(tool.input_schema, input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {}, via);
 +    if (a instanceof Error) throw a;
-+    await editorSettled();
++    await editorSettled(waitsForDocument(tool.name));
 +    const value = await tool.run(a);
-+    return value instanceof WithFiles ? { result: value.result, files: value.files } : { result: value };
++    // The model gets no file contents, whichever tool made them: files go to the page only.
++    return value instanceof WithFiles ? { result: withoutFileBytes(value.result), files: value.files } : { result: withoutFileBytes(value) };
 +  };
 +  const next = queue.then(run, run);
 +  queue = next.catch(() => undefined);
@@ -12066,7 +12143,7 @@ index 2a87648..84cecc1 100644
 +  });
  }
 diff --git a/web/standalone/src/lib/api.ts b/web/standalone/src/lib/api.ts
-index 0882549..a7aa0ae 100644
+index 0882549..288d26b 100644
 --- a/web/standalone/src/lib/api.ts
 +++ b/web/standalone/src/lib/api.ts
 @@ -17,6 +17,8 @@ import {
@@ -12114,7 +12191,7 @@ index 0882549..a7aa0ae 100644
 -    res = await problemReportClient.createProblemReport({ body });
 +    fitted = await fitReport(body as unknown as Record<string, unknown>, await reportLimit());
 +    res = await problemReportClient.createProblemReport({ body: fitted.body as unknown as ProblemReportBody });
-+    // the proxy's firewall refused it (its log lines): once more without logs and screenshot
++    // a proxy in front refused it: once more without logs and screenshot
 +    if (proxyRefused(res.status, (res.body as { message?: unknown } | undefined)?.message)) {
 +      fitted = withoutLogs(fitted);
 +      res = await problemReportClient.createProblemReport({ body: fitted.body as unknown as ProblemReportBody });
@@ -12251,10 +12328,10 @@ index 8afd838..d1b33d9 100644
  const kb = (bytes: number) =>
    bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 diff --git a/web/standalone/src/lib/error-reporting.ts b/web/standalone/src/lib/error-reporting.ts
-index 49bbff5..2679f51 100644
+index 49bbff5..98c6496 100644
 --- a/web/standalone/src/lib/error-reporting.ts
 +++ b/web/standalone/src/lib/error-reporting.ts
-@@ -1,56 +1,35 @@
+@@ -1,150 +1,259 @@
 -import * as Sentry from "@sentry/browser";
 -import { APP_GIT_SHA, APP_TAG, ERRORS_DSN, ERRORS_ENV } from "./config";
 -import { isTerminalSerializedError } from "@/wasm/terminal-error";
@@ -12268,6 +12345,9 @@ index 49bbff5..2679f51 100644
 +// events a session, one event per dead wasm instance (later traps counted as its cascade),
 +// credentials scrubbed from messages, stacks and the page address, and the ids of the sent
 +// events for a problem report. Workers' errors are not seen (separate realms), as before.
++// What iS1 sends less: the page's address and route changes name the project only (not the file
++// path), a rejection that isn't an Error is sent as its type only (its value may be design data),
++// and the redaction matches the server's (tokens in JSON and JWTs too: ecadTelemetry.ts redact).
 +//
 +//   POST ${API_BASE_URL}/api/client-errors   (credentials: same-origin)
 +//   { events: [{ id, at, type, message, stack?, terminal?, cascade?, url, release, app?,
@@ -12328,18 +12408,27 @@ index 49bbff5..2679f51 100644
 - */
 -let wasmDead = false;
 -let cascade = 0;
-+export const RELEASE = `is1-ecad@${APP_TAG ?? "dev"}+${APP_GIT_SHA?.slice(0, 7) ?? "local"}`;
-+const ENDPOINT = `${API_BASE_URL}/api/client-errors`;
- 
+-
 -/** Query params whose values are credentials. `?token=` in particular is live:
 - *  wasm/collab/provider.ts passes the collab token in the y-partyserver URL, so
 - *  any connection-failure message containing that URL carries a real secret. */
-+/** Query params whose values are credentials. */
- const SECRET_PARAM = /([?&](?:token|apiKey|api_key|access_token|key|secret|sig|signature|password)=)[^&\s"']+/gi;
- const BEARER = /(Bearer\s+)[A-Za-z0-9._-]+/gi;
+-const SECRET_PARAM = /([?&](?:token|apiKey|api_key|access_token|key|secret|sig|signature|password)=)[^&\s"']+/gi;
+-const BEARER = /(Bearer\s+)[A-Za-z0-9._-]+/gi;
++export const RELEASE = `is1-ecad@${APP_TAG ?? "dev"}+${APP_GIT_SHA?.slice(0, 7) ?? "local"}`;
++const ENDPOINT = `${API_BASE_URL}/api/client-errors`;
  
-@@ -59,92 +38,206 @@ export function redact(text: string): string {
-   return text.replace(SECRET_PARAM, "$1[redacted]").replace(BEARER, "$1[redacted]");
+-/** Scrub credentials from free text (also used by the problem-report logs). */
++/** Scrub credentials from free text (also used by the problem-report logs): the server's patterns
++ *  (iS1 PDM Web, ecadTelemetry.ts redact), which redacts again: authorization headers, credential
++ *  parameters, credential fields of JSON, JWTs and well-known API key shapes. */
+ export function redact(text: string): string {
+-  return text.replace(SECRET_PARAM, "$1[redacted]").replace(BEARER, "$1[redacted]");
++  return text
++    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
++    .replace(/([?&#;\s"']|^)((?:access_|id_|refresh_)?token|code|state|key|api_?key|apiKey|secret|password|passwd|auth|session|sig|signature|is1_session)=[^&#\s"';]*/gi, "$1$2=[redacted]")
++    .replace(/("(?:(?:access_|refresh_|id_)?token|password|secret|api_?key|apiKey|authorization)"\s*:\s*")[^"]*"/gi, '$1[redacted]"')
++    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted-jwt]")
++    .replace(/\b(sk|pk|ghp|gho|github_pat|xox[abp])[-_][A-Za-z0-9_-]{16,}\b/g, "[redacted-key]");
  }
  
 -/** Ids of the events sent this session, so a problem report can point at them. */
@@ -12391,9 +12480,16 @@ index 49bbff5..2679f51 100644
 +  return out;
 +}
 +
-+/** The page's address without its query and hash (they may carry credentials or names). */
-+function pageUrl(): string {
-+  return redact(location.origin + location.pathname);
++/** A path up to the project (/<scope>/projects/<project>): the file's path and name stay out. */
++export function projectPath(pathname: string): string {
++  const m = /^(\/[^/]+\/projects\/[^/]+)(?:\/|$)/.exec(pathname);
++  return m ? m[1]! : pathname;
++}
++
++/** The page's address without the file's path, query and hash (they may carry credentials or names):
++ *  the server finds the project from it (its slug), nothing more is needed. */
++export function pageUrl(): string {
++  return redact(location.origin + projectPath(location.pathname));
 +}
 +
 +function crumb(c: Omit<Breadcrumb, "at">): void {
@@ -12401,7 +12497,7 @@ index 49bbff5..2679f51 100644
 +  crumbs.push({ at: Date.now(), ...c });
 +}
 +
-+/** Batches of at most this many bytes: the proxy in front of the PDM may refuse larger JSON bodies (128 KiB). */
++/** Batches of at most this many bytes: a proxy in front of the PDM may refuse large JSON bodies. */
 +export const BATCH_BYTES = 96 * 1024;
 +/** The events as JSON bodies, each under BATCH_BYTES (an event alone is far smaller: message and stack are capped). */
 +export function batches(events: unknown[], max = BATCH_BYTES): string[] {
@@ -12469,14 +12565,17 @@ index 49bbff5..2679f51 100644
 +  timer ??= setTimeout(() => flush(), BATCH_MS);
 +}
 +
-+function fromValue(value: unknown, fallback: string): { type: string; message: string; stack?: string } {
++/** What an error event says of a thrown or rejected value: an Error as it is; anything else (an
++ *  object may hold design data) by its type only. */
++export function fromValue(value: unknown, fallback: string): { type: string; message: string; stack?: string } {
 +  if (value instanceof Error) return { type: value.name, message: value.message || fallback, stack: value.stack };
-+  if (typeof value === "string") return { type: "Error", message: value };
-+  try {
-+    return { type: "Error", message: JSON.stringify(value) ?? fallback };
-+  } catch {
-+    return { type: "Error", message: fallback };
++  if (typeof value === "string") return { type: "Error", message: value || fallback };
++  let kind: string = value === null ? "null" : Array.isArray(value) ? "Array" : typeof value;
++  if (kind === "object") {
++    const name = (Object.getPrototypeOf(value) as { constructor?: { name?: unknown } } | null)?.constructor?.name;
++    kind = typeof name === "string" && /^[A-Za-z_$][\w$]{0,40}$/.test(name) ? name : "object";
 +  }
++  return { type: "Error", message: `${fallback}: a value of type ${kind}` };
 +}
 +
 +function label(el: Element): string {
@@ -12596,7 +12695,7 @@ index 49bbff5..2679f51 100644
 -  });
 +    { capture: true, passive: true },
 +  );
-+  const route = () => crumb({ kind: "route", path: redact(location.pathname) });
++  const route = () => crumb({ kind: "route", path: redact(projectPath(location.pathname)) });
 +  for (const name of ["pushState", "replaceState"] as const) {
 +    const original = history[name].bind(history);
 +    history[name] = (...args: Parameters<History["pushState"]>) => {
@@ -12622,10 +12721,10 @@ index 49bbff5..2679f51 100644
  }
 diff --git a/web/standalone/src/lib/host-bridge.ts b/web/standalone/src/lib/host-bridge.ts
 new file mode 100644
-index 0000000..0322858
+index 0000000..26d846d
 --- /dev/null
 +++ b/web/standalone/src/lib/host-bridge.ts
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,567 @@
 +// iS1 ECAD Editor: messages between the editor and the iS1 PDM page that shows it in an iframe
 +// (same origin). Plain postMessage, nothing else. Copied to web/standalone/src/lib/host-bridge.ts
 +// by scripts/is1-ecad/rebrand.py; started from main.tsx. docs/is1-ecad.md lists the messages.
@@ -12644,6 +12743,11 @@ index 0000000..0322858
 +//   { type: "stalled", seconds, on, dirty }        KiCad has been stuck that long (the watchdog below):
 +//                                                  the page offers to save and reload
 +//   { type: "stall-over" }                         it moves again
++//   { type: "settled", after, id?, ms, dialog? }   the engine has come to rest (is1-engine-settled.ts):
++//                                                  after "boot" (once, after "ready"), after "call"
++//                                                  (after each "result", with the call's id) or
++//                                                  after "ask" (the answer to "settle" below); ms
++//                                                  since then; dialog: true: KiCad waits in a dialog
 +//   save-failed and dirty carry blocked: [paths]   files the editor will not save again this session
 +//                                                  (a newer version on the server): offer "download"
 +// From the parent (event.origin === location.origin, event.source === window.parent):
@@ -12658,6 +12762,8 @@ index 0000000..0322858
 +//   { target: "is1-ecad", type: "call", id, tool, args }
 +//                                                  answered { type: "result", id, ok, result?, error?,
 +//                                                  files?: [{ name, mime, base64 }] (exports, for the page) }
++//   { target: "is1-ecad", type: "settle", id? }    answered { type: "settled", after: "ask", id? } once
++//                                                  the engine is at rest (nothing if it never is)
 +//   { target: "is1-ecad", type: "spacemouse", d: [9 numbers] }
 +//                                                  one display frame of the page's 3D mouse (WebHID, iS1 PDM
 +//                                                  Web's ecadSpaceMouse.ts): KiCad moves the view of its
@@ -12679,6 +12785,7 @@ index 0000000..0322858
 +import { notSavedMessage, type SaveOutcomeLike } from "./is1-save-failure";
 +import { startProjectFileSync } from "./is1-project-file-sync";
 +import { DEMO_NOTICE, demoLocked, demoRefusal, demoToolSpecs } from "./is1-demo-lock";
++import { createSettleWatch, type SettleDump } from "./is1-engine-settled";
 +
 +/** The agent tools (lib/agent-tools.ts), loaded the first time the page asks for them. */
 +let toolsModule: Promise<typeof import("./agent-tools")> | null = null;
@@ -12706,6 +12813,9 @@ index 0000000..0322858
 +/** Uploads of a save under way, by file (one KiCad save can write several: a schematic's sheets). */
 +const uploading = new Map<string, number>();
 +
++/** The agent's tool calls that have not answered yet. */
++let callsRunning = 0;
++
 +const embedded = () => typeof window !== "undefined" && window.parent && window.parent !== window;
 +
 +function post(message: Record<string, unknown>): void {
@@ -12716,6 +12826,49 @@ index 0000000..0322858
 +    /* a closed or foreign parent: nothing to tell */
 +  }
 +}
++
++/** The design's shared document (the editor's Y.Doc; a read-only view has none of its own). */
++type SharedDoc = { on?(event: "update", fn: () => void): void };
++const sharedDoc = () => (window as unknown as { __pcbjamCollabDoc?: SharedDoc | null }).__pcbjamCollabDoc ?? null;
++let docSeen: SharedDoc | null = null;
++let docChanges = 0;
++/** Counts the shared document's changes: the editor fills it from KiCad after a file opens and after
++ *  every change, a moment after KiCad itself is done. A new document counts as a change. */
++function docMark(): number {
++  const d = sharedDoc();
++  if (d && d !== docSeen) {
++    docSeen = d;
++    docChanges++;
++    try {
++      d.on?.("update", () => {
++        docChanges++;
++      });
++    } catch {
++      /* a document that can't be listened to: its arrival alone counts */
++    }
++  }
++  return docChanges;
++}
++/** A file is open (or opening) and its shared document is not there yet: at most this long after "ready"
++ *  (an editor that never gets one, a tool without a design, is not waited for longer). */
++const DOC_DUE_MS = 15_000;
++let readyAt = 0;
++function docDue(): boolean {
++  if (sharedDoc() || (window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true) return false;
++  return !!currentRoute().file && Date.now() - readyAt < DOC_DUE_MS;
++}
++
++/** "settled": the engine at rest after boot, after a tool call, or when the page asks (is1-engine-settled.ts). */
++const settle = createSettleWatch({
++  dump: () => (globalThis as { __wxScheduler?: { dump(): SettleDump } }).__wxScheduler?.dump(),
++  now: () => Date.now(),
++  busy: () => uploading.size > 0 || callsRunning > 0 || docDue(),
++  mark: docMark,
++  visible: () => document.visibilityState === "visible",
++  post: (message) => post({ ...message }),
++  every: (fn, ms) => setInterval(fn, ms),
++  stop: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
++});
 +
 +function dirtyMessage(): Record<string, unknown> {
 +  const failed = [...failedSaves.keys()];
@@ -13082,6 +13235,7 @@ index 0000000..0322858
 +    if (data.type === "spacemouse" || data.type === "spacemouse-button") spaceMouse(data);
 +    else if (data.type === "save") save();
 +    else if (data.type === "download") void download();
++    else if (data.type === "settle") settle.watch("ask", typeof data.id === "string" || typeof data.id === "number" ? data.id : undefined);
 +    else if (data.type === "tools") {
 +      void agentTools().then(
 +        (tools) => post({ type: "tools", tools: demoLocked() ? demoToolSpecs(tools.toolSpecs()) : tools.toolSpecs() }),
@@ -13094,11 +13248,18 @@ index 0000000..0322858
 +      const tool = data.tool;
 +      const refused = demoLocked() ? demoRefusal(tool, data.args) : null;
 +      if (refused) { answer({ ok: false, error: refused }); return; }
++      // After the answer: "settled" with the call's id, once what the call set off has come to rest.
++      const done = (reply: Record<string, unknown>) => {
++        callsRunning--;
++        answer(reply);
++        settle.watch("call", id ?? undefined);
++      };
++      callsRunning++;
 +      void agentTools()
 +        .then((tools) => tools.callTool(tool, data.args))
 +        .then(
-+          (out) => answer({ ok: true, result: out.result, ...(out.files && !demoLocked() ? { files: out.files } : {}) }),
-+          (error) => answer({ ok: false, error: error instanceof Error ? error.message : String(error) }),
++          (out) => done({ ok: true, result: out.result, ...(out.files && !demoLocked() ? { files: out.files } : {}) }),
++          (error) => done({ ok: false, error: error instanceof Error ? error.message : String(error) }),
 +        );
 +    }
 +  });
@@ -13111,7 +13272,11 @@ index 0000000..0322858
 +  watch.observe(document.head, { childList: true, subtree: true, characterData: true });
 +  readTitle();
 +
-+  const sendReady = () => post({ type: "ready", app: currentRoute().app ?? null });
++  const sendReady = () => {
++    post({ type: "ready", app: currentRoute().app ?? null });
++    readyAt = Date.now();
++    settle.watch("boot");
++  };
 +  if (performance.getEntriesByName(READY_MARK, "mark").length) sendReady();
 +  else {
 +    try {
@@ -13209,6 +13374,148 @@ index 0000000..654c4a1
 +  if (typeof action === "string" && DEMO_HIDDEN_ACTIONS[tool]?.includes(action)) return DEMO_NOTICE;
 +  // ecad_help describing a hidden tool: its schema is no file, but there is nothing to call.
 +  return null;
++}
+diff --git a/web/standalone/src/lib/is1-engine-settled.ts b/web/standalone/src/lib/is1-engine-settled.ts
+new file mode 100644
+index 0000000..4ae2e3c
+--- /dev/null
++++ b/web/standalone/src/lib/is1-engine-settled.ts
+@@ -0,0 +1,136 @@
++// iS1 ECAD Editor: "the engine has settled", said to the iS1 PDM page (host-bridge.ts posts it).
++// Copied to web/standalone/src/lib/is1-engine-settled.ts by scripts/is1-ecad/rebrand.py.
++//
++// "ready" says the editor can be used; KiCad then still works for a while (libraries arriving, the
++// first frames, the connectivity of a board), and so it does after an agent's tool call has
++// answered (the view follows, a save starts). A page or a test that must act on the settled editor
++// had to guess a pause (3 s, 6 s). This says when:
++//
++//   { type: "settled", after: "boot" | "call" | "ask", id?, ms, dialog? }
++//
++// after "boot": once, after "ready"; after "call": after each "result", with the call's id; after
++// "ask": the answer to { target: "is1-ecad", type: "settle", id? }. ms: how long it took from then.
++// dialog: true when KiCad is waiting in a dialog of its own (settled, but on the user).
++//
++// Settled means, for QUIET_MS without a break (after boot BOOT_QUIET_MS: PCBJam's own start-up passes
++// come on one-second timers, e.g. the format upgrade of an older file's shared document, which a
++// quiet half second right after "ready" does not see coming):
++//   - none of KiCad's handlers is parked on a wait (the wx scheduler's dump), but the ones that
++//     live parked: the library context, the frame wait of the main loop; a dialog's wait counts as
++//     settled (dialog: true), a sleeping loop (the paste move) does not;
++//   - no wait was resolved meanwhile (waitsResolved: files or libraries still arriving);
++//   - the page's main thread took its timer on time (KiCad computing on it delays the timer);
++//   - the design's shared document did not change (mark: the host bridge counts its updates; the
++//     editor fills it from KiCad after the file opens and after every change, a moment after KiCad
++//     itself is done: a DRC "of the board as it is" taken before that is of an older state);
++//   - no save is being uploaded, no tool call is running and the shared document of a file that
++//     is opening is there (busy, from the host bridge).
++// Not seen: work on KiCad's worker threads that leaves the main thread idle. Never said for an
++// engine that died, or one that has not settled within GIVE_UP_MS (the stall watchdog's
++// "stalled" speaks for that).
++
++export interface SettleDump {
++  dead?: boolean;
++  waitsResolved?: number;
++  suspendedActivations?: Array<{ kind: string; waitKind: string | null }>;
++}
++
++/** The scheduler is asked this often, and the quiet must last this long. */
++export const POLL_MS = 100;
++export const QUIET_MS = 500;
++export const BOOT_QUIET_MS = 1500;
++/** A timer this late means the main thread was busy (KiCad computing). */
++export const LATE_MS = 150;
++/** A wait for the quiet ends here, without a message. */
++export const GIVE_UP_MS = 120_000;
++
++/** What one dump says: not quiet, or quiet (with a dialog of KiCad's open or not). */
++export function quietNow(dump: SettleDump | undefined): { quiet: boolean; dialog: boolean } {
++  if (!dump || dump.dead) return { quiet: false, dialog: false };
++  const acts = dump.suspendedActivations ?? [];
++  // A loop that keeps turning (the paste move, a progress loop): KiCad is at work.
++  if (acts.some((a) => a.waitKind === "sleep")) return { quiet: false, dialog: false };
++  // A dialog open: the handler that opened it is parked until the user answers.
++  if (acts.some((a) => a.waitKind === "modal" || a.waitKind === "nested")) return { quiet: true, dialog: true };
++  const parked = acts.filter((a) => !(a.kind === "libctx" && a.waitKind === "libctx") && a.waitKind !== "frame");
++  return { quiet: parked.length === 0, dialog: false };
++}
++
++export type SettledAfter = "boot" | "call" | "ask";
++export interface SettledMessage {
++  type: "settled";
++  after: SettledAfter;
++  id?: string | number;
++  ms: number;
++  dialog?: true;
++}
++
++export interface SettleDeps {
++  dump(): SettleDump | undefined;
++  now(): number;
++  /** A save being uploaded, a tool call running, the shared document of the open file not there yet. */
++  busy(): boolean;
++  /** A value that changes whenever the design's shared document does. */
++  mark(): unknown;
++  /** Whether the tab gets its timers on time (a hidden tab's are slowed by the browser). */
++  visible(): boolean;
++  post(message: SettledMessage): void;
++  every(fn: () => void, ms: number): unknown;
++  stop(handle: unknown): void;
++}
++
++/** The watch: `watch()` asks for one "settled" message; the scheduler is polled only while one is owed. */
++export function createSettleWatch(deps: SettleDeps): { watch(after: SettledAfter, id?: string | number): void; pending(): number } {
++  let owed: Array<{ after: SettledAfter; id?: string | number; since: number }> = [];
++  let timer: unknown = null;
++  let quietSince = 0;
++  let lastTick = 0;
++  let lastResolved: number | undefined;
++  let lastMark: unknown;
++
++  const read = (): SettleDump | undefined => {
++    try {
++      return deps.dump();
++    } catch {
++      return undefined;
++    }
++  };
++  const tick = () => {
++    const t = deps.now();
++    const late = deps.visible() && t - lastTick > POLL_MS + LATE_MS;
++    lastTick = t;
++    owed = owed.filter((o) => t - o.since < GIVE_UP_MS);
++    const dump = read();
++    const state = quietNow(dump);
++    const mark = deps.mark();
++    const moved = dump?.waitsResolved !== lastResolved || mark !== lastMark;
++    lastResolved = dump?.waitsResolved;
++    lastMark = mark;
++    if (!state.quiet || moved || late || deps.busy()) quietSince = t;
++    else {
++      const due = (o: { after: SettledAfter }) => t - quietSince >= (o.after === "boot" ? BOOT_QUIET_MS : QUIET_MS);
++      for (const o of owed.filter(due)) deps.post({ type: "settled", after: o.after, ...(o.id !== undefined ? { id: o.id } : {}), ms: t - o.since, ...(state.dialog ? { dialog: true as const } : {}) });
++      owed = owed.filter((o) => !due(o));
++    }
++    if (!owed.length && timer !== null) {
++      deps.stop(timer);
++      timer = null;
++    }
++  };
++
++  return {
++    watch(after, id) {
++      const t = deps.now();
++      owed.push({ after, ...(id !== undefined ? { id } : {}), since: t });
++      // The quiet counts from the request: what was quiet before a call says nothing about after it.
++      quietSince = t;
++      if (timer === null) {
++        lastTick = t;
++        lastResolved = read()?.waitsResolved;
++        lastMark = deps.mark();
++        timer = deps.every(tick, POLL_MS);
++      }
++    },
++    pending: () => owed.length,
++  };
 +}
 diff --git a/web/standalone/src/lib/is1-fetch-retry-install.ts b/web/standalone/src/lib/is1-fetch-retry-install.ts
 new file mode 100644
@@ -14332,13 +14639,13 @@ index 0000000..56ece38
 +}
 diff --git a/web/standalone/src/lib/is1-report-fit.ts b/web/standalone/src/lib/is1-report-fit.ts
 new file mode 100644
-index 0000000..9799cee
+index 0000000..99380cd
 --- /dev/null
 +++ b/web/standalone/src/lib/is1-report-fit.ts
 @@ -0,0 +1,145 @@
 +/**
-+ * "Report a problem" within what the proxy in front of the server lets through (its body limit,
-+ * GET /api/v1/info `limits.reportBytes`; today's production proxy: 128 KiB). The screenshot is
++ * "Report a problem" within what the server and a proxy in front of it let through (the body limit
++ * GET /api/v1/info `limits.reportBytes` gives; a proxy may refuse larger bodies). The screenshot is
 + * encoded smaller (WebP, else JPEG; lower quality, then smaller) until the report fits; if it still
 + * doesn't, the report goes without it (and, last, with fewer log lines), and the caller tells the
 + * user. No imports: the same file is the iS1 ECAD Editor's (scripts/is1-ecad/web/report-fit.ts, a
@@ -14358,7 +14665,7 @@ index 0000000..9799cee
 +  logsTrimmed: boolean;
 +  /** Within the limit (false: even the smallest report is too large; sent anyway, the server or proxy answers). */
 +  fits: boolean;
-+  /** Sent again without logs and screenshot: the proxy's firewall refused the full report. */
++  /** Sent again without logs and screenshot: a proxy in front of the server refused the full report. */
 +  refused?: boolean;
 +}
 +/** Room left for what JSON.stringify and the request add. */
@@ -14420,9 +14727,9 @@ index 0000000..9799cee
 +const emptied = (v: unknown) => (Array.isArray(v) ? [] : typeof v === "string" ? "" : v && typeof v === "object" ? {} : v);
 +
 +/**
-+ * The report the proxy's firewall refused (today's production proxy scores the request body: log
-+ * lines with file paths or words like "file(s)" add up to a 403): the same report with no
-+ * screenshot and no log lines, sent once more; the user is told what was left out.
++ * The report a proxy in front of the server refused (a proxy may refuse a body it flags, with a 403
++ * of its own): the same report with no screenshot and no log lines, sent once more; the user is
++ * told what was left out.
 + */
 +export function withoutLogs(f: Fitted): Fitted {
 +  const body: Record<string, unknown> = { ...f.body };
@@ -19545,6 +19852,33 @@ index 7e074366..4cd87e4d 100644
 +#endif /* wxCHECK_VERSION( 3, 3, 3 ) */
  }
 -#endif /* !wxCHECK_VERSION( 3, 3, 3 ) */
+diff --git a/kicad/common/kiid.cpp b/kicad/common/kiid.cpp
+index e4e694c0..114869d8 100644
+--- a/kicad/common/kiid.cpp
++++ b/kicad/common/kiid.cpp
+@@ -134,11 +134,22 @@ KIID::KIID( const std::string& aString ) :
+     }
+     else
+     {
++        // iS1: the new random id is made after the handler, not in it. Built for WebAssembly
++        // (clang, -fwasm-exceptions, -O2) the handler's body was compiled to a trap: a string that is
++        // no UUID (Altium's source hierarchical path of a component) ended the import with
++        // "RuntimeError: unreachable" instead of getting the random id the comment below promises.
++        bool parsed = false;
++
+         try
+         {
+             m_uuid = stringGenerator( aString );
++            parsed = true;
+         }
+         catch( ... )
++        {
++        }
++
++        if( !parsed )
+         {
+             // Failed to parse string representation; best we can do is assign a new
+             // random one.
 diff --git a/kicad/common/kiway_player.cpp b/kicad/common/kiway_player.cpp
 index ceb5c45a..657d7c8f 100644
 --- a/kicad/common/kiway_player.cpp
@@ -31279,7 +31613,7 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..af56e760
+index 00000000..b6b0805d
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,27 @@
@@ -31293,12 +31627,12 @@ index 00000000..af56e760
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.30"
++#define IS1_ECAD_VERSION "0.4.5-is1.31"
 +#define IS1_ECAD_VENDOR "iSolution"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// The source code: this version's tag in iS1 ECAD Editor's public repository
 +// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
-+#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.30"
++#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.31"
 +#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
 +// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
 +// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens

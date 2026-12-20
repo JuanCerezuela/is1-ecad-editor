@@ -16,6 +16,11 @@
 //   { type: "stalled", seconds, on, dirty }        KiCad has been stuck that long (the watchdog below):
 //                                                  the page offers to save and reload
 //   { type: "stall-over" }                         it moves again
+//   { type: "settled", after, id?, ms, dialog? }   the engine has come to rest (is1-engine-settled.ts):
+//                                                  after "boot" (once, after "ready"), after "call"
+//                                                  (after each "result", with the call's id) or
+//                                                  after "ask" (the answer to "settle" below); ms
+//                                                  since then; dialog: true: KiCad waits in a dialog
 //   save-failed and dirty carry blocked: [paths]   files the editor will not save again this session
 //                                                  (a newer version on the server): offer "download"
 // From the parent (event.origin === location.origin, event.source === window.parent):
@@ -30,6 +35,8 @@
 //   { target: "is1-ecad", type: "call", id, tool, args }
 //                                                  answered { type: "result", id, ok, result?, error?,
 //                                                  files?: [{ name, mime, base64 }] (exports, for the page) }
+//   { target: "is1-ecad", type: "settle", id? }    answered { type: "settled", after: "ask", id? } once
+//                                                  the engine is at rest (nothing if it never is)
 //   { target: "is1-ecad", type: "spacemouse", d: [9 numbers] }
 //                                                  one display frame of the page's 3D mouse (WebHID, iS1 PDM
 //                                                  Web's ecadSpaceMouse.ts): KiCad moves the view of its
@@ -51,6 +58,7 @@ import { currentRoute } from "./error-reporting";
 import { notSavedMessage, type SaveOutcomeLike } from "./is1-save-failure";
 import { startProjectFileSync } from "./is1-project-file-sync";
 import { DEMO_NOTICE, demoLocked, demoRefusal, demoToolSpecs } from "./is1-demo-lock";
+import { createSettleWatch, type SettleDump } from "./is1-engine-settled";
 
 /** The agent tools (lib/agent-tools.ts), loaded the first time the page asks for them. */
 let toolsModule: Promise<typeof import("./agent-tools")> | null = null;
@@ -78,6 +86,9 @@ let savedFiles: string[] = [];
 /** Uploads of a save under way, by file (one KiCad save can write several: a schematic's sheets). */
 const uploading = new Map<string, number>();
 
+/** The agent's tool calls that have not answered yet. */
+let callsRunning = 0;
+
 const embedded = () => typeof window !== "undefined" && window.parent && window.parent !== window;
 
 function post(message: Record<string, unknown>): void {
@@ -88,6 +99,49 @@ function post(message: Record<string, unknown>): void {
     /* a closed or foreign parent: nothing to tell */
   }
 }
+
+/** The design's shared document (the editor's Y.Doc; a read-only view has none of its own). */
+type SharedDoc = { on?(event: "update", fn: () => void): void };
+const sharedDoc = () => (window as unknown as { __pcbjamCollabDoc?: SharedDoc | null }).__pcbjamCollabDoc ?? null;
+let docSeen: SharedDoc | null = null;
+let docChanges = 0;
+/** Counts the shared document's changes: the editor fills it from KiCad after a file opens and after
+ *  every change, a moment after KiCad itself is done. A new document counts as a change. */
+function docMark(): number {
+  const d = sharedDoc();
+  if (d && d !== docSeen) {
+    docSeen = d;
+    docChanges++;
+    try {
+      d.on?.("update", () => {
+        docChanges++;
+      });
+    } catch {
+      /* a document that can't be listened to: its arrival alone counts */
+    }
+  }
+  return docChanges;
+}
+/** A file is open (or opening) and its shared document is not there yet: at most this long after "ready"
+ *  (an editor that never gets one, a tool without a design, is not waited for longer). */
+const DOC_DUE_MS = 15_000;
+let readyAt = 0;
+function docDue(): boolean {
+  if (sharedDoc() || (window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true) return false;
+  return !!currentRoute().file && Date.now() - readyAt < DOC_DUE_MS;
+}
+
+/** "settled": the engine at rest after boot, after a tool call, or when the page asks (is1-engine-settled.ts). */
+const settle = createSettleWatch({
+  dump: () => (globalThis as { __wxScheduler?: { dump(): SettleDump } }).__wxScheduler?.dump(),
+  now: () => Date.now(),
+  busy: () => uploading.size > 0 || callsRunning > 0 || docDue(),
+  mark: docMark,
+  visible: () => document.visibilityState === "visible",
+  post: (message) => post({ ...message }),
+  every: (fn, ms) => setInterval(fn, ms),
+  stop: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+});
 
 function dirtyMessage(): Record<string, unknown> {
   const failed = [...failedSaves.keys()];
@@ -454,6 +508,7 @@ export function initHostBridge(): void {
     if (data.type === "spacemouse" || data.type === "spacemouse-button") spaceMouse(data);
     else if (data.type === "save") save();
     else if (data.type === "download") void download();
+    else if (data.type === "settle") settle.watch("ask", typeof data.id === "string" || typeof data.id === "number" ? data.id : undefined);
     else if (data.type === "tools") {
       void agentTools().then(
         (tools) => post({ type: "tools", tools: demoLocked() ? demoToolSpecs(tools.toolSpecs()) : tools.toolSpecs() }),
@@ -466,11 +521,18 @@ export function initHostBridge(): void {
       const tool = data.tool;
       const refused = demoLocked() ? demoRefusal(tool, data.args) : null;
       if (refused) { answer({ ok: false, error: refused }); return; }
+      // After the answer: "settled" with the call's id, once what the call set off has come to rest.
+      const done = (reply: Record<string, unknown>) => {
+        callsRunning--;
+        answer(reply);
+        settle.watch("call", id ?? undefined);
+      };
+      callsRunning++;
       void agentTools()
         .then((tools) => tools.callTool(tool, data.args))
         .then(
-          (out) => answer({ ok: true, result: out.result, ...(out.files && !demoLocked() ? { files: out.files } : {}) }),
-          (error) => answer({ ok: false, error: error instanceof Error ? error.message : String(error) }),
+          (out) => done({ ok: true, result: out.result, ...(out.files && !demoLocked() ? { files: out.files } : {}) }),
+          (error) => done({ ok: false, error: error instanceof Error ? error.message : String(error) }),
         );
     }
   });
@@ -483,7 +545,11 @@ export function initHostBridge(): void {
   watch.observe(document.head, { childList: true, subtree: true, characterData: true });
   readTitle();
 
-  const sendReady = () => post({ type: "ready", app: currentRoute().app ?? null });
+  const sendReady = () => {
+    post({ type: "ready", app: currentRoute().app ?? null });
+    readyAt = Date.now();
+    settle.watch("boot");
+  };
   if (performance.getEntriesByName(READY_MARK, "mark").length) sendReady();
   else {
     try {

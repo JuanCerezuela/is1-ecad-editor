@@ -105,6 +105,7 @@ if need(f'{SA}/src/main.tsx'):
     write(f'{SA}/src/lib/agent-reports.ts', ours('agent-reports.ts'), 'agent report computations (new)')
     write(f'{SA}/src/lib/agent-read-doc.ts', ours('agent-read-doc.ts'), 'which document the agent reads: the file in a read-only view (new)')
     write(f'{SA}/src/lib/agent-args.ts', ours('agent-args.ts'), "a tool call's arguments checked against its schema (new)")
+    write(f'{SA}/src/lib/agent-safety.ts', ours('agent-safety.ts'), "no file contents to the model, the agent's words quoted in dialogs (new)")
     write(f'{SA}/src/lib/base-path.ts', ours('base-path.ts'), 'base path for hard navigations (new)')
     # The library editors' files (.kicad_sym, .kicad_mod, lib tables, .kicad_dru) go through the save hook too.
     write(f'{SA}/src/lib/is1-project-file-sync.ts', ours('project-file-sync.ts'), 'library and table files saved like documents (new)')
@@ -339,12 +340,12 @@ sub(f'{SA}/src/lib/api.ts',
     '    res = await problemReportClient.createProblemReport({ body });\n',
     '    fitted = await fitReport(body as unknown as Record<string, unknown>, await reportLimit());\n'
     '    res = await problemReportClient.createProblemReport({ body: fitted.body as unknown as ProblemReportBody });\n'
-    '    // the proxy\'s firewall refused it (its log lines): once more without logs and screenshot\n'
+    '    // a proxy in front refused it: once more without logs and screenshot\n'
     '    if (proxyRefused(res.status, (res.body as { message?: unknown } | undefined)?.message)) {\n'
     '      fitted = withoutLogs(fitted);\n'
     '      res = await problemReportClient.createProblemReport({ body: fitted.body as unknown as ProblemReportBody });\n'
     '    }\n',
-    'Report a problem: within the proxy\'s body limit (screenshot smaller, else left out; refused by its firewall: again without logs)')
+    'Report a problem: within the body limit (screenshot smaller, else left out; refused by a proxy: again without logs)')
 sub(f'{SA}/src/lib/api.ts',
     '  let res: Awaited<ReturnType<typeof problemReportClient.createProblemReport>>;\n',
     '  let res: Awaited<ReturnType<typeof problemReportClient.createProblemReport>>;\n'
@@ -381,6 +382,9 @@ write(f'{SA}/src/lib/is1-save-failure.ts', ours('save-failure.ts'), 'what a save
 # iS1 PDM's demo jail inside the editor (CHANGES-IS1-ECAD.md 48): with window.is1Policy.exports false
 # the host bridge refuses "download" and the agent tools that return a file's content.
 write(f'{SA}/src/lib/is1-demo-lock.ts', ours('demo-lock.ts'), 'the demo jail: no download, no file-content agent tools (new)')
+# "settled" to the PDM page: the engine at rest after boot and after an agent's tool call
+# (CHANGES-IS1-ECAD.md 52; the host bridge posts it).
+write(f'{SA}/src/lib/is1-engine-settled.ts', ours('engine-settled.ts'), '"settled": the engine at rest after boot and after a tool call (new)')
 
 # A save without a clear answer (429, 5xx, no answer: PCBJam's "unknown", which blocks the file for
 # the session) is settled by asking the server what it has (is1-save-retry.ts): published, or not
@@ -493,14 +497,13 @@ if need(IH):
     h2 = re.sub(r'\n\s*<!-- Neutral values:.*?-->', '', h2, flags=re.S)
     h2 = h2.replace('<title>PCBJam</title>', f'<title>{NEW}</title>')
     guard = pdm_web('public/boot-guard.js').strip()
-    # Inline in the HTML, so the proxy's outbound firewall reads it (CRS 95x "information leakage" rules match words
-    # like "LoadError:" in a comment and refuse the whole page with 403): inline without its block comments, and
-    # refuse the build if a phrase those rules look for is left.
+    # Inline in the HTML, which a proxy in front may check for phrases that look like leaked errors (and
+    # refuse the page): inline without its block comments, and refuse the build if such a phrase is left.
     guard = re.sub(r'/\*.*?\*/', '', guard, flags=re.S)
     guard = '\n'.join(l for l in guard.split('\n') if l.strip())
     if '</script' in guard: errors.append('boot-guard.js must not contain </script')
     leak = re.search(r'(?i)[a-z]*error:|fatal error|warning: |traceback|java\.lang\.|ORA-[0-9]|sql syntax|stack trace', guard)
-    if leak: errors.append(f'boot-guard.js inline text has {leak.group(0)!r}, which the proxy firewall (CRS 95x) refuses')
+    if leak: errors.append(f'boot-guard.js inline text has {leak.group(0)!r}, which a proxy may refuse')
     if h2.count('<meta charset="UTF-8" />\n') != 1: errors.append(f'{IH}: no <meta charset> to put the boot guard after')
     h2 = h2.replace('<meta charset="UTF-8" />\n', '<meta charset="UTF-8" />\n    <script data-app="iS1 ECAD Editor">\n' + guard + '\n    </script>\n', 1)
     h2 = re.sub(r'(<meta\s+name="description"\s+content=")[^"]*(")', r'\1' + NEW + r': KiCad in the browser, part of iS1 PDM.\2', h2)

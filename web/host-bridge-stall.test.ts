@@ -14,6 +14,7 @@ copyFileSync(path.join(here, "host-bridge.ts"), path.join(dir, "host-bridge.ts")
 copyFileSync(path.join(here, "save-failure.ts"), path.join(dir, "is1-save-failure.ts"));
 copyFileSync(path.join(here, "project-file-sync.ts"), path.join(dir, "is1-project-file-sync.ts")); // its name in the editor (rebrand.py)
 copyFileSync(path.join(here, "demo-lock.ts"), path.join(dir, "is1-demo-lock.ts"));
+copyFileSync(path.join(here, "engine-settled.ts"), path.join(dir, "is1-engine-settled.ts"));
 writeFileSync(path.join(dir, "error-reporting.ts"), 'export const currentRoute = () => ({ app: "eeschema", file: "a.kicad_sch" });\n');
 Object.assign(globalThis, { window: { parent: { postMessage: () => undefined } }, location: { origin: "https://pdm.example" } });
 const { stuckFor } = await import(pathToFileURL(path.join(dir, "host-bridge.ts")).href);

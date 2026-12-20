@@ -85,3 +85,10 @@ test("a read-only session changes nothing, also while its file can't be read (th
   assert.match(String(changeRefusal(true)), /read-only view/);
   assert.equal(changeRefusal(false), null);
 });
+
+test("Import non-KiCad project does not wait for a shared document (its editor has no file); every other tool does", async () => {
+  const { waitsForDocument } = await import("./agent-read-doc.ts");
+  assert.equal(waitsForDocument("ecad_import_project"), false);
+  assert.equal(waitsForDocument("ecad_import_altium"), false);
+  for (const tool of ["ecad_find_components", "ecad_drc", "ecad_move_footprint", "ecad_export", "ecad_net_report"]) assert.equal(waitsForDocument(tool), true, tool);
+});

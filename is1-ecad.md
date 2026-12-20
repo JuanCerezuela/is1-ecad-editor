@@ -370,6 +370,10 @@ demoJailClient.ts, web/src/demoJail.ts):
   file's content or make files. No engine (C++) change: KiCad's exports end in the page's
   download, window and clipboard calls, which the jail refuses.
 - Saves are answered and discarded (nothing reaches the vault or the server's drafts).
+- Only with an editor build that has the in-editor lock: BUILD-INFO.txt `demoLock=1` (written by
+  build-is1-ecad.sh), or for builds before that line, version 0.4.5-is1.30 or later
+  (server/src/ecadBuild.ts). With an older build demo readers and visitors get no iS1 ECAD Editor:
+  no button, and the grant, entry step and editor address answer 409 `not-available`.
 
 What remains: the files are in the visitor's browser while the editor shows them. Someone who
 opens the developer tools can still read the page's memory, or replay the frame's requests while
@@ -392,6 +396,7 @@ Editor to page, all with `source: "is1-ecad"`:
 | `{type: "error", message}` | the wasm instance died (a terminal error); also if `save` cannot run |
 | `{type: "stalled", seconds, on, dirty}` | KiCad has been stuck 20 s: a handler parked with no dialog open, no loop turning (the paste-move's sleeps) and no wait resolving; the page shows "The editor stopped responding" with Save and reload; a save that can't get through (KiCad's save runs on its own loop) is said, with Reload without saving |
 | `{type: "stall-over"}` | it moves again (the page drops the notice unless a save and reload is under way) |
+| `{type: "settled", after, id?, ms, dialog?}` | the engine has come to rest (from 0.4.5-is1.31; `src/lib/is1-engine-settled.ts`): `after: "boot"` once after `ready`, `after: "call"` after each `result` (with the call's `id`), `after: "ask"` in answer to `settle`; `ms` since then; `dialog: true` when KiCad waits in a dialog of its own. At rest for 500 ms without a break (after boot 1.5 s: PCBJam's start-up passes run on one-second timers, e.g. the format upgrade of an older file's shared document): no handler of KiCad's parked (but the library context, the frame wait, a dialog), no wait resolved, the main thread taking its 100 ms timer on time, the design's shared document there (for an open file, at most 15 s after `ready`) and unchanged (the editor fills it from KiCad a moment after KiCad is done: `docState`, the agent's "board unchanged since", follows it), no save uploading, no tool call running. Not seen: work on KiCad's worker threads alone. Not sent for an engine that died or does not come to rest within 120 s |
 
 Keyboard focus: wx cancels every mousedown on KiCad's canvases, which would otherwise be what
 moves the browser's focus back into the editor's frame; the host bridge takes the focus back on
@@ -400,7 +405,11 @@ page gives it back to the frame when one of its own dialogs or menus closes.
 
 Page to editor: `{target: "is1-ecad", type: "save"}` runs KiCad's `common.Control.save` (what
 Ctrl+S does) through the merged editor's existing `kicadTestRunAction` export;
-`{type: "query"}` (target optional) is answered with a `dirty` message.
+`{type: "query"}` (target optional) is answered with a `dirty` message;
+`{target: "is1-ecad", type: "settle", id?}` with `{type: "settled", after: "ask", id?}` once the
+engine is at rest. The end-to-end tests wait for `settled` instead of a fixed pause after `ready`
+(`e2e/lib.ts` `saysSettled`: boot-retry, ecad-agent-tools, -args, -security; an editor before
+0.4.5-is1.31 never says it: there they keep the pause).
 
 Agent tools (the page relays them to the Agent: GitHub Copilot through iS1 Agent, or the PDM's
 own models):
@@ -884,6 +893,16 @@ the originals are only read; the user edits the KiCad copy.
   project's folder, and the copies in the editor's memory are removed. For the upload dialog's
   `migrateProject` (`upload/migrate.ts`): each tool's `migrate: {kind: "importer", flag}` with the
   flags above, and the link `ecadUrl(projectId, <the project file>)` runs the page's import.
+
+- From 0.4.5-is1.31: the import starts at once (the tool no longer waits 30 s for a shared document
+  that an editor without a file never gets: `agent-read-doc.ts` `waitsForDocument`), and Altium
+  boards with components import (`patches/kicad/0013-is1-kiid-from-a-string-that-is-no-uuid.patch`:
+  `KIID::KIID( const std::string& )` made its random id inside the handler of the failed parse,
+  which clang compiled to a trap for WebAssembly: "RuntimeError: unreachable" in
+  `ALTIUM_PCB::ParseComponents6Data`; found with a link of the same objects with
+  `--profiling-funcs`, which names the functions of the trap's stack). An Altium project file that
+  names no document (KiCad's QA `issue24456/Fastino_Ground_Isolator.PrjPcb`) is refused at once
+  with "The Altium project names no schematic (.SchDoc) or board (.PcbDoc) that is in its folder".
 
 Tests: `server/test/ecad.test.ts` (the Altium scope; the EAGLE, CADSTAR and EasyEDA scopes),
 `web/src/pages/ecadProjectImport.test.ts`, `e2e/ecad-altium.e2e.ts` (stand-in editor),

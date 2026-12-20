@@ -1,6 +1,6 @@
 /**
- * "Report a problem" within what the proxy in front of the server lets through (its body limit,
- * GET /api/v1/info `limits.reportBytes`; today's production proxy: 128 KiB). The screenshot is
+ * "Report a problem" within what the server and a proxy in front of it let through (the body limit
+ * GET /api/v1/info `limits.reportBytes` gives; a proxy may refuse larger bodies). The screenshot is
  * encoded smaller (WebP, else JPEG; lower quality, then smaller) until the report fits; if it still
  * doesn't, the report goes without it (and, last, with fewer log lines), and the caller tells the
  * user. No imports: the same file is the iS1 ECAD Editor's (scripts/is1-ecad/web/report-fit.ts, a
@@ -20,7 +20,7 @@ export interface Fitted {
   logsTrimmed: boolean;
   /** Within the limit (false: even the smallest report is too large; sent anyway, the server or proxy answers). */
   fits: boolean;
-  /** Sent again without logs and screenshot: the proxy's firewall refused the full report. */
+  /** Sent again without logs and screenshot: a proxy in front of the server refused the full report. */
   refused?: boolean;
 }
 /** Room left for what JSON.stringify and the request add. */
@@ -82,9 +82,9 @@ export async function fitReport(body: Record<string, unknown>, limit: number, en
 const emptied = (v: unknown) => (Array.isArray(v) ? [] : typeof v === "string" ? "" : v && typeof v === "object" ? {} : v);
 
 /**
- * The report the proxy's firewall refused (today's production proxy scores the request body: log
- * lines with file paths or words like "file(s)" add up to a 403): the same report with no
- * screenshot and no log lines, sent once more; the user is told what was left out.
+ * The report a proxy in front of the server refused (a proxy may refuse a body it flags, with a 403
+ * of its own): the same report with no screenshot and no log lines, sent once more; the user is
+ * told what was left out.
  */
 export function withoutLogs(f: Fitted): Fitted {
   const body: Record<string, unknown> = { ...f.body };

@@ -5,7 +5,7 @@ Based on [KiCad](https://www.kicad.org/) © KiCad developers and [PCBJam](https:
 Free software under the GNU GPL v3 or later (see [LICENSE](LICENSE)), with NO WARRANTY.
 
 This repository holds iSolution's changes to PCBJam (KiCad compiled to WebAssembly) and the scripts
-that build the iS1 ECAD Editor served inside iS1 PDM. Each served version has a tag (`is1.30`, …);
+that build the iS1 ECAD Editor served inside iS1 PDM. Each served version has a tag (`is1.31`, …);
 its complete corresponding source is attached to the GitHub release of that tag (`source.tar.gz`).
 
 ## Contents

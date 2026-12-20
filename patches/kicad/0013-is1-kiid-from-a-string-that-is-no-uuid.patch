@@ -1,0 +1,27 @@
+diff --git a/common/kiid.cpp b/common/kiid.cpp
+--- a/common/kiid.cpp
++++ b/common/kiid.cpp
+@@ -134,12 +134,23 @@
+     }
+     else
+     {
++        // iS1: the new random id is made after the handler, not in it. Built for WebAssembly
++        // (clang, -fwasm-exceptions, -O2) the handler's body was compiled to a trap: a string that is
++        // no UUID (Altium's source hierarchical path of a component) ended the import with
++        // "RuntimeError: unreachable" instead of getting the random id the comment below promises.
++        bool parsed = false;
++
+         try
+         {
+             m_uuid = stringGenerator( aString );
++            parsed = true;
+         }
+         catch( ... )
+         {
++        }
++
++        if( !parsed )
++        {
+             // Failed to parse string representation; best we can do is assign a new
+             // random one.
+ #if BOOST_VERSION >= 106700

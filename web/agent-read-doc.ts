@@ -57,3 +57,13 @@ export function readDocChooser<D>(): (deps: ReadDocDeps<D>) => ReadDoc<D> | null
 export function changeRefusal(readOnly: boolean): string | null {
   return readOnly ? "This is a read-only view: nothing can be changed here. Open the design to edit it (check it out) and ask again" : null;
 }
+
+/**
+ * Whether a call waits for the shared document before it runs (agent-tools.ts editorSettled: at
+ * most 30 s, for a call that comes while the editor is still loading). Import non-KiCad project
+ * runs in an editor booted WITHOUT a file: it makes the design, there is no document to wait for,
+ * and none ever comes there, so every import began with half a minute of nothing.
+ */
+export function waitsForDocument(tool: string): boolean {
+  return tool !== "ecad_import_project" && tool !== "ecad_import_altium";
+}

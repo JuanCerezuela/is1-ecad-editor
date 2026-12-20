@@ -40,7 +40,7 @@ import { parseSheetsState } from "@/components/SheetPanel";
 import { markDeliberateNavigation } from "@/components/wasm-tool/quit-hook";
 import { ENGINE_TOOLS, engine as engineOp, docState, lastDrc, lastErc, pendingDrc, runDrc, runErc } from "./agent-engine-tools";
 import * as R from "./agent-reports";
-import { changeRefusal, readDocChooser } from "./agent-read-doc";
+import { changeRefusal, readDocChooser, waitsForDocument } from "./agent-read-doc";
 import { checkArgs } from "./agent-args";
 import { memfsProjectDir } from "@/wasm/constants";
 import { createDocumentAPI } from "@/plugins/document-api";
@@ -51,6 +51,7 @@ import { subscribeLocalSelection } from "@/wasm/collab/local-selection";
 import { EDIT_LIMITS, type ExportOptions } from "@pcbjam/plugin-platform/api";
 import { currentRoute } from "./error-reporting";
 import { withBase } from "./base-path";
+import { agentWords, withoutFileBytes } from "./agent-safety";
 
 export type Effect = "read" | "view" | "change";
 export interface ToolSpec { name: string; description: string; input_schema: object; effect: Effect }
@@ -386,8 +387,9 @@ async function editItems(label: string, upsert: string[], remove: string[], libS
   const request: EditRequest = { label: label.slice(0, 120) || "Agent edit", upsert: upsert.map((sexpr) => ({ sexpr })), remove, ...(libSymbols?.length ? { libSymbols } : {}) };
   try {
     validateEdit(request, editor());
+    // The label is the agent's own text: quoted and marked as such, never as the dialog's words.
     if (editSize(request) > EDIT_LIMITS.confirmAbove
-        && !window.confirm(`The agent asks to change ${editSize(request)} items in one step ("${request.label}"). Allow it?`))
+        && !window.confirm(`The agent asks to change ${editSize(request)} items in one step.\n\nThe agent describes it as (its own words): ${agentWords(request.label)}\n\nAllow it?`))
       return { status: "declined", note: "The user declined the edit" };
     const outcome = await applyEdit(mod, request, AbortSignal.timeout(35_000));
     return { status: outcome.status, added: outcome.added, changed: outcome.changed, removed: outcome.removed, revision: documentApi().revision() };
@@ -595,7 +597,7 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
   },
   {
     name: "ecad_export", effect: "read",
-    description: "Board: fabrication files written by the editor's own KiCad (kinds: gerbers, drill, ipc356, fab-components), with options. Returns the file names and sizes; the files themselves go to the PDM page (to attach), and ecad_export_file returns one as base64.",
+    description: "Board: fabrication files written by the editor's own KiCad (kinds: gerbers, drill, ipc356, fab-components), with options. Returns the file names, sizes and types (never their contents); the files themselves go to the PDM page, and ecad_export_file downloads one to the user's browser.",
     input_schema: obj({
       kinds: { type: "array", items: { type: "string", enum: ["gerbers", "drill", "ipc356", "fab-components"] } },
       options: { type: "object", description: "Optional", properties: {
@@ -621,15 +623,22 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
   },
   {
     name: "ecad_export_file", effect: "read",
-    description: "One file of a recent ecad_export, as base64 (at most 4 MB; larger files go to the page only).",
+    description: "Download one file of a recent ecad_export to the user's browser (their downloads folder). Returns its name, size and type; the agent never gets the file's contents.",
     input_schema: obj({ export_id: S.str("From ecad_export"), name: S.str("File name from its list") }, ["export_id", "name"]),
     run: (a) => {
       const runs = exportStore.get(String(a.export_id));
       if (!runs) throw new Error("No such export (only the last three are kept): run ecad_export again");
       const file = runs.flatMap((r) => r.files).find((f) => f.name === a.name);
       if (!file) throw new Error(`No file ${String(a.name)} in that export`);
-      if (file.bytes.length > 4 * 1024 * 1024) throw new Error(`${file.name} is ${file.bytes.length} bytes: too large to return; the page has it`);
-      return new WithFiles({ name: file.name, size: file.bytes.length, mime: mimeOf(file.name), base64: base64(file.bytes) }, [{ name: file.name, mime: mimeOf(file.name), base64: base64(file.bytes) }]);
+      // To the user, not into the model's context (design data must not leave through the agent).
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([file.bytes as BlobPart], { type: mimeOf(file.name) }));
+      link.download = file.name.split("/").pop() || "export";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+      return { name: file.name, size: file.bytes.length, mime: mimeOf(file.name), downloaded: true, note: "The file went to the user's downloads; its contents are not returned to the agent" };
     },
   },
   {
@@ -1054,7 +1063,7 @@ async function queryTool(a: Args) {
       const checked = checkArgs(t.input_schema, input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {}, g ? { tool, action: action ?? "", outside: [] } : undefined);
       if (checked instanceof Error) throw checked;
       const value = await t.run(checked);
-      entries.push({ call: label, ok: true, result: value instanceof WithFiles ? value.result : value });
+      entries.push({ call: label, ok: true, result: withoutFileBytes(value instanceof WithFiles ? value.result : value) });
     } catch (e) {
       entries.push({ call: label, ok: false, error: (e as Error).message });
     }
@@ -1306,14 +1315,15 @@ let queue: Promise<unknown> = Promise.resolve();
 const DOC_WAIT_MS = 30_000;
 const SETTLE_MS = 60_000;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
-async function editorSettled(): Promise<void> {
+async function editorSettled(forDocument = true): Promise<void> {
   const t0 = Date.now();
   // A read-only session reads the file on screen when it has no document (agent-read-doc.ts): no wait.
   const has = () => {
     const w = window as unknown as { __pcbjamCollabDoc?: Y.Doc | null; __is1EcadReadOnly?: boolean };
     return !!w.__pcbjamCollabDoc || w.__is1EcadReadOnly === true;
   };
-  while (!has() && Date.now() - t0 < DOC_WAIT_MS) await pause(250);
+  // (Not for Import non-KiCad project: its editor has no file and never gets a document.)
+  while (forDocument && !has() && Date.now() - t0 < DOC_WAIT_MS) await pause(250);
   // A read-only view reads the file KiCad shows (agent-read-doc.ts), not an opening in progress.
   if ((window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true) return;
   let dialogSince = 0;
@@ -1354,9 +1364,10 @@ export function callTool(name: string, input: unknown): Promise<{ result: unknow
     // Its arguments as its schema says (agent-args.ts): never "undefined" in a field or a move to 0 for null.
     const a = checkArgs(tool.input_schema, input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {}, via);
     if (a instanceof Error) throw a;
-    await editorSettled();
+    await editorSettled(waitsForDocument(tool.name));
     const value = await tool.run(a);
-    return value instanceof WithFiles ? { result: value.result, files: value.files } : { result: value };
+    // The model gets no file contents, whichever tool made them: files go to the page only.
+    return value instanceof WithFiles ? { result: withoutFileBytes(value.result), files: value.files } : { result: withoutFileBytes(value) };
   };
   const next = queue.then(run, run);
   queue = next.catch(() => undefined);

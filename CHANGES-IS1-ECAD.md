@@ -13,7 +13,7 @@ the served build is `source.tar.gz`, next to the editor (`/is1-ecad/source.tar.g
 
 ## Changes
 
-Modified by iSolution for iS1 PDM, 2026-12-16 (first version, PCBJam v0.4.5, commit ad61129).
+Modified by Solution.ONE GmbH for iS1 PDM, 2026-12-16 (first version, PCBJam v0.4.5, commit ad61129).
 The changes are made by `rebrand.py` at build time; the exact result is `is1-ecad.patch` in the
 source archive. KiCad's C++ sources are changed only for the Help menu and the About dialog (11),
 the 3D mouse (12), the program's name (15), Preferences and ERC (19) and the importers of other
@@ -40,7 +40,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
    library when the editor opened; 3D models are fetched when the 3D view or an export needs
    them, in every session (PCBJam prefetched a board's models at project open except in
    read-only viewers). The simulation
-   library of live simulation (`/is1-ecad/sim-library`, empty unless iSolution fills it: KiCad's
+   library of live simulation (`/is1-ecad/sim-library`, empty unless Solution.ONE GmbH fills it: KiCad's
    own SPICE models run) is served by iS1 PDM too; hosted plugins (PCBJam services) are off.
 3. **Served under `/is1-ecad/`.** The web editor's base path, its addresses
    (`/is1-ecad/projects/<project>/…`, scope `is1-ecad`), the memory "airlock" page and its icons
@@ -100,7 +100,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
 11. **Help menu and About dialog** (2026-12-17). KiCad's Help menu, in every frame, no longer
    offers "Get Involved" and "Donate" (KiCad's own campaigns), nor do the hotkey lists; "Report Bug" opens the editor's
    "Report a problem" (item 2) instead of KiCad's issue tracker. The About dialog names iS1 ECAD
-   Editor, its version and iSolution, and says it is based on KiCad (its version, PCBJam's
+   Editor, its version and Solution.ONE GmbH, and says it is based on KiCad (its version, PCBJam's
    commit), © the KiCad developers; it links to the source code (`/is1-ecad/source.tar.gz`), the
    GPL and the licences of the libraries it includes; KiCad's credits are kept (the tab "KiCad
    credits", naming kicad.org); the Donate button and KiCad's website, forum and bug-tracker links
@@ -389,7 +389,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     keyboard clicks are unaffected (`patches/wxwidgets/0010-is1-click-pressed-on-the-control.patch`).
 46. **The About window's copyright notice** (2026-12-18). Copy Version Info / the Version tab and
     the About tab say, after the version and the KiCad base (PCBJam commit): "iS1 ECAD Editor ©
-    2026 iSolution. Modifications and browser integration. Based on KiCad © KiCad developers and
+    2026 Solution.ONE GmbH. Modifications and browser integration. Based on KiCad © KiCad developers and
     PCBJam © its authors. Free software under the GNU GPL v3 or later, with NO WARRANTY. Source
     code: https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>", the same as the
     legal page (`patches/kicad/0001-is1-help-menu-about.patch`, legal.html). The link is this
@@ -412,7 +412,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     neither since item 11 (`patches/kicad/0001`), but the PDM's Ctrl+K palette took KiCad's action
     table as it is: they are left out of the table (`kicad-actions.py`, `ecadKicadActions.ts`) and
     never listed, from a menu row or as a shortcut (`web/src/pages/ecadPalette.ts`).
-50. **Built from iSolution's fork of PCBJam** (2026-12-18). PCBJam is fetched from
+50. **Built from Solution.ONE GmbH's fork of PCBJam** (2026-12-18). PCBJam is fetched from
     github.com/JuanCerezuela/pcbjam (its main is PCBJam's commit ad61129, v0.4.5, unchanged); the
     submodules (KiCad, wxWidgets, the shared packages) still come from PCBJam's repositories at
     the commits it pins (`build-is1-ecad.sh` PCBJAM_REPO).
@@ -442,3 +442,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     (`KIID::KIID( const std::string& )`), and built for WebAssembly that handler was compiled to a
     trap. The random id is now made after the handler (`patches/kicad/0013`); the only handler of
     the editor compiled that way.
+55. **The maker is Solution.ONE GmbH** (2026-12-20; 0.4.5-is1.32). The About window (Copy Version
+    Info, the Version tab, "by ..." after the version, the KiCad credits note), the legal page and
+    the notices name the company Solution.ONE GmbH (until 0.4.5-is1.31: "iSolution"); the domain
+    isolution.one is unchanged (`patches/kicad/0001-is1-help-menu-about.patch`, legal.html).

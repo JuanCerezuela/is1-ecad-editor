@@ -5,7 +5,7 @@ index 0000000..c2c9c2d
 +++ b/eeschema/is1_relink_symbols.h
 @@ -0,0 +1,293 @@
 +/*
-+ * iS1 ECAD Editor (iSolution): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
++ * iS1 ECAD Editor (Solution.ONE GmbH): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
 + *
 + * Switching placed symbols to another library link: the symbol editor's Save Symbol As ("Use the
 + * saved symbol on the schematic") and the agent's relink_symbols operation. What Change Symbol

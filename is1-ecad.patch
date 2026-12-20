@@ -6741,7 +6741,7 @@ index 9016392..af43fd0 100644
 +<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#1f7a80"/><g stroke="#fff" stroke-width="2" stroke-linecap="round" fill="none"><rect x="10" y="10" width="12" height="12" rx="1.5" fill="#fff" fill-opacity=".3"/><path d="M13 10V6.5M19 10V6.5M13 22v3.5M19 22v3.5M10 13H6.5M10 19H6.5M22 13h3.5M22 19h3.5"/></g><circle cx="13.5" cy="13.5" r="1.3" fill="#fff"/></svg>
 diff --git a/web/standalone/public/legal.html b/web/standalone/public/legal.html
 new file mode 100644
-index 0000000..38fb1b4
+index 0000000..a00bf4c
 --- /dev/null
 +++ b/web/standalone/public/legal.html
 @@ -0,0 +1,74 @@
@@ -6764,7 +6764,7 @@ index 0000000..38fb1b4
 +    <h1>iS1 ECAD Editor</h1>
 +    <p class="muted" id="build"></p>
 +
-+    <p>iS1 ECAD Editor © 2026 iSolution. Modifications and browser integration. Based on KiCad
++    <p>iS1 ECAD Editor © 2026 Solution.ONE GmbH. Modifications and browser integration. Based on KiCad
 +    © KiCad developers and PCBJam © its authors. Free software under the GNU GPL v3 or later, with
 +    NO WARRANTY. Source code: <a href="@IS1_ECAD_SOURCE_URL@" rel="noreferrer">@IS1_ECAD_SOURCE_URL@</a></p>
 +    <p class="muted">KiCad: <a href="https://www.kicad.org/" rel="noreferrer">kicad.org</a></p>
@@ -16778,7 +16778,7 @@ index 0a4a865a..521ee840 100644
  
      {
 diff --git a/kicad/common/build_version.cpp b/kicad/common/build_version.cpp
-index e722c1a2..a8c9b5f8 100644
+index e722c1a2..11551731 100644
 --- a/kicad/common/build_version.cpp
 +++ b/kicad/common/build_version.cpp
 @@ -29,6 +29,7 @@
@@ -16797,7 +16797,7 @@ index e722c1a2..a8c9b5f8 100644
 +    aMsg << IS1_ECAD_PRODUCT << " " << IS1_ECAD_VERSION << " by " << IS1_ECAD_VENDOR << eol;
 +    aMsg << "Based on KiCad " << GetBuildVersion() << " (PCBJam " << IS1_ECAD_PCBJAM_COMMIT << ")" << eol;
 +    // the copyright notice Juan approved (2026-12-18), the same as on the legal page
-+    aMsg << wxString( L"iS1 ECAD Editor \u00a9 2026 iSolution. Modifications and browser integration. "
++    aMsg << wxString( L"iS1 ECAD Editor \u00a9 2026 Solution.ONE GmbH. Modifications and browser integration. "
 +                      L"Based on KiCad \u00a9 KiCad developers and PCBJam \u00a9 its authors. Free software "
 +                      L"under the GNU GPL v3 or later, with NO WARRANTY. Source code: " )
 +         << IS1_ECAD_SOURCE_PATH << eol << eol;
@@ -17022,7 +17022,7 @@ index 11c13fb1..675609b3 100644
  
      static wxString GlobalPathEnvVariableName();
 diff --git a/kicad/common/dialog_about/AboutDialog_main.cpp b/kicad/common/dialog_about/AboutDialog_main.cpp
-index ec1e8f01..d41c9805 100644
+index ec1e8f01..1230beb9 100644
 --- a/kicad/common/dialog_about/AboutDialog_main.cpp
 +++ b/kicad/common/dialog_about/AboutDialog_main.cpp
 @@ -35,6 +35,7 @@
@@ -17069,7 +17069,7 @@ index ec1e8f01..d41c9805 100644
 +    description << wxT( "<p>It is a modified version of KiCad " ) << GetBuildVersion()
 +                << wxT( " (by way of PCBJam " ) << wxString( IS1_ECAD_PCBJAM_COMMIT ) << wxT( ").</p>" );
 +    // the copyright notice Juan approved (2026-12-18), the same as on the legal page
-+    description << wxString( L"<p>iS1 ECAD Editor \u00a9 2026 iSolution. Modifications and browser integration. "
++    description << wxString( L"<p>iS1 ECAD Editor \u00a9 2026 Solution.ONE GmbH. Modifications and browser integration. "
 +                             L"Based on KiCad \u00a9 KiCad developers and PCBJam \u00a9 its authors. Free "
 +                             L"software under the GNU GPL v3 or later, with NO WARRANTY. Source code: " )
 +                << HtmlHyperlink( wxString( IS1_ECAD_SOURCE_URL ), wxString( IS1_ECAD_SOURCE_PATH ) )
@@ -17150,7 +17150,7 @@ index ec1e8f01..d41c9805 100644
  
      aInfo.SetLicense( license );
 diff --git a/kicad/common/dialog_about/dialog_about.cpp b/kicad/common/dialog_about/dialog_about.cpp
-index f14f0074..76d3730c 100644
+index f14f0074..bc860b44 100644
 --- a/kicad/common/dialog_about/dialog_about.cpp
 +++ b/kicad/common/dialog_about/dialog_about.cpp
 @@ -47,6 +47,8 @@
@@ -17229,8 +17229,8 @@ index f14f0074..76d3730c 100644
 +                                  m_info.GetDevelopers(),
 +                                  wxString( L"<p>KiCad \u00a9 the KiCad developers (kicad.org). "
 +                                            L"iS1 ECAD Editor is a modified version of KiCad by "
-+                                            L"iSolution, by way of PCBJam; neither the KiCad nor "
-+                                            L"the PCBJam developers are affiliated with iSolution "
++                                            L"Solution.ONE GmbH, by way of PCBJam; neither the KiCad nor "
++                                            L"the PCBJam developers are affiliated with Solution.ONE GmbH "
 +                                            L"or endorse it.</p>" ) );
      createNotebookPageByCategory( m_notebook, _( "Doc Writers" ), IMAGES::DOCWRITERS,
                                    m_info.GetDocWriters() );
@@ -23607,12 +23607,12 @@ index 61226e6b..ebe71940 100644
  
 diff --git a/kicad/eeschema/is1_relink_symbols.h b/kicad/eeschema/is1_relink_symbols.h
 new file mode 100644
-index 00000000..c2c9c2d1
+index 00000000..ce1f3b37
 --- /dev/null
 +++ b/kicad/eeschema/is1_relink_symbols.h
 @@ -0,0 +1,293 @@
 +/*
-+ * iS1 ECAD Editor (iSolution): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
++ * iS1 ECAD Editor (Solution.ONE GmbH): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
 + *
 + * Switching placed symbols to another library link: the symbol editor's Save Symbol As ("Use the
 + * saved symbol on the schematic") and the agent's relink_symbols operation. What Change Symbol
@@ -31613,12 +31613,12 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..b6b0805d
+index 00000000..dad94322
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,27 @@
 +/*
-+ * iS1 ECAD Editor (iSolution): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
++ * iS1 ECAD Editor (Solution.ONE GmbH): a modified version of KiCad, by way of PCBJam (GPL-3.0-or-later).
 + * The product name and version the About dialog, "Copy Version Info" and the Version tab show.
 + * The build (scripts/build-is1-ecad.sh) puts the version and the PCBJam commit in place of the
 + * @...@ markers after applying this patch.
@@ -31627,12 +31627,12 @@ index 00000000..b6b0805d
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.31"
-+#define IS1_ECAD_VENDOR "iSolution"
++#define IS1_ECAD_VERSION "0.4.5-is1.32"
++#define IS1_ECAD_VENDOR "Solution.ONE GmbH"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// The source code: this version's tag in iS1 ECAD Editor's public repository
 +// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
-+#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.31"
++#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.32"
 +#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
 +// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
 +// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens

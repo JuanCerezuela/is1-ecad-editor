@@ -25,7 +25,7 @@ PCBJam, "KiCad 10.0.9"); KiCad's libraries are a separate pin (`ECAD_LIB_TAG`, 1
     libraries compiled into the wasm (ngspice: modified BSD and the others its `COPYING` lists;
     OpenCASCADE, Cairo, FreeType, HarfBuzz, Boost, ...), taken from their source archives; KiCad's own About dialog is unchanged; the editor's version
     badge links to an About/Legal page (`/is1-ecad/legal.html`) that says (as KiCad's About and
-    Copy Version Info do): *"iS1 ECAD Editor © 2026 iSolution. Modifications and browser
+    Copy Version Info do): *"iS1 ECAD Editor © 2026 Solution.ONE GmbH. Modifications and browser
     integration. Based on KiCad © KiCad developers and PCBJam © its authors. Free software under
     the GNU GPL v3 or later, with NO WARRANTY. Source code:
     https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>"* (from 0.4.5-is1.30: the

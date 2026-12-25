@@ -91,3 +91,18 @@ test("an older PDM without the company library: KiCad's libraries only", async (
   const noOfficial = withCompanyLibs(null, "/api/v1/ecad", fakeFetch({ [`GET ${B}`]: () => ({ json: list }) }).f);
   assert.deepEqual((await noOfficial.listLibs("footprint")).map((l) => l.id), ["co-fp-Company_P"]);
 });
+
+test("the company's 3D models: one footprint library carries their variable; a model by its path", async () => {
+  const { f, calls } = fakeFetch({
+    [`GET ${B}`]: () => ({ json: { libs: [...list.libs, { id: "co-fp-Company_Q", name: "Company_Q", kind: "footprint" }] } }),
+    [`GET ${B}/models/Sub%20A/P.3dshapes/a%2B1.step`]: () => ({ text: "ISO" }),
+  });
+  const s = withCompanyLibs(official, "/api/v1/ecad", f);
+  const libs = await s.listLibs("footprint");
+  assert.deepEqual(libs.filter((l) => l.paths).map((l) => [l.id, l.paths]), [["co-fp-Company_P", { pathVar: "IS1_COMPANY_DIR", modelsDir: "", docsDir: null }]]);
+  assert.equal((await s.listLibs("symbol")).some((l) => l.paths), false);
+  assert.equal(new TextDecoder().decode((await s.getItemBytes!("co-fp-Company_P", "model3d", "Sub A/P.3dshapes/a+1.step"))!), "ISO");
+  assert.equal(await s.getItemBytes!("co-fp-Company_P", "model3d", "none.step"), null);
+  assert.equal(await s.getItemBytes!("co-fp-Company_P", "doc", "x.pdf"), null);
+  assert.equal(calls.filter((c) => c.url.includes("/models/")).length, 2);
+});

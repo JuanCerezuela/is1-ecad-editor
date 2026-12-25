@@ -99,8 +99,8 @@ PCBJAM_REPO=https://github.com/JuanCerezuela/pcbjam.git
 PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10: its kicad is 10.0.7 + 168 PCBJam
 #   commits; patches/kicad/0000-kicad-10.0.9.patch moves it to KiCad 10.0.9 (below)
 PCBJAM_VERSION=0.4.5
-IS1_REVISION=34                                            # ours: bump with every change of the rebrand
-#   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink; 31: the agent gets no file contents, error reports say less, the engine-settled signal; 32: the maker is Solution.ONE GmbH; 33: high-speed design: impedance profiles, signal chains through connectors, copper roughness, agent tools; 34: the whole ERC/DRC report for the Verify dialog)
+IS1_REVISION=35                                            # ours: bump with every change of the rebrand
+#   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink; 31: the agent gets no file contents, error reports say less, the engine-settled signal; 32: the maker is Solution.ONE GmbH; 33: high-speed design: impedance profiles, signal chains through connectors, copper roughness, agent tools; 34: the whole ERC/DRC report for the Verify dialog; 35: the company library's 3D models in the 3D view and STEP export, web-only)
 # The submodule commits PCBJam's commit pins (its gitlinks): checked, never followed elsewhere.
 SUBMODULES=(
   "kicad f8ddacd657a389c9918168ca3f7a42b49672282d"                  # PCBJam/kicad-source-mirror, wasm-port (GPL-3.0+)
@@ -210,8 +210,8 @@ if [[ -z ${ECAD_SKIP_DISK_CHECK:-} ]] && { want fetch || want wasm || want libs;
 fi
 mkdir -p "$BUILD_DIR/cache"
 
-# One heavy build at a time on this machine: the lock iS1 MCAD's build takes too.
-if want wasm || want libs || want web; then
+# One heavy build at a time on this machine: the lock iS1 MCAD's build takes too (the web step alone is small).
+if want wasm || want libs; then
   exec 9>/tmp/is1-mcad-rust-build.lock
   flock 9
 fi

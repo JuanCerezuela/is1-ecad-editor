@@ -508,3 +508,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     ecad_erc called by iS1 PDM Web's Verify dialog with `full: true` (not in the schema the agent
     sees) return KiCad's whole report, cut only past 8 M characters and then marked trimmed
     (`check-report-fit.ts`, new); the agent's answers stay capped for its context.
+62. **The company library's 3D models** (2026-12-22; 0.4.5-is1.35, web part only). The first company
+    footprint library carries PCBJam's path variable `IS1_COMPANY_DIR` (`paths`, libs 0020), so the
+    3D view and the STEP export fetch a company footprint's model from the PDM when they need it
+    (`src/wasm/libs/is1-company-source.ts`).

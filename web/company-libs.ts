@@ -11,6 +11,11 @@
 // library), written by KiCad's symbol and footprint editors when the user may write the folder
 // (each save is a check-in in the PDM), read-only otherwise. Not cached in the browser: the vault
 // is the truth, and a library is small next to KiCad's.
+//
+// 3D models: a company footprint names its model `${IS1_COMPANY_DIR}/<Lib>.3dshapes/<file>`, the
+// path below the company folder. One footprint library carries PCBJam's path variable for it (libs
+// 0020: boot points IS1_COMPANY_DIR at a folder, the engine asks for `${…_DIR}/…` models), and the
+// model comes from …/company-libs/models/<path> when the 3D view or a STEP export needs it.
 
 import type { LibIndexResult } from "./lib-index-store";
 import type { LibInfo, LibItemInfo, LibsSource } from "./source";
@@ -23,6 +28,9 @@ interface CompanyLibDto {
   writable?: boolean;
   description?: string | null;
 }
+
+/** The path variable of the company's 3D models (server: partZip.ts COMPANY_MODELS_VAR); it must end in _DIR. */
+export const COMPANY_MODELS_VAR = "IS1_COMPANY_DIR";
 
 /** Whether a library id is the company's. */
 export const isCompanyLib = (id: string) => id.startsWith("co-");
@@ -95,7 +103,9 @@ export function withCompanyLibs(
   return {
     async listLibs(kind?: string): Promise<LibInfo[]> {
       const [own, co] = await Promise.all([official ? official.listLibs(kind) : Promise.resolve([]), companyLibs()]);
-      return [...own, ...co.filter((l) => !kind || l.kind === kind).map(toInfo)];
+      // The models are the folder's, not a library's: the first footprint library stands for them.
+      const models = co.find((l) => l.kind === "footprint");
+      return [...own, ...co.filter((l) => !kind || l.kind === kind).map((l) => (l === models ? { ...toInfo(l), paths: { pathVar: COMPANY_MODELS_VAR, modelsDir: "", docsDir: null } } : toInfo(l)))];
     },
     async listItems(libId: string): Promise<LibItemInfo[]> {
       if (!isCompanyLib(libId)) return official ? official.listItems(libId) : [];
@@ -152,8 +162,12 @@ export function withCompanyLibs(
       return writable.get(libId);
     },
     async getItemBytes(libId: string, kind: string, name: string): Promise<Uint8Array | null> {
-      if (isCompanyLib(libId) || !official?.getItemBytes) return null;
-      return official.getItemBytes(libId, kind, name);
+      if (isCompanyLib(libId)) {
+        if (kind !== "model3d") return null;
+        const r = await get(`${base}/models/${name.split("/").map(enc).join("/")}`);
+        return r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
+      }
+      return official?.getItemBytes ? official.getItemBytes(libId, kind, name) : null;
     },
     // The footprint index (Add Symbol's footprint filter): the official one with the company's
     // footprints added, under a version made of both (an unchanged one is answered "=").

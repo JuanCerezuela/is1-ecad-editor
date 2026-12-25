@@ -298,10 +298,13 @@ with who added it and when (its file's first version) and its last change. A par
 files dropped there (SnapMagic's "Download Symbol and Footprint", format KiCad) goes in in one step:
 the symbol into a symbol library, the footprint into a footprint library, the 3D model into
 `<Lib>.3dshapes/` next to it, the symbol's Footprint and the footprint's model set to point at them
-(`${IS1_COMPANY_MODELS}/<Lib>.3dshapes/<file>`). A new library (`SnapMagic` by default) needs write
-access to the company folder. The editor's 3D view doesn't resolve `${IS1_COMPANY_MODELS}` yet: the
-model is kept and counted as found by the library check, but the board shows no body for it until the
-editor maps the variable to the vault folder.
+(`${IS1_COMPANY_DIR}/<Lib>.3dshapes/<file>`). A new library (`SnapMagic` by default) needs write
+access to the company folder. The editor's 3D view and STEP export fetch such a model when they need
+it (is1.35, web part only): the first company footprint library carries PCBJam's path variable
+(`paths`, libs 0020), the engine hands every `${…_DIR}/…` model to the page, and the page reads it from
+`GET …/company-libs/models/<path below the company folder>`. Imports made before that wrote
+`${IS1_COMPANY_MODELS}`, which the engine ignores: the server renames it in the footprints it gives the
+editor; on a board that already has one, Tools › Update Footprints from Library brings the new name.
 The routes are in iS1 PDM Web's docs/api.md.
 
 **Agent tools.** `ecad_library search_library` searches KiCad's libraries and the company's
@@ -1301,6 +1304,21 @@ plugins in WebAssembly, ERC's cleanup changing the schematic (as the dialog does
 simulator shared with KiCad's Simulator window, and everything of the second patch: the project
 library tables when the project has none yet, labels written into a sheet other than the one on
 screen, the board copy `import_ses` routes, and the Specctra export's footprint flips outside a commit.
+
+## Describe a board (a sentence → plan → schematic → layout)
+
+`web/src/boardFlow/`, at `/projects/<id>/new-board`, then beside the editor (`…/ecad?path=…&flow=1`).
+The plan (`server/src/boardPlan.ts`) is made of circuit blocks (`circuit.ts`), by the user's agent
+(purpose `board-plan`: library search, pins, the proposal, answered by the page) or, without one, from the
+sentence's words. The schematic goes in with `ecad_schematic edit_items`, one undo step per block (big
+blocks: per 48 items, below the editor's confirmation at 50); every part's symbol, footprint and pin names
+are checked against the libraries first. The layout: `update_pcb`, placement in the page (`placement.ts`),
+ground areas, routing by is1-autoroute (`router/`, wasm in `boardRouter.worker.ts`, which the server serves
+with its own Content-Security-Policy), applied with `import_ses` as one undo step, then `fill_zones`. ERC
+and DRC are the editor's. Track widths come from the net's name (`widthOf`), not from the current it
+carries. Plan and step are kept in the browser (localStorage, per user and project), the design in the
+working copy. A new block: its parts in `circuit.ts`, its id in `boardPlan.ts`, texts in
+`i18n/locales/*/board.ts`, its symbols and footprints in `libraryFixture.json`.
 
 ## The source archive
 

@@ -16631,10 +16631,10 @@ index 858f0ec..86d2996 100644
            onStatus(`Error: ${String(e)}`);
 diff --git a/web/standalone/src/wasm/libs/is1-company-source.ts b/web/standalone/src/wasm/libs/is1-company-source.ts
 new file mode 100644
-index 0000000..3a5c2fd
+index 0000000..c107cc2
 --- /dev/null
 +++ b/web/standalone/src/wasm/libs/is1-company-source.ts
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,224 @@
 +// iS1 ECAD Editor: the company ECAD library next to KiCad's official libraries.
 +// Copied to web/standalone/src/wasm/libs/is1-company-source.ts by scripts/is1-ecad/rebrand.py,
 +// which wraps the official source with it in lib/config.ts:
@@ -16648,6 +16648,11 @@ index 0000000..3a5c2fd
 +// library), written by KiCad's symbol and footprint editors when the user may write the folder
 +// (each save is a check-in in the PDM), read-only otherwise. Not cached in the browser: the vault
 +// is the truth, and a library is small next to KiCad's.
++//
++// 3D models: a company footprint names its model `${IS1_COMPANY_DIR}/<Lib>.3dshapes/<file>`, the
++// path below the company folder. One footprint library carries PCBJam's path variable for it (libs
++// 0020: boot points IS1_COMPANY_DIR at a folder, the engine asks for `${…_DIR}/…` models), and the
++// model comes from …/company-libs/models/<path> when the 3D view or a STEP export needs it.
 +
 +import type { LibIndexResult } from "./lib-index-store";
 +import type { LibInfo, LibItemInfo, LibsSource } from "./source";
@@ -16660,6 +16665,9 @@ index 0000000..3a5c2fd
 +  writable?: boolean;
 +  description?: string | null;
 +}
++
++/** The path variable of the company's 3D models (server: partZip.ts COMPANY_MODELS_VAR); it must end in _DIR. */
++export const COMPANY_MODELS_VAR = "IS1_COMPANY_DIR";
 +
 +/** Whether a library id is the company's. */
 +export const isCompanyLib = (id: string) => id.startsWith("co-");
@@ -16732,7 +16740,9 @@ index 0000000..3a5c2fd
 +  return {
 +    async listLibs(kind?: string): Promise<LibInfo[]> {
 +      const [own, co] = await Promise.all([official ? official.listLibs(kind) : Promise.resolve([]), companyLibs()]);
-+      return [...own, ...co.filter((l) => !kind || l.kind === kind).map(toInfo)];
++      // The models are the folder's, not a library's: the first footprint library stands for them.
++      const models = co.find((l) => l.kind === "footprint");
++      return [...own, ...co.filter((l) => !kind || l.kind === kind).map((l) => (l === models ? { ...toInfo(l), paths: { pathVar: COMPANY_MODELS_VAR, modelsDir: "", docsDir: null } } : toInfo(l)))];
 +    },
 +    async listItems(libId: string): Promise<LibItemInfo[]> {
 +      if (!isCompanyLib(libId)) return official ? official.listItems(libId) : [];
@@ -16789,8 +16799,12 @@ index 0000000..3a5c2fd
 +      return writable.get(libId);
 +    },
 +    async getItemBytes(libId: string, kind: string, name: string): Promise<Uint8Array | null> {
-+      if (isCompanyLib(libId) || !official?.getItemBytes) return null;
-+      return official.getItemBytes(libId, kind, name);
++      if (isCompanyLib(libId)) {
++        if (kind !== "model3d") return null;
++        const r = await get(`${base}/models/${name.split("/").map(enc).join("/")}`);
++        return r.ok ? new Uint8Array(await r.arrayBuffer()) : null;
++      }
++      return official?.getItemBytes ? official.getItemBytes(libId, kind, name) : null;
 +    },
 +    // The footprint index (Add Symbol's footprint filter): the official one with the company's
 +    // footprints added, under a version made of both (an unchanged one is answered "=").
@@ -34446,7 +34460,7 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..4c6a3574
+index 00000000..6935e8d8
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,27 @@
@@ -34460,12 +34474,12 @@ index 00000000..4c6a3574
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.34"
++#define IS1_ECAD_VERSION "0.4.5-is1.35"
 +#define IS1_ECAD_VENDOR "Solution.ONE GmbH"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// The source code: this version's tag in iS1 ECAD Editor's public repository
 +// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
-+#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.34"
++#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.35"
 +#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
 +// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
 +// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens

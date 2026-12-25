@@ -4,9 +4,6 @@ Leaving the page "Violation Severity" of Schematic or Board Setup writes the pag
 TransferDataFromWindow). The page's idle handler then finds the settings different from what it had loaded, and asks. Yes and No both keep
 the change, so nothing is lost; the question is wrong. What the page writes itself now counts as loaded.
 
-Not applied by scripts/build-is1-ecad.sh, which takes patches/kicad: for the next build of the engine, to be moved there with the next number.
-Not compiled or tried yet.
-
 --- a/common/dialogs/panel_setup_severities.cpp
 +++ b/common/dialogs/panel_setup_severities.cpp
 @@ -288,5 +288,8 @@

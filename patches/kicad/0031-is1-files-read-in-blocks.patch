@@ -1,0 +1,248 @@
+iS1: lines are read in blocks, and a board's lines are counted without making them
+
+What it changes: PCB_IO_KICAD_SEXPR::LoadBoard read a file twice, a call for
+every byte: once to count its lines for the progress bar, once to parse it
+(0.70 s and 0.68 s for KiCad's 84.8 MB Jetson board; one profile, busy PC).
+FILE_LINE_READER now takes the file in blocks of 64 KB and searches the end of
+the line in them, and CountLines() counts the newlines.
+
+Why the result stays the same: ReadLine() returns the same bytes (CR, NUL and a
+last line without newline included), the same length and line number, and throws
+the same error at the same length of a line; CountLines() counts what ReadLine()
+would return, and throws as it would. Shown by
+scripts/is1-ecad/engine-tests/read-lines.test.ts: this patch's functions, built
+natively, against KiCad's loop.
+
+When it is KiCad's own way: a reader that was given an open FILE reads byte for
+byte as before, for its owner may read the file too. Counting is kept, for the
+parser reports its progress by it.
+
+Not compiled as part of KiCad yet.
+
+diff --git a/common/richio.cpp b/common/richio.cpp
+index bc58aa55..96e71576 100644
+--- a/common/richio.cpp
++++ b/common/richio.cpp
+@@ -27,6 +27,7 @@
+ #include <config.h> // HAVE_FGETC_NOLOCK
+ 
+ #include <kiplatform/io.h>
++#include <algorithm>
+ #include <core/ignore.h>
+ #include <richio.h>
+ #include <errno.h>
+@@ -157,7 +158,7 @@ void LINE_READER::expandCapacity( unsigned aNewsize )
+ 
+ FILE_LINE_READER::FILE_LINE_READER( const wxString& aFileName, unsigned aStartingLineNumber,
+                                     unsigned aMaxLineLength ):
+-    LINE_READER( aMaxLineLength ), m_iOwn( true )
++    LINE_READER( aMaxLineLength ), m_iOwn( true ), m_byBlock( true )
+ {
+     m_fp = KIPLATFORM::IO::SeqFOpen( aFileName, wxT( "rt" ) );
+ 
+@@ -177,7 +178,7 @@ FILE_LINE_READER::FILE_LINE_READER( FILE* aFile, const wxString& aFileName,
+                     bool doOwn,
+                     unsigned aStartingLineNumber,
+                     unsigned aMaxLineLength ) :
+-    LINE_READER( aMaxLineLength ), m_iOwn( doOwn ), m_fp( aFile )
++    LINE_READER( aMaxLineLength ), m_iOwn( doOwn ), m_fp( aFile ), m_byBlock( false )
+ {
+     m_source  = aFileName;
+     m_lineNum = aStartingLineNumber;
+@@ -196,6 +197,8 @@ long int FILE_LINE_READER::FileLength()
+     fseek( m_fp, 0, SEEK_END );
+     long int fileLength = ftell( m_fp );
+     rewind( m_fp );
++    m_blockPos = 0;
++    m_blockEnd = 0;
+ 
+     return fileLength;
+ }
+@@ -203,12 +206,126 @@ long int FILE_LINE_READER::FileLength()
+ 
+ long int FILE_LINE_READER::CurPos()
+ {
+-    return ftell( m_fp );
++    return ftell( m_fp ) - (long int) ( m_blockEnd - m_blockPos );
++}
++
++
++// iS1: the next block of the file; false at its end
++bool FILE_LINE_READER::nextBlock()
++{
++    if( !m_block )
++        m_block.reset( new char[BLOCK_SIZE] );
++
++    m_blockPos = 0;
++    m_blockEnd = fread( m_block.get(), 1, BLOCK_SIZE, m_fp );
++
++    return m_blockEnd > 0;
++}
++
++
++// iS1: ReadLine() with the end of the line searched in a block instead of a call for every byte.
++// Same line, same length and line number, same exception at the same length.
++char* FILE_LINE_READER::readLineByBlock()
++{
++    m_length = 0;
++
++    for( ;; )
++    {
++        if( m_length >= m_maxLineLength )
++            THROW_IO_ERROR( _( "Maximum line length exceeded" ) );
++
++        if( m_blockPos >= m_blockEnd && !nextBlock() )
++            break;
++
++        const char* start = m_block.get() + m_blockPos;
++        size_t      count = std::min<size_t>( m_blockEnd - m_blockPos, m_maxLineLength - m_length );
++        const char* newline = static_cast<const char*>( memchr( start, '\n', count ) );
++
++        if( newline )
++            count = newline - start + 1;
++
++        while( m_length + count > m_capacity )
++        {
++            unsigned before = m_capacity;
++
++            expandCapacity( m_capacity * 2 );
++
++            // Can't be: count never goes over the maximum
++            if( m_capacity == before )
++                THROW_IO_ERROR( _( "Maximum line length exceeded" ) );
++        }
++
++        memcpy( m_line + m_length, start, count );
++        m_length += count;
++        m_blockPos += count;
++
++        if( newline )
++            break;
++    }
++
++    m_line[ m_length ] = 0;
++
++    // Also without a line, as below
++    ++m_lineNum;
++
++    return m_length ? m_line : nullptr;
++}
++
++
++unsigned FILE_LINE_READER::CountLines()
++{
++    unsigned lines = 0;
++
++    Rewind();
++
++    if( !m_byBlock )
++    {
++        while( ReadLine() )
++            lines++;
++
++        Rewind();
++        return lines;
++    }
++
++    size_t length = 0;      // of the line that the last block left open
++
++    while( nextBlock() )
++    {
++        const char* pos = m_block.get();
++        const char* end = pos + m_blockEnd;
++
++        while( pos < end )
++        {
++            const char* newline = static_cast<const char*>( memchr( pos, '\n', end - pos ) );
++
++            length += ( newline ? newline + 1 : end ) - pos;
++
++            // As ReadLine(): a line may have the maximum length if it ends with it
++            if( length > m_maxLineLength || ( !newline && length == m_maxLineLength ) )
++                THROW_IO_ERROR( _( "Maximum line length exceeded" ) );
++
++            if( !newline )
++                break;
++
++            lines++;
++            length = 0;
++            pos = newline + 1;
++        }
++    }
++
++    if( length )
++        lines++;
++
++    Rewind();
++    return lines;
+ }
+ 
+ 
+ char* FILE_LINE_READER::ReadLine()
+ {
++    if( m_byBlock )
++        return readLineByBlock();
++
+     m_length = 0;
+ 
+     for( ;; )
+diff --git a/include/richio.h b/include/richio.h
+index da61512a..b7bc18c6 100644
+--- a/include/richio.h
++++ b/include/richio.h
+@@ -211,14 +211,38 @@ public:
+     {
+         rewind( m_fp );
+         m_lineNum = 0;
++        m_blockPos = 0;
++        m_blockEnd = 0;
+     }
+ 
++    /**
++     * iS1: how many lines ReadLine() would return from the start of the file, without making them.
++     *
++     * The reader is at the start of the file afterwards, as after Rewind().
++     *
++     * @throw IO_ERROR when a line is too long, as ReadLine() would.
++     */
++    unsigned CountLines();
++
+     long int FileLength();
+     long int CurPos();
+ 
+ protected:
+     bool    m_iOwn; ///< if I own the file, I'll promise to close it, else not.
+     FILE*   m_fp;   ///< I may own this file, but might not.
++
++private:
++    char* readLineByBlock();
++    bool  nextBlock();
++
++    /// iS1: the file is read in blocks, only if this reader opened it itself: nobody else then has
++    /// the FILE to read from it or to ask for its position.
++    static constexpr size_t BLOCK_SIZE = 64 * 1024;
++
++    bool                    m_byBlock;
++    std::unique_ptr<char[]> m_block;            ///< made with the first line
++    size_t                  m_blockPos = 0;     ///< the next byte to give
++    size_t                  m_blockEnd = 0;     ///< the bytes in the block
+ };
+ 
+ 
+diff --git a/pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.cpp b/pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.cpp
+index 3352eada..650cce7e 100644
+--- a/pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.cpp
++++ b/pcbnew/pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.cpp
+@@ -3150,10 +3150,8 @@ BOARD* PCB_IO_KICAD_SEXPR::LoadBoard( const wxString& aFileName, BOARD* aAppendT
+         if( !m_progressReporter->KeepRefreshing() )
+             THROW_IO_ERROR( _( "Open canceled by user." ) );
+ 
+-        while( reader.ReadLine() )
+-            lineCount++;
+-
+-        reader.Rewind();
++        // iS1: counted by its newlines, not by making every line of it once for nothing
++        lineCount = reader.CountLines();
+     }
+ 
+     BOARD* board = DoLoad( reader, aAppendToMe, aProperties, m_progressReporter, lineCount );

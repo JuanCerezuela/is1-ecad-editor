@@ -1,0 +1,442 @@
+iS1: PCBJam's unit tests say what this editor says
+
+41 tests failed since our first changes, and nobody looked at them any more: they
+expected PCBJam's name and pages, the fields of a symbol under PCBJam's name, and
+the simulator's workers without the step that fetches their files first. Nothing
+of what they test is changed. Now a failing test means a fault again.
+
+diff --git a/web/standalone/src/lib/brand-html.test.ts b/web/standalone/src/lib/brand-html.test.ts
+index 796a5d9..901297a 100644
+--- a/web/standalone/src/lib/brand-html.test.ts
++++ b/web/standalone/src/lib/brand-html.test.ts
+@@ -26,7 +26,7 @@ describe("brandHtml", () => {
+     expect(head).toContain('href="https://app.pcbjam.com/brand/favicon.svg"');
+     expect(head).toContain('href="https://app.pcbjam.com/brand/apple-touch-icon.png"');
+     expect(head).not.toMatch(/href="\/(favicon|apple-touch-icon)/);
+-    expect(head).toContain('content="https://app.pcbjam.com/brand/og-demo.png"');
++    expect(head).not.toMatch(/og:|twitter:/); // iS1: the editor is behind a sign-in, it has no link preview
+     expect(head).not.toContain("demo.pcbjam.com/og/");
+     const links = [...head.matchAll(/<link rel="stylesheet"[^>]*>/g)].map(([l]) => l);
+     expect(links.at(-1)).toBe('<link rel="stylesheet" href="https://app.pcbjam.com/brand/app.css" />');
+diff --git a/web/standalone/src/lib/page-head.test.ts b/web/standalone/src/lib/page-head.test.ts
+index 4096d6c..282b992 100644
+--- a/web/standalone/src/lib/page-head.test.ts
++++ b/web/standalone/src/lib/page-head.test.ts
+@@ -20,23 +20,23 @@ describe("pageHead", () => {
+   });
+ 
+   it("the neutral page names no host and no stage of the product", () => {
+-    expect(INDEX).toContain("<title>PCBJam</title>");
++    expect(INDEX).toContain("<title>iS1 ECAD Editor</title>");
+     expect(INDEX).not.toMatch(/rel="canonical"|og:url/);
+     expect(INDEX).not.toMatch(/alpha|demo<\/title>/i);
+   });
+ 
+-  it("sets the title in the tab and in both previews", () => {
++  // iS1: the page has no link preview (og:, twitter:), so there is none to set.
++  it("sets the title in the tab", () => {
+     const html = pageHead(INDEX, DEMO);
+     expect(html).toContain(`<title>${DEMO.title}</title>`);
+-    expect(html).toContain(`<meta property="og:title" content="${DEMO.title}" />`);
+-    expect(html).toContain(`<meta name="twitter:title" content="${DEMO.title}" />`);
++    expect(html).not.toMatch(/og:title|twitter:/);
+   });
+ 
+-  it("sets all three descriptions, escaped for an attribute", () => {
++  it("sets the description, escaped for an attribute", () => {
+     const html = pageHead(INDEX, DEMO);
+     const escaped = "KiCad in your browser, no account needed. &quot;Open&quot; &amp; edit.";
+-    expect(html.split(`content="${escaped}"`).length - 1).toBe(3);
+-    expect(html).not.toContain("PCBJam - KiCad in your browser.");
++    expect(html.split(`content="${escaped}"`).length - 1).toBe(1);
++    expect(html).not.toContain("KiCad in the browser, part of iS1 PDM.");
+   });
+ 
+   it("adds the page's address once, as canonical and og:url, inside the head", () => {
+@@ -50,19 +50,15 @@ describe("pageHead", () => {
+   // What editor.pcbjam.com serves: scripts/deploy/build-editor.mjs empties the
+   // three page values and passes the release brand. Spelled out, so a change to
+   // index.html that would alter the editor's head has to change this test too.
+-  it("the editor build gets the neutral head with the brand's image, and no address", () => {
++  it("the editor build gets the neutral head, and no address", () => {
+     const html = brandHtml(pageHead(INDEX, { title: "", description: "", url: "" }), "https://app.pcbjam.com/brand");
+     const head = html.slice(html.indexOf("<head>"), html.indexOf("</head>"));
+-    expect(head).toContain("<title>PCBJam</title>");
+-    expect(head).toContain('<meta property="og:title" content="PCBJam" />');
+-    expect(head).toContain('<meta name="twitter:title" content="PCBJam" />');
+-    expect(head.split('content="PCBJam - KiCad in your browser."').length - 1).toBe(3);
+-    expect(head).toContain('<meta property="og:image" content="https://app.pcbjam.com/brand/og-demo.png" />');
+-    expect(head).toContain('<meta name="twitter:image" content="https://app.pcbjam.com/brand/og-demo.png" />');
++    expect(head).toContain("<title>iS1 ECAD Editor</title>");
++    expect(head.split('content="iS1 ECAD Editor: KiCad in the browser, part of iS1 PDM."').length - 1).toBe(1);
+     expect(head).not.toMatch(/rel="canonical"|og:url|demo\.pcbjam\.com|alpha/i);
+   });
+ 
+-  it("keeps the social image for the brand step to move", () => {
+-    expect(pageHead(INDEX, DEMO)).toContain('content="https://demo.pcbjam.com/og/og-demo.png"');
++  it("names no host of PCBJam's by itself", () => {
++    expect(INDEX).not.toMatch(/pcbjam\.com/);
+   });
+ });
+diff --git a/web/standalone/src/libs/part-copy.test.ts b/web/standalone/src/libs/part-copy.test.ts
+index bfe7669..d91a83f 100644
+--- a/web/standalone/src/libs/part-copy.test.ts
++++ b/web/standalone/src/libs/part-copy.test.ts
+@@ -76,7 +76,7 @@ describe('libs 0031 part copy: banner notice', () => {
+     const bridge = createPartCopyBridge(deps);
+     await bridge.prime();
+     expect(bridge.notice('symbol', 'Device', 'R')).toEqual({
+-      message: 'Device is read-only for you (it belongs to KiCad).',
++      message: "Device is read-only for you (it is one of KiCad's libraries).",
+       button: 'Copy to "acme" library',
+     });
+     expect(bridge.notice('symbol', 'Theirs', 'X')?.message).toContain('belongs to another team');
+@@ -109,7 +109,7 @@ describe('pricing 0006 T3d part copy: inside a project', () => {
+     const { deps } = fakeDeps({ routes: projectTarget(false) });
+     const bridge = createPartCopyBridge(deps);
+     await bridge.prime();
+-    expect(bridge.notice('symbol', 'Device', 'R')).toEqual({ message: 'Device is read-only for you (it belongs to KiCad).' });
++    expect(bridge.notice('symbol', 'Device', 'R')).toEqual({ message: "Device is read-only for you (it is one of KiCad's libraries)." });
+   });
+ });
+ 
+diff --git a/web/standalone/src/remote-provider/protocol.test.ts b/web/standalone/src/remote-provider/protocol.test.ts
+index c782f5d..412fcd6 100644
+--- a/web/standalone/src/remote-provider/protocol.test.ts
++++ b/web/standalone/src/remote-provider/protocol.test.ts
+@@ -27,7 +27,7 @@ describe("handshake", () => {
+     expect(s.handshake).toBe("idle");
+     const hello = s.begin();
+     expect(hello).toMatchObject({ version: 1, session_id: "session-1", message_id: 1, command: "NEW_SESSION", status: "OK",
+-      parameters: { client_name: "PCBJam", client_version: "10.0.4", supported_versions: [1] } });
++      parameters: { client_name: "iS1 ECAD Editor", client_version: "10.0.4", supported_versions: [1] } });
+     expect(s.handshake).toBe("pending");
+     for (let i = 2; i <= PROVIDER_LIMITS.handshakeAttempts; i++) expect(s.retry()).toMatchObject({ message_id: i, command: "NEW_SESSION" });
+     expect(s.retry()).toBeNull();
+@@ -40,7 +40,7 @@ describe("handshake", () => {
+     expect(again.retry()).toBeNull();
+     // A NEW_SESSION request from the page (not a reply) is answered.
+     const asked = page(again)("NEW_SESSION");
+-    expect(asked.outbound[0]).toMatchObject({ command: "NEW_SESSION", status: "OK", parameters: { client_name: "PCBJam" } });
++    expect(asked.outbound[0]).toMatchObject({ command: "NEW_SESSION", status: "OK", parameters: { client_name: "iS1 ECAD Editor" } });
+     expect(asked.ready).toBe(false);
+   });
+ });
+@@ -258,7 +258,7 @@ describe("sign-in (auth.type oauth2)", () => {
+       for (const command of ["DL_SYMBOL", "DL_COMPONENT", "PLACE_COMPONENT"]) {
+         const handled = send({}, activity, command, { data: "%%%" });
+         expect(handled.effect).toBeUndefined();
+-        expect(handled.outbound[0]).toMatchObject({ status: "ERROR", error_code: "IMPORT_FAILED", error_message: "PCBJam is signing you in. Try again when it has finished." });
++        expect(handled.outbound[0]).toMatchObject({ status: "ERROR", error_code: "IMPORT_FAILED", error_message: "iS1 ECAD Editor is signing you in. Try again when it has finished." });
+       }
+     // Everything else still answers.
+     expect(send({}, "pending", "CAPABILITIES").outbound[0]).toMatchObject({ status: "OK" });
+diff --git a/web/standalone/src/wasm/chip-firmware.test.ts b/web/standalone/src/wasm/chip-firmware.test.ts
+index 1bd0d95..f479ad9 100644
+--- a/web/standalone/src/wasm/chip-firmware.test.ts
++++ b/web/standalone/src/wasm/chip-firmware.test.ts
+@@ -34,7 +34,7 @@ const SHEET = `(kicad_sch (version 20250114) (generator "eeschema") (generator_v
+   (lib_symbols)
+   (wire (pts (xy 10 10) (xy 20 10)) (stroke (width 0) (type default)) (uuid "${WIRE}"))
+   ${symbol(U1, "U1")}
+-  ${symbol(U2, "U2", `\n  (property "PCBJam.SimSettings" "speed=2 firmware=old.bin" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27))))`)}
++  ${symbol(U2, "U2", `\n  (property "iS1 ECAD Editor.SimSettings" "speed=2 firmware=old.bin" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27))))`)}
+   (sheet_instances (path "/" (page "1")))
+ )`;
+ const sheetDoc = (): Y.Doc => {
+@@ -161,9 +161,9 @@ describe("firmwareProblem", () => {
+ 
+ describe("withFirmware", () => {
+   it("sets the firmware in the settings field and keeps the other settings", () => {
+-    const before = symbol(U2, "U2", `\n  (property "PCBJam.SimSettings" "speed=2 firmware=old.bin" (at 1 2 0) (hide yes))`);
++    const before = symbol(U2, "U2", `\n  (property "iS1 ECAD Editor.SimSettings" "speed=2 firmware=old.bin" (at 1 2 0) (hide yes))`);
+     const after = withFirmware(before, "blink.bin");
+-    expect(field(after, "PCBJam.SimSettings")).toBe("speed=2 firmware=blink.bin");
++    expect(field(after, "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=blink.bin");
+     // nothing else of the symbol changed
+     expect(after.replace("firmware=blink.bin", "firmware=old.bin")).toBe(withFirmware(before, "old.bin"));
+     expect(parseSexpr(after)).toHaveLength(1);
+@@ -171,17 +171,17 @@ describe("withFirmware", () => {
+ 
+   it("adds the field to a symbol that has none, after its fields and not drawn", () => {
+     const after = withFirmware(symbol(U1, "U1"), "blink.bin");
+-    expect(field(after, "PCBJam.SimSettings")).toBe("firmware=blink.bin");
++    expect(field(after, "iS1 ECAD Editor.SimSettings")).toBe("firmware=blink.bin");
+     // placed like the symbol's hidden field, right after the last field
+-    expect(after).toContain(`(property "PCBJam.SimSettings" "firmware=blink.bin" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27)))) (pin "1"`);
++    expect(after).toContain(`(property "iS1 ECAD Editor.SimSettings" "firmware=blink.bin" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27)))) (pin "1"`);
+     expect(field(after, "Reference")).toBe("U1");
+   });
+ 
+   it("hides the new field when the symbol draws all of its own, and takes no number from them", () => {
+     const shown = `(symbol (lib_id "X:Y") (at 1 2 0) (uuid "${U1}") (property "Reference" "U1" (id 0) (at 1 2 0)) (property "Value" "Y" (id 1) (at 3 4 0)))`;
+-    expect(withFirmware(shown, "a.bin")).toContain(`(property "PCBJam.SimSettings" "firmware=a.bin" (at 3 4 0) (hide yes)))`);
++    expect(withFirmware(shown, "a.bin")).toContain(`(property "iS1 ECAD Editor.SimSettings" "firmware=a.bin" (at 3 4 0) (hide yes)))`);
+     const old = `(symbol (lib_id "X:Y") (uuid "${U1}") (property "Reference" "U1" (id 0) (at 1 2 0) (effects (font (size 1 1)) hide)))`;
+-    expect(withFirmware(old, "a.bin")).toContain(`(property "PCBJam.SimSettings" "firmware=a.bin" (at 1 2 0) (effects (font (size 1 1)) hide)))`);
++    expect(withFirmware(old, "a.bin")).toContain(`(property "iS1 ECAD Editor.SimSettings" "firmware=a.bin" (at 1 2 0) (effects (font (size 1 1)) hide)))`);
+   });
+ 
+   it("keeps a field text with a quote or a backslash in it whole", () => {
+@@ -202,7 +202,7 @@ describe("symbolText", () => {
+     expect(text.startsWith("(symbol ")).toBe(true);
+     expect(text).toContain(`(uuid "${U1}")`);
+     expect(field(text, "Reference")).toBe("U1");
+-    expect(field(symbolText(doc, U2)!, "PCBJam.SimSettings")).toBe("speed=2 firmware=old.bin");
++    expect(field(symbolText(doc, U2)!, "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=old.bin");
+     expect(symbolText(doc, WIRE)).toBeNull();
+     expect(symbolText(doc, "44444444-4444-4444-8444-444444444444")).toBeNull();
+     expect(symbolText(new Y.Doc(), U1)).toBeNull();
+@@ -230,13 +230,13 @@ describe("giveFirmware", () => {
+     expect(request.remove).toEqual([]);
+     expect(request.upsert).toHaveLength(1);
+     expect(request.upsert[0]!.sexpr).toContain(`(uuid "${U1}")`);
+-    expect(field(request.upsert[0]!.sexpr, "PCBJam.SimSettings")).toBe("firmware=blink.bin");
++    expect(field(request.upsert[0]!.sexpr, "iS1 ECAD Editor.SimSettings")).toBe("firmware=blink.bin");
+   });
+ 
+   it("keeps the chip's other settings", async () => {
+     const { edit, options } = setup({ chip: { uuid: U2, ref: "U2", name: "old.bin" } });
+     await giveFirmware(options);
+-    expect(field(edit.mock.calls[0]![0].upsert[0]!.sexpr, "PCBJam.SimSettings")).toBe("speed=2 firmware=blink.bin");
++    expect(field(edit.mock.calls[0]![0].upsert[0]!.sexpr, "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=blink.bin");
+   });
+ 
+   it("replaces the file and leaves the schematic alone when the chip already asks for that name", async () => {
+@@ -286,7 +286,7 @@ describe("giveFirmware", () => {
+     expect([...save.mock.calls[0]![1]]).toEqual([...SKETCH]);
+     const request = edit.mock.calls[0]![0];
+     expect(request.label).toBe("Firmware of A1");
+-    expect(field(request.upsert[0]!.sexpr, "PCBJam.SimSettings")).toBe("firmware=Blink.ino.hex");
++    expect(field(request.upsert[0]!.sexpr, "iS1 ECAD Editor.SimSettings")).toBe("firmware=Blink.ino.hex");
+ 
+     // an ESP32's image is not a sketch, and words under a sketch's name are none either
+     for (const [picked, said] of [
+@@ -380,7 +380,7 @@ describe("chipFirmwares", () => {
+   it("lists the chips with the file each asks for", async () => {
+     const chips = await chipFirmwares({
+       library,
+-      symbols: [sym(U1, "U1"), sym(U2, "U2", { "PCBJam.SimSettings": "firmware=blink.bin" }), sym(WIRE, "D1"), sym("x", "R1")],
++      symbols: [sym(U1, "U1"), sym(U2, "U2", { "iS1 ECAD Editor.SimSettings": "firmware=blink.bin" }), sym(WIRE, "D1"), sym("x", "R1")],
+       matches: [matched(U1, "U1", "chip"), matched(U2, "U2", "chip"), matched(WIRE, "D1", "led"), { status: "none", uuid: "x", ref: "R1" } as unknown as Match],
+     });
+     expect([...chips.values()]).toEqual([
+@@ -411,7 +411,7 @@ describe("a chip without a board: its clock on its line, and a setting written o
+       : { ref: s.ref, uuid: s.uuid, sheet: "/", libId: s.libId, value: s.value, status: "none", rule: 5 })) as Match[],
+     symbols: symbols as unknown as Parameters<typeof chipFirmwares>[0]["symbols"],
+   });
+-  const chip = (settings?: string) => sym("U1", "MCU:Chip", "Chip", ["+5V", "GND", "/X1", "/X2"], settings ? { "PCBJam.SimSettings": settings } : {});
++  const chip = (settings?: string) => sym("U1", "MCU:Chip", "Chip", ["+5V", "GND", "/X1", "/X2"], settings ? { "iS1 ECAD Editor.SimSettings": settings } : {});
+   const crystal = sym("Y1", "Device:Crystal", "16MHz", ["/X1", "/X2"]);
+ 
+   it("says the clock a chip will run at: its crystal's, its own, or its setting's", async () => {
+@@ -430,9 +430,9 @@ describe("a chip without a board: its clock on its line, and a setting written o
+   it("writes a setting into the settings field, keeps the others, and takes the part's own value off the symbol", () => {
+     const doc = sheetDoc();
+     const text = symbolText(doc, U2)!;
+-    expect(field(withSetting(text, "clock", "16MHz"), "PCBJam.SimSettings")).toBe("speed=2 firmware=old.bin clock=16MHz");
+-    expect(field(withSetting(withSetting(text, "clock", "16MHz"), "clock", null), "PCBJam.SimSettings")).toBe("speed=2 firmware=old.bin");
+-    expect(field(withSetting(symbolText(doc, U1)!, "clock", "8MHz"), "PCBJam.SimSettings")).toBe("clock=8MHz");
++    expect(field(withSetting(text, "clock", "16MHz"), "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=old.bin clock=16MHz");
++    expect(field(withSetting(withSetting(text, "clock", "16MHz"), "clock", null), "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=old.bin");
++    expect(field(withSetting(symbolText(doc, U1)!, "clock", "8MHz"), "iS1 ECAD Editor.SimSettings")).toBe("clock=8MHz");
+   });
+ 
+   it("giveSetting changes the chip as one edit, and refuses what the setting does not take", async () => {
+@@ -442,10 +442,10 @@ describe("a chip without a board: its clock on its line, and a setting written o
+     await give("16MHz");
+     expect(edits).toHaveLength(1);
+     expect(edits[0]!.label).toBe("Clock of U2");
+-    expect(field(edits[0]!.upsert[0]!.sexpr, "PCBJam.SimSettings")).toBe("speed=2 firmware=old.bin clock=16MHz");
++    expect(field(edits[0]!.upsert[0]!.sexpr, "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=old.bin clock=16MHz");
+     // the part's own value is not written
+     await give("auto");
+-    expect(field(edits[1]!.upsert[0]!.sexpr, "PCBJam.SimSettings")).toBe("speed=2 firmware=old.bin");
++    expect(field(edits[1]!.upsert[0]!.sexpr, "iS1 ECAD Editor.SimSettings")).toBe("speed=2 firmware=old.bin");
+     await expect(give("fast")).rejects.toThrow('"fast" is not a value the setting "Clock" of U2 takes');
+     await expect(give("16MHz", null)).rejects.toThrow("This session cannot change the schematic from the list: U2 keeps its clock");
+     await expect(give("16MHz", sheetDoc(), "99999999-9999-4999-8999-999999999999")).rejects.toThrow("U2 is not on the sheet that is shown. Open its sheet, then set its clock");
+diff --git a/web/standalone/src/wasm/live-session.test.ts b/web/standalone/src/wasm/live-session.test.ts
+index 7ba688d..cb3a5f0 100644
+--- a/web/standalone/src/wasm/live-session.test.ts
++++ b/web/standalone/src/wasm/live-session.test.ts
+@@ -745,7 +745,7 @@ describe("where the power of a run comes from", () => {
+     expect(powerNote({ ...none, sockets: [{ ...jack, volts: "5", assumed: false, fromWire: true }] })).toBe("J1 (barrel jack) feeds the board with 5 V on the centre pin, as the name of its wire says.");
+     // one that gives power out, or that somebody unplugged: no source, and how to make it one
+     expect(powerNote({ ...none, sockets: [{ ...usb, ref: "J3", feeds: false }] }))
+-      .toBe("J3 (USB socket) gives no power: it does not count as plugged in (plugged=yes in the symbol's field PCBJam.SimSettings changes that).");
++      .toBe("J3 (USB socket) gives no power: it does not count as plugged in (plugged=yes in the symbol's field iS1 ECAD Editor.SimSettings changes that).");
+     // the sockets come first, then what the names and the regulators say; more than three are counted
+     expect(powerNote({ ...none, byName: [{ net: "+5V", volts: 5 }], sockets: [jack, usb, { ...usb, ref: "J3" }, { ...usb, ref: "J4" }, { ...usb, ref: "J5" }] })).toBe(
+       "J1 (barrel jack) feeds the board with 9 V on the centre pin; its value does not say a voltage. J2 (USB socket) feeds the board with 5 V. "
+diff --git a/web/standalone/src/wasm/ngspice-service.test.ts b/web/standalone/src/wasm/ngspice-service.test.ts
+index 66de656..61d128c 100644
+--- a/web/standalone/src/wasm/ngspice-service.test.ts
++++ b/web/standalone/src/wasm/ngspice-service.test.ts
+@@ -1,5 +1,6 @@
+ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ 
++vi.mock("@/lib/is1-fetch-retry", () => ({ warmEditorFiles: vi.fn(async () => undefined) })); // iS1: glue and wasm fetched first; not here
+ vi.mock("./ngspice-worker.js?raw", () => ({ default: "// fake ngspice worker" }));
+ vi.mock("./wasm-assets", () => ({
+   resolveWasmBase: vi.fn(async () => "/wasm"),
+diff --git a/web/standalone/src/wasm/occ-service.test.ts b/web/standalone/src/wasm/occ-service.test.ts
+index dd0aa3c..9163548 100644
+--- a/web/standalone/src/wasm/occ-service.test.ts
++++ b/web/standalone/src/wasm/occ-service.test.ts
+@@ -4,6 +4,7 @@ vi.mock("@/lib/download", () => ({ downloadBytes: vi.fn() }));
+ vi.mock("./libs/models-bridge", () => ({
+   collectBoardModelFiles: vi.fn(async () => []),
+ }));
++vi.mock("@/lib/is1-fetch-retry", () => ({ warmEditorFiles: vi.fn(async () => undefined) })); // iS1: glue and wasm fetched first; not here
+ vi.mock("./occ-worker.js?raw", () => ({ default: "// fake OCC worker" }));
+ vi.mock("./wasm-assets", () => ({
+   resolveWasmBase: vi.fn(async () => "/wasm"),
+diff --git a/web/standalone/src/wasm/sim-parts.test.ts b/web/standalone/src/wasm/sim-parts.test.ts
+index c3fc1db..f1220a7 100644
+--- a/web/standalone/src/wasm/sim-parts.test.ts
++++ b/web/standalone/src/wasm/sim-parts.test.ts
+@@ -134,7 +134,7 @@ describe("the parts of the open schematic", () => {
+     expect(got.kicadModelsKnown).toBe(false);
+   });
+ 
+-  it("passes on a pick and KiCad's own models", async () => {
++  it("passes on a pick and the editor's built-in models", async () => {
+     const { fetchImpl } = cdn(published());
+     const got = await simPartsReader(BASE, { fetch: fetchImpl }).read(editor(), {
+       overrides: { "uuid-K1": "push-button", "uuid-SW1": "off" },
+@@ -193,7 +193,7 @@ describe("the parts of the open schematic", () => {
+       ["R9", "excluded", "", "excluded"],
+     ]);
+     expect(new Set(rows.map((r) => r.key)).size).toBe(rows.length);
+-    expect(rows[3]?.note).toBe("The library has no part for this symbol. KiCad's own model is used when the symbol has one.");
++    expect(rows[3]?.note).toBe("The library has no part for this symbol. The editor's built-in model is used when the symbol has one.");
+   });
+ 
+   it("says which wires a part's thermal pins are on, for the parts that have such pins", async () => {
+@@ -211,13 +211,13 @@ describe("the parts of the open schematic", () => {
+       symbols: [
+         sym("C1", "Device:C", "5", { "1": { name: "", node: "/BOX" }, "2": { name: "", node: "GND" } }),
+         sym("R9", "Device:R", "4", { "1": { name: "", node: "/OUTSIDE" }, "2": { name: "", node: "/BOX" } }),
+-        sym("R5", "Device:Heater", "12V 5W", two, { fields: { Value: "12V 5W", "PCBJam.SimThermal": " box " } }),
++        sym("R5", "Device:Heater", "12V 5W", two, { fields: { Value: "12V 5W", "iS1 ECAD Editor.SimThermal": " box " } }),
+         sym("R6", "Device:Heater", "Heater", two),
+-        sym("R7", "Device:Heater", "Heater", two, { fields: { Value: "Heater", "PCBJam.SimThermal": "OVEN" } }),
+-        sym("M1", "Motor:Fan", "12V", two, { fields: { Value: "12V", "PCBJam.SimThermal": "BOX OUTSIDE" } }),
+-        sym("M2", "Motor:Fan", "12V", two, { fields: { Value: "12V", "PCBJam.SimThermal": "BOX" } }),
++        sym("R7", "Device:Heater", "Heater", two, { fields: { Value: "Heater", "iS1 ECAD Editor.SimThermal": "OVEN" } }),
++        sym("M1", "Motor:Fan", "12V", two, { fields: { Value: "12V", "iS1 ECAD Editor.SimThermal": "BOX OUTSIDE" } }),
++        sym("M2", "Motor:Fan", "12V", two, { fields: { Value: "12V", "iS1 ECAD Editor.SimThermal": "BOX" } }),
+         // a part without a thermal pin has no line for one, whatever its symbol says
+-        sym("D1", "Device:LED", "red", { "1": { name: "K", node: "GND" }, "2": { name: "A", node: "/LED" } }, { fields: { Value: "red", "PCBJam.SimThermal": "BOX" } }),
++        sym("D1", "Device:LED", "red", { "1": { name: "K", node: "GND" }, "2": { name: "A", node: "/LED" } }, { fields: { Value: "red", "iS1 ECAD Editor.SimThermal": "BOX" } }),
+       ],
+     };
+     const rows = simPartRows(await simPartsReader(BASE, { fetch: fetchImpl }).read(editor(drawn)));
+@@ -240,7 +240,7 @@ describe("the parts of the open schematic", () => {
+       symbols: [
+         ...SCHEMATIC.symbols,
+         sym("R10", "Device:R", "10k", { "1": { name: "" }, "2": { name: "" } }),
+-        sym("R2", "Device:R", "1k", { "1": { name: "" }, "2": { name: "" } }, { fields: { Value: "1k", "PCBJam.SimPart": "led" } }),
++        sym("R2", "Device:R", "1k", { "1": { name: "" }, "2": { name: "" } }, { fields: { Value: "1k", "iS1 ECAD Editor.SimPart": "led" } }),
+         sym("Q1", "Device:Q_NPN", "BC547", { "1": { name: "" } }, { fields: { Value: "BC547", "Sim.Library": "bc547.lib" } }),
+         sym("U7", "My:Chip", "X", { "1": { name: "" } }),
+       ],
+@@ -255,8 +255,8 @@ describe("the parts of the open schematic", () => {
+       ["R2", "cannot be used"],
+       ["SW1", "switched off"],
+       ["Q1", "own SPICE model"],
+-      ["R1", "KiCad's model"],
+-      ["R10", "KiCad's model"],
++      ["R1", "built-in model"],
++      ["R10", "built-in model"],
+       ["U7", "not simulated"],
+       ["R9", "excluded"],
+     ]);
+@@ -279,7 +279,7 @@ describe("the parts of the open schematic", () => {
+       ["D1", "live"],
+       ["K1", "suggestion"],
+       ["SW1", "live"],
+-      ["R1", "KiCad's model"],
++      ["R1", "built-in model"],
+       ["R9", "excluded"],
+     ]);
+   });
+@@ -300,19 +300,19 @@ describe("the parts of the open schematic", () => {
+     expect([...got.valuesRead.keys()]).toEqual(["C3", "R20"]);
+     const rows = simPartRows(got);
+     expect(rows.find((r) => r.ref === "C3")).toMatchObject({
+-      state: "kicad", value: "22uF/25V", label: "KiCad's model, as 22uF",
+-      note: "Runs with KiCad's own model, as 22uF. Its Value says a rating too (25V), which is no part of the circuit.",
++      state: "kicad", value: "22uF/25V", label: "built-in model, as 22uF",
++      note: "Runs with the editor's built-in model, as 22uF. Its Value says a rating too (25V), which is no part of the circuit.",
+     });
+     expect(rows.find((r) => r.ref === "R20")).toMatchObject({
+-      state: "kicad", label: "KiCad's model, as 10k",
+-      note: "Runs with KiCad's own model, as 10k. Its Value says ratings too (1%, 0603), which are no part of the circuit.",
++      state: "kicad", label: "built-in model, as 10k",
++      note: "Runs with the editor's built-in model, as 10k. Its Value says ratings too (1%, 0603), which are no part of the circuit.",
+     });
+     expect(rows.find((r) => r.ref === "R21")).toMatchObject({
+       state: "none", label: "no value", reason: "no-value",
+       note: 'R21: its Value "10k/22k" is not read as one value. Type the value alone (10k) and it runs.',
+     });
+     // a plain value says nothing more
+-    expect(rows.find((r) => r.ref === "R1")).toMatchObject({ label: "KiCad's model", note: "Runs with KiCad's own model." });
++    expect(rows.find((r) => r.ref === "R1")).toMatchObject({ label: "built-in model", note: "Runs with the editor's built-in model." });
+   });
+ 
+   it("says a symbol is not simulated when neither the library nor KiCad has a model", async () => {
+@@ -338,7 +338,7 @@ describe("the parts of the open schematic", () => {
+       sym("H1", "Mechanical:MountingHole_Pad", "MountingHole_Pad", { "1": { name: "1", node: "GND" } }),
+       sym("J1", "Connector_Generic:Conn_01x02", "Conn_01x02", two("/A", "GND")),
+       sym("U7", "My:Chip", "X", { "1": { name: "" } }),
+-      sym("R5", "Device:R", "1k", two("/A", "GND"), { fields: { Value: "1k", "PCBJam.SimPart": "off" } }),
++      sym("R5", "Device:R", "1k", two("/A", "GND"), { fields: { Value: "1k", "iS1 ECAD Editor.SimPart": "off" } }),
+     ];
+     const symbols = { symbols: [...SCHEMATIC.symbols, ...more] };
+     const netlist = {
+@@ -358,7 +358,7 @@ describe("the parts of the open schematic", () => {
+     const row = (ref: string) => rows.find((r) => r.ref === ref);
+     expect(row("R2")).toMatchObject({ state: "none", label: "no value", reason: "no-value", note: "R2 has no value. Type one (10k) and it runs." });
+     expect(row("H1")).toMatchObject({ state: "none", label: "nothing to simulate", reason: "nothing" });
+-    expect(row("R5")).toMatchObject({ state: "off", label: "switched off", reason: "off", note: "R5 is switched off on its symbol (PCBJam.SimPart: off). KiCad's own model runs in its place." });
++    expect(row("R5")).toMatchObject({ state: "off", label: "switched off", reason: "off", note: "R5 is switched off on its symbol (iS1 ECAD Editor.SimPart: off). KiCad's own model runs in its place." });
+     expect(row("R9")).toMatchObject({ state: "excluded", label: "excluded", reason: "off" });
+     // a suggestion keeps its own row: the user decides there
+     expect(row("K1")).toMatchObject({ state: "suggested", label: "suggestion", reason: "no-part" });
+diff --git a/web/standalone/src/wasm/sim-thermal.test.ts b/web/standalone/src/wasm/sim-thermal.test.ts
+index ce11116..f0dff19 100644
+--- a/web/standalone/src/wasm/sim-thermal.test.ts
++++ b/web/standalone/src/wasm/sim-thermal.test.ts
+@@ -19,7 +19,7 @@ const SHEET = `(kicad_sch (version 20250114) (generator "eeschema") (generator_v
+   (uuid "9a9a9a9a-9a9a-49a9-89a9-9a9a9a9a9a9a") (paper "A4")
+   (lib_symbols)
+   ${symbol(TH1, "TH1")}
+-  ${symbol(M1, "M1", `\n  (property "PCBJam.SimThermal" "ATTIC ROOF" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27))))`)}
++  ${symbol(M1, "M1", `\n  (property "iS1 ECAD Editor.SimThermal" "ATTIC ROOF" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27))))`)}
+   (sheet_instances (path "/" (page "1")))
+ )`;
+ const sheetDoc = (): Y.Doc => {
+@@ -56,9 +56,9 @@ describe("the line of a part's thermal pins", () => {
+ 
+ describe("withSymbolField", () => {
+   it("changes a field the symbol has, and gives a symbol without it one that is not drawn", () => {
+-    expect(field(withSymbolField(symbol(M1, "M1", `\n  (property "PCBJam.SimThermal" "ATTIC" (at 1 2 0) (hide yes))`), "PCBJam.SimThermal", (old) => `${old}-2`), "PCBJam.SimThermal")).toBe("ATTIC-2");
+-    const made = withSymbolField(symbol(TH1, "TH1"), "PCBJam.SimThermal", (old) => `BOX${old}`);
+-    expect(made).toContain(`(property "PCBJam.SimThermal" "BOX" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27)))) (pin "1"`);
++    expect(field(withSymbolField(symbol(M1, "M1", `\n  (property "iS1 ECAD Editor.SimThermal" "ATTIC" (at 1 2 0) (hide yes))`), "iS1 ECAD Editor.SimThermal", (old) => `${old}-2`), "iS1 ECAD Editor.SimThermal")).toBe("ATTIC-2");
++    const made = withSymbolField(symbol(TH1, "TH1"), "iS1 ECAD Editor.SimThermal", (old) => `BOX${old}`);
++    expect(made).toContain(`(property "iS1 ECAD Editor.SimThermal" "BOX" (at 81.28 63.5 0) (hide yes) (effects (font (size 1.27 1.27)))) (pin "1"`);
+     expect(field(made, "Value")).toBe("10k");
+   });
+ });
+@@ -70,7 +70,7 @@ describe("joining a part's thermal pins to wires", () => {
+   };
+   const written = (edit: ReturnType<typeof setup>["edit"]): { label: string; value: string | undefined } => {
+     const request = edit.mock.calls[0]![0];
+-    return { label: request.label ?? "", value: field(request.upsert[0]!.sexpr, "PCBJam.SimThermal") };
++    return { label: request.label ?? "", value: field(request.upsert[0]!.sexpr, "iS1 ECAD Editor.SimThermal") };
+   };
+ 
+   it("writes the names onto the symbol as one edit", async () => {

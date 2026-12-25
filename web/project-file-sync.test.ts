@@ -2,7 +2,7 @@
 //   node --test --import tsx scripts/is1-ecad/web/project-file-sync.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isSyncedProjectFile, wrapFsForProjectSync, type SyncFs } from "./project-file-sync";
+import { isSyncedProjectFile, withoutTelling, wrapFsForProjectSync, type SyncFs } from "./project-file-sync";
 
 const P = "/home/kicad/documents/kicad/10.0/projects/2-fc575e5e9e0c";
 
@@ -64,4 +64,32 @@ test("a file gone before the report (renamed away) is not reported", () => {
   fs.rename(`${P}/x.kicad_mod`, `${P}/y.txt`);
   later.splice(0).forEach((fn) => fn());
   assert.deepEqual(got, []);
+});
+
+test("what KiCad deletes in a library is told: a footprint, a renamed one's old name, a design block's folder; not one written anew, a table, or what the page takes out", () => {
+  const { fs, files } = fakeFs();
+  const all = fs as SyncFs & { unlink(p: string): void };
+  all.unlink = (p) => void files.delete(p);
+  const gone: string[] = [], written: string[] = [];
+  const later: (() => void)[] = [];
+  wrapFsForProjectSync(fs, (p) => written.push(p), (fn) => later.push(fn), (p) => gone.push(p));
+  const go = () => later.splice(0).forEach((fn) => fn());
+  const old = `${P}/My.pretty/R_0603.kicad_mod`, now = `${P}/My.pretty/R_0603_new.kicad_mod`;
+  files.add(old); files.add(`${now}.tmp`);
+  fs.rename(`${now}.tmp`, now); all.unlink(old); go();
+  assert.deepEqual([written, gone], [[now], [old]]);
+  const block = ["kicad_sch", "kicad_pcb", "json"].map((x) => `${P}/B.kicad_blocks/Psu.kicad_block/Psu.${x}`);
+  for (const f of block) files.add(f), fs.close(fs.open(f, 577));
+  go();
+  assert.deepEqual(written.slice(1), block);
+  for (const f of block) all.unlink(f), all.unlink(f);
+  go();
+  assert.deepEqual(gone.slice(1), block);
+  // Deleted to be written anew; moved away; not a library's; the page's own.
+  files.add(now); all.unlink(now); files.add(now);
+  for (const f of [`${P}/fp-lib-table`, `${P}/board.kicad_dru`, `${P}/top.kicad_sch`, "/usr/share/kicad/footprints/R.pretty/R.kicad_mod"]) all.unlink(f);
+  withoutTelling(fs, () => all.unlink(`${P}/My.pretty/peer.kicad_mod`));
+  fs.rename(`${P}/iS1.kicad_sym`, `${P}/iS2.kicad_sym`);
+  go();
+  assert.deepEqual(gone.slice(4), [`${P}/iS1.kicad_sym`]);
 });

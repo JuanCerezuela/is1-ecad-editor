@@ -1,0 +1,161 @@
+diff --git a/web/standalone/src/lib/api.ts b/web/standalone/src/lib/api.ts
+index 288d26b..ad6d7a1 100644
+--- a/web/standalone/src/lib/api.ts
++++ b/web/standalone/src/lib/api.ts
+@@ -213,6 +213,11 @@ export function rememberFileBaseRevision(
+   projectSource().rememberBaseRevision?.(slug, relPath, revision);
+ }
+ 
++/** iS1: a file KiCad has deleted (is1-project-file-gone.ts). A source that keeps nothing: done. */
++export async function deleteProjectFile(slug: string, relPath: string): Promise<"gone" | "newer" | SaveOutcome> {
++  return (await projectSource().deleteFile?.(slug, relPath)) ?? "gone";
++}
++
+ /** iS1: the revision the model of a path is based on (is1-save-retry.ts). */
+ export function baseFileRevision(slug: string, relPath: string): number | undefined {
+   return projectSource().baseRevision?.(slug, relPath);
+diff --git a/web/standalone/src/lib/project-source.ts b/web/standalone/src/lib/project-source.ts
+index 8eadfe2..8dab6ad 100644
+--- a/web/standalone/src/lib/project-source.ts
++++ b/web/standalone/src/lib/project-source.ts
+@@ -103,6 +103,10 @@ export interface ProjectSource {
+     signal?: AbortSignal,
+     opts?: UploadFileOptions,
+   ): Promise<SaveOutcome>;
++  /**
++   * iS1: delete a file KiCad has deleted, over the revision the model is based on. "newer": the server has another one, and it stays.
++   */
++  deleteFile?(slug: string, relPath: string): Promise<"gone" | "newer" | SaveOutcome>;
+   /**
+    * Observe one path's latest server revision without downloading its body.
+    * This is diagnostic metadata only: it never rebases the in-memory model or
+@@ -359,6 +363,33 @@ function remoteProjectSource(): ProjectSource {
+     // latest observed metadata — so a save issued after a conflict cannot
+     // silently overwrite the winner. The multipart POST remains the bulk
+     // import path only (deliberately unconditional; see files.ts route note).
++    deleteFile(slug, relPath) {
++      const key = revisionKey(slug, relPath);
++      // After a write of it that is still on its way (below): over what that one made.
++      const run = (uploadTails.get(key) ?? Promise.resolve()).then(async (): Promise<"gone" | "newer" | SaveOutcome> => {
++        let res: Response;
++        try {
++          res = await fetch(fileUrl(slug, relPath), {
++            method: "DELETE",
++            credentials: "include",
++            headers: { [PROJECT_FILE_REVISION_HEADER]: String(baseRevisions.get(key) ?? 0) },
++          });
++        } catch {
++          return { kind: "not-committed", message: `Save failed (no answer): ${relPath}` };
++        }
++        const now = rememberResponseRevision(slug, relPath, res);
++        if (res.status === 409) return "newer";
++        if (!res.ok) return { kind: "not-committed", message: `Save failed (${res.status}): ${relPath}` };
++        if (now !== undefined) baseRevisions.set(key, now);
++        return "gone";
++      });
++      const tail = run.then(() => undefined, () => undefined);
++      uploadTails.set(key, tail);
++      void tail.then(() => {
++        if (uploadTails.get(key) === tail) uploadTails.delete(key);
++      });
++      return run;
++    },
+     uploadFileBytes(slug, relPath, bytes, signal, opts) {
+       // One write per path at a time, in call order. The expected revision is
+       // read when a write STARTS, so a second writer of the same path in this
+@@ -633,6 +664,10 @@ function compositeProjectSource(
+       // Read-only gallery project being edited → download (api.ts also guards).
+       throw new ReadOnlyProjectError(slug);
+     },
++    deleteFile: async (slug, p) => {
++      const s = await route(slug);
++      return s.deleteFile ? s.deleteFile(slug, p) : "gone";
++    },
+     refreshFileRevision: async (slug, p) => {
+       const s = await route(slug);
+       await s.refreshFileRevision?.(slug, p);
+diff --git a/web/standalone/src/pages/ToolPage.tsx b/web/standalone/src/pages/ToolPage.tsx
+index 730640c..d906fc7 100644
+--- a/web/standalone/src/pages/ToolPage.tsx
++++ b/web/standalone/src/pages/ToolPage.tsx
+@@ -8,6 +8,7 @@ import {
+   fetchFileBytes,
+   observedFileRevision,
+   baseFileRevision,
++  deleteProjectFile,
+   rememberFileBaseRevision,
+   rememberFileObservedRevision,
+   saveGeneratedFile,
+@@ -41,7 +42,9 @@ import { ForkOfferHost } from "@/components/wasm-tool/ForkOffer";
+ import { WasmTool } from "@/components/WasmTool";
+ import { settleAmbiguousSave } from "@/lib/is1-save-retry";
+ import { isSettingsFile, saveOwedSettings, saveSettings } from "@/lib/is1-settings-save";
+-import { hostSaveAborted, hostSaved, hostSaveFailed, hostSaveStarted, setHostFileLocator } from "@/lib/host-bridge";
++import { hostSaveAborted, hostSaved, hostSaveFailed, hostSaveStarted, hostNotice, hostUpToDate, onHostSave, setHostFileLocator } from "@/lib/host-bridge";
++import { goneFiles } from "@/lib/is1-project-file-gone";
++import { onProjectFileGone } from "@/lib/is1-project-file-sync";
+ import { memfsProjectDir } from "@/wasm/constants";
+ import { PreflightGate } from "@/preflight/PreflightGate";
+ 
+@@ -62,6 +65,25 @@ export function ToolPage() {
+   const targetPath = params.tool ? undefined : splat;
+   // iS1: where the host bridge finds a file for "Download my version"
+   setHostFileLocator((rel) => `${memfsProjectDir(slug)}/${rel}`);
++  // iS1: what KiCad deletes in the project's libraries
++  const gone = useMemo(
++    () =>
++      goneFiles({
++        remove: (p) => deleteProjectFile(slug, p),
++        there: (p) => (window as unknown as { FS?: { analyzePath(p: string): { exists: boolean } } }).FS?.analyzePath(`${memfsProjectDir(slug)}/${p}`).exists === true,
++        started: hostSaveStarted,
++        done: hostSaved,
++        failed: hostSaveFailed,
++        dropped: (p) => {
++          hostSaveAborted(p);
++          hostUpToDate(p);
++        },
++        newer: (p) => void hostNotice("not-deleted", { one: p.split("/").pop() ?? p }),
++        later: (fn, ms) => void setTimeout(fn, ms),
++      }),
++    [slug],
++  );
++  useEffect(() => onHostSave(() => gone.again()), [gone]);
+ 
+   // Boot-endpoint first (one composed round-trip); getProject fallback inside.
+   const { data: bootData, isLoading, error } = useProjectBoot(slug);
+@@ -214,6 +236,8 @@ export function ToolPage() {
+   // immutable pinned copy — always a viewer, whatever the caller's role.
+   const pinnedView = copyForcesReadOnly(data.copy);
+   const readOnly = pinnedView || resolveReadOnly(data.access, modeWin);
++  const home = `${memfsProjectDir(slug)}/`;
++  onProjectFileGone((p) => void (!readOnly && p.startsWith(home) && gone.gone(p.slice(home.length))));
+   // Comment capability (comments-ux 0003): writers comment into the ydoc,
+   // commenters through the REST comment-op route, readers only look. On a
+   // view, a writer still comments — threads are project-scoped (C-D1) — but
+@@ -302,6 +326,7 @@ export function ToolPage() {
+             : (relPath, bytes, signal) => {
+                 if (isSettingsFile(relPath)) return saveSettings(slug, relPath, bytes, signal);
+                 saveOwedSettings(slug);
++                gone.again();
+                 // Every save sink hands over bytes KiCad wrote into MEMFS.
+                 return settleAmbiguousSave(
+                   {
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index 7ae40fa..458fcae 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -1,3 +1,4 @@
++import { withoutTelling } from "@/lib/is1-project-file-sync";
+ import type { Tool } from "@pcbjam/shared";
+ import { FILELESS_TOOLS, mapLimit, toolForFile } from "@pcbjam/shared";
+ import { SyncStack } from "@pcbjam/sync-client";
+@@ -158,7 +159,8 @@ export function unstageFile(
+ ): void {
+   const dest = memfsFilePath(slug, relPath);
+   try {
+-    (getFS(win) as unknown as { unlink(path: string): void }).unlink(dest);
++    const fs = getFS(win) as unknown as { unlink(path: string): void };
++    withoutTelling(fs, () => fs.unlink(dest)); // iS1: not the user's deletion
+     log(`[memfs] removed ${dest}`);
+   } catch {
+     /* never staged, or already gone */

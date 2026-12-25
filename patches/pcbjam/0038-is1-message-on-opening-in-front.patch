@@ -1,0 +1,107 @@
+iS1: KiCad's message comes to the front as soon as it is there
+
+What was wrong: a board of an old KiCad stops its opening on a message ("This file
+was created by an older version of KiCad"). The page goes on with its start and
+asks the engine for room for docked panels; the engine can't answer while KiCad
+waits, so the page waited its 10 s, with the loading cover over the message.
+
+Now the cover steps aside while such a dialog is up, whatever the start waits for.
+A read-only view had that already for its lock (readonly_open_dialog.py).
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index e806d74..ea288b0 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -35,7 +35,7 @@ import { redirectTargetFor } from "@/lib/redirect";
+ import { loadSessionIdentity, seedSessionIdentity, sessionIdentity } from "@/lib/session-identity";
+ import { useThemeValue } from "@/lib/theme";
+ import { bootKicadTool } from "@/wasm/boot";
+-import { waitForEditorFrame, is1InputDialogUp } from "@/wasm/open-flow";
++import { waitForEditorFrame, is1InputDialogUp, is1WatchInputDialog } from "@/wasm/open-flow";
+ import { mergeSettings } from "@/lib/is1-settings-save";
+ import { saveFailureWords } from "@/lib/host-bridge";
+ import {
+@@ -584,6 +584,8 @@ export function WasmTool({
+   // Editor lifecycle for the loading chrome: false until the tool has booted +
+   // opened (covers the big WASM-compile freeze with a full-screen overlay).
+   const [ready, setReady] = React.useState(false);
++  // iS1: the loading cover steps aside for a dialog of KiCad's here, too (a read-only view's lock does so itself, below).
++  React.useEffect(() => (ready || readOnly ? undefined : is1WatchInputDialog(window as ToolWindow, setIs1OpenDialog)), [ready, readOnly]);
+   // Download progress for the (large) wasm, and a "this is taking too long" flag
+   // the overlay raises after a while so a stuck load doesn't read as a silent hang.
+   const [progress, setProgress] = React.useState<{
+diff --git a/web/standalone/src/wasm/open-flow.test.ts b/web/standalone/src/wasm/open-flow.test.ts
+index ca1c315..6885fac 100644
+--- a/web/standalone/src/wasm/open-flow.test.ts
++++ b/web/standalone/src/wasm/open-flow.test.ts
+@@ -1,5 +1,5 @@
+-import { describe, expect, it } from "vitest";
+-import { openFileInTool } from "./open-flow";
++import { describe, expect, it, vi } from "vitest";
++import { is1WatchInputDialog, openFileInTool } from "./open-flow";
+ 
+ /**
+  * The programmatic-open settle gate (open_gate.h / kicadOpenFileBusy): the
+@@ -115,3 +115,34 @@ describe("openFileInTool settle gate", () => {
+     expect(result).toBe("programmatic");
+   });
+ });
++
++describe("is1WatchInputDialog", () => {
++  it("tells of KiCad's message once when it comes and once when it goes; a progress window is none; the end takes it back", () => {
++    vi.useFakeTimers();
++    try {
++      let up: string[] = ["PCB_EDIT_FRAME"];
++      const told: boolean[] = [];
++      const { win } = makeWin({ elements: () => up.map((typeName) => makeElement({ typeName })) });
++      const end = is1WatchInputDialog(win, (x) => told.push(x));
++      vi.advanceTimersByTime(1000);
++      up = ["PCB_EDIT_FRAME", "wxGenericProgressDialog"];
++      vi.advanceTimersByTime(1000);
++      expect(told).toEqual([]);
++      up = ["PCB_EDIT_FRAME", "wxMessageDialog"];
++      vi.advanceTimersByTime(200);
++      expect(told).toEqual([true]);
++      vi.advanceTimersByTime(5000);
++      up = ["PCB_EDIT_FRAME"];
++      vi.advanceTimersByTime(200);
++      expect(told).toEqual([true, false]);
++      up = ["PCB_EDIT_FRAME", "wxMessageDialog"];
++      vi.advanceTimersByTime(200);
++      end();
++      vi.advanceTimersByTime(5000);
++      expect(told).toEqual([true, false, true, false]);
++      expect(vi.getTimerCount()).toBe(0);
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++});
+diff --git a/web/standalone/src/wasm/open-flow.ts b/web/standalone/src/wasm/open-flow.ts
+index becef09..7ea44d1 100644
+--- a/web/standalone/src/wasm/open-flow.ts
++++ b/web/standalone/src/wasm/open-flow.ts
+@@ -181,6 +181,23 @@ const OPEN_SETTLE_TIMEOUT_MS = 300_000;
+ /** iS1: a dialog waiting for the user is up (the read-only lock waits for it, WasmTool.tsx). */
+ export const is1InputDialogUp = (win: ToolWindow): boolean => inputDialogVisible(win);
+ 
++/**
++ * iS1: tells whether such a dialog is up, from now until the returned function is called. The end of the boot asks the engine
++ * for things (room for docked panels, up to 10 s) that it can't answer while KiCad waits for the user: until then the
++ * loading cover lay over the very message to be answered.
++ */
++export function is1WatchInputDialog(win: ToolWindow, tell: (up: boolean) => void): () => void {
++  let was = false;
++  const look = (up: boolean) => {
++    if (up !== was) tell((was = up));
++  };
++  const timer = setInterval(() => look(is1InputDialogUp(win)), 200);
++  return () => {
++    clearInterval(timer);
++    look(false);
++  };
++}
++
+ function inputDialogVisible(win: ToolWindow): boolean {
+   return visible(win, {}).some(
+     (e) => /Dialog/.test(e.typeName) && !/Progress/i.test(e.typeName),

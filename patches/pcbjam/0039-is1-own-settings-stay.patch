@@ -1,0 +1,248 @@
+iS1: the user's own editor settings are there again after a reload
+
+KiCad's settings files are only in the page's memory. Before KiCad starts, the user's
+kept settings are put into them, and what KiCad writes later is sent to iS1 PDM
+(src/lib/is1-user-settings.ts, copied by rebrand.py).
+
+- boot.ts: asked for beside the wasm, waited for 4 s at most, put in place after the
+  page's own files.
+- WasmTool.tsx: the page set KiCad's default colours each time a drawing opened; now
+  a colour theme that the user chose stays.
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index ea288b0..aa4e9af 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -50,7 +50,8 @@ import {
+ } from "@/wasm/libs/source";
+ import { startLibIndexWarmup } from "@/wasm/libs/lib-index-warmup";
+ 
+-import { TOOL_FRAME } from "@/wasm/constants";
++import { KICAD_CONFIG_DIR, TOOL_FRAME } from "@/wasm/constants";
++import { ownColours, type Fs } from "@/lib/is1-user-settings";
+ import {
+   driveProjectIntoTool,
+   readStagedFile,
+@@ -944,8 +945,13 @@ export function WasmTool({
+   // theme through the bridge when the loaded wasm exposes it; older builds
+   // just keep their boot-seeded theme.
+   const theme = useThemeValue();
++  const is1BootTheme = React.useRef<string | null>(theme);
+   React.useEffect(() => {
+     if (!ready) return;
++    // iS1: a colour theme the user chose in KiCad's Preferences stays when the editor opens (is1-user-settings.ts).
++    const first = theme === is1BootTheme.current;
++    is1BootTheme.current = null;
++    if (first && ownColours((window as ToolWindow).FS as unknown as Fs | undefined, KICAD_CONFIG_DIR, `${tool}.json`)) return;
+     const mod = (window as { Module?: { kicadSetColorTheme?: (name: string) => void } }).Module;
+     mod?.kicadSetColorTheme?.(theme === "dark" ? "pcbjam-dark" : "_builtin_default");
+   }, [theme, ready]);
+diff --git a/web/standalone/src/lib/is1-user-settings.test.ts b/web/standalone/src/lib/is1-user-settings.test.ts
+new file mode 100644
+index 0000000..95213a0
+--- /dev/null
++++ b/web/standalone/src/lib/is1-user-settings.test.ts
+@@ -0,0 +1,165 @@
++// A user's own settings: what is kept, what comes back, and that nothing of it can stop the editor. (The server's half: server/test/ecadUserSettings.test.ts.)
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { changes, kept, ownColours, pick, put, type Files, type Fs } from "./is1-user-settings";
++
++const DIR = "/cfg";
++class Mem implements Fs {
++  files = new Map<string, string>();
++  analyzePath(p: string) { return { exists: [...this.files.keys()].some((f) => f === p || f.startsWith(`${p}/`)) }; }
++  readFile(p: string) { return this.files.get(p); }
++  writeFile(p: string, t: string) { this.files.set(p, t); }
++  mkdirTree() {}
++  readdir(p: string) { return [".", "..", ...[...this.files.keys()].filter((f) => f.startsWith(`${p}/`)).map((f) => f.slice(p.length + 1))]; }
++  json(f: string) { return JSON.parse(this.files.get(`${DIR}/${f}`)!) as Record<string, any>; }
++}
++
++it("panels, colours and grid are kept; the window's place, last files, searches and the page's dark theme aren't", () => {
++  const file = { meta: { version: 5 }, appearance: { color_theme: "user", custom_toolbars: true }, aui: { show_search: true, right_panel_width: 300 }, window: { grid: { show: false, sizes: [{ x: "1 mm", y: "1 mm" }] }, pos_x: 5, aui_state: "x" }, find_replace: { find_string: "secret" }, system: { units: 1, file_history: ["/a"] } };
++  expect(pick("pcbnew.json", JSON.stringify(file))).toEqual({ "meta.version": 5, "appearance.color_theme": "user", "aui.show_search": true, "aui.right_panel_width": 300, "window.grid.show": false, "window.grid.sizes": [{ x: "1 mm", y: "1 mm" }], "system.units": 1 });
++  expect(kept("pcbnew.json", "appearance.color_theme", "pcbjam-dark")).toBe(false);
++  expect(kept("kicad_common.json", "environment.vars", {})).toBe(false);
++  expect(kept("kicad_common.json", "system.language", "Deutsch")).toBe(false);
++  expect(kept("colors/user.json", "board.background", "rgb(0, 0, 0)")).toBe(true);
++  for (const f of ["colors/pcbjam-dark.json", "colors/../x.json", "toString", "sym-lib-table"]) expect(kept(f, "board.background", "x")).toBe(false);
++});
++
++it("put back beside what the page wrote; what isn't in the list, and names that reach further, are left out", () => {
++  const text = put("kicad_common.json", JSON.stringify({ auto_backup: { enabled: false }, input: { zoom_speed: 1 } }), { "input.zoom_speed": 5, "auto_backup.enabled": true, "input.__proto__.x": 1, "input..y": 1 });
++  expect(JSON.parse(text)).toEqual({ auto_backup: { enabled: false }, input: { zoom_speed: 5 } });
++  expect(({} as { x?: number }).x).toBeUndefined();
++  expect(() => put("pcbnew.json", "[]", {})).toThrow();
++});
++
++it("only what changed is sent", () => {
++  const a: Files = { "pcbnew.json": { "meta.version": 5, "aui.a": 1, "aui.b": [1], "aui.c": 2 } };
++  expect(changes(a, { "pcbnew.json": { "meta.version": 5, "aui.a": 1, "aui.b": [1, 2] } })).toEqual({ "pcbnew.json": { "aui.b": [1, 2], "aui.c": null } });
++  expect(changes(a, a)).toEqual({});
++});
++
++// ---- the page
++const PCB = { "pcbnew.json": { "meta.version": 5, "window.grid.show": false } };
++let answer: () => Promise<Response>, sent: { user: string; files: Files }[], put200: number, fs: Mem, up: boolean, warned: string[];
++const reply = (v: unknown, status = 200) => async () => new Response(JSON.stringify(v), { status });
++/** One load of the editor. */
++async function load(start = true) {
++  vi.resetModules();
++  up = false;
++  fs = new Mem();
++  fs.files.set(`${DIR}/kicad_common.json`, JSON.stringify({ auto_backup: { enabled: false } }));
++  const m = await import("./is1-user-settings");
++  const ready = m.userSettingsReady(4000);
++  await vi.advanceTimersByTimeAsync(5000);
++  await ready;
++  m.userSettingsPreRun(fs, DIR, () => up);
++  if (start) (up = true), await vi.advanceTimersByTimeAsync(2000);
++}
++beforeEach(() => {
++  vi.useFakeTimers();
++  sent = [];
++  warned = [];
++  put200 = 200;
++  answer = reply({ user: "ana", files: PCB });
++  const store = new Map<string, string>();
++  vi.stubGlobal("sessionStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
++  vi.stubGlobal("addEventListener", (t: string, f: (e: unknown) => void) => void (listeners[t] = [...(listeners[t] ?? []), f]));
++  vi.stubGlobal("fetch", async (_u: string, o: RequestInit) => {
++    if (o.method !== "PUT") return answer();
++    if (put200 === 200) sent.push(JSON.parse(String(o.body)));
++    return new Response("{}", { status: put200 });
++  });
++  vi.spyOn(console, "warn").mockImplementation((m: string) => void warned.push(m));
++});
++let listeners: Record<string, ((e: unknown) => void)[]> = {};
++afterEach(() => { listeners = {}; vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
++const write = (f: string, v: unknown) => fs.writeFile(`${DIR}/${f}`, JSON.stringify(v));
++const next = () => vi.advanceTimersByTimeAsync(1600);
++
++it("they are in place before KiCad starts, and what KiCad writes later is sent once, with the user it belongs to", async () => {
++  await load();
++  expect(fs.json("pcbnew.json")).toEqual({ meta: { version: 5 }, window: { grid: { show: false } } });
++  expect(fs.json("kicad_common.json")).toEqual({ auto_backup: { enabled: false } });
++  await next();
++  expect(sent).toEqual([]);
++  write("pcbnew.json", { meta: { version: 5 }, window: { grid: { show: true }, pos_x: 3 }, aui: { show_search: true } });
++  write("colors/user.json", { meta: { version: 5, name: "User" }, board: { background: "rgb(1, 2, 3)" } });
++  await next();
++  await next();
++  expect(sent).toEqual([{ user: "ana", files: { "pcbnew.json": { "window.grid.show": true, "aui.show_search": true }, "colors/user.json": { "meta.version": 5, "meta.name": "User", "board.background": "rgb(1, 2, 3)" } } }]);
++});
++
++it("what KiCad writes by itself while it starts is no choice; a half-written file waits for the next look", async () => {
++  await load(false);
++  write("eeschema.json", { meta: { version: 3 }, aui: { show_search: false } });
++  up = true;
++  await next();
++  await next();
++  expect(sent).toEqual([]);
++  fs.writeFile(`${DIR}/eeschema.json`, '{"aui": {"show_se');
++  await next();
++  expect(sent).toEqual([]);
++  write("eeschema.json", { meta: { version: 3 }, aui: { show_search: true } });
++  await next();
++  expect(sent.map((s) => s.files)).toEqual([{ "eeschema.json": { "aui.show_search": true } }]);
++});
++
++it("no answer, an error, nonsense or a visitor: KiCad's defaults, and nothing is ever saved", async () => {
++  for (const a of [() => new Promise<Response>(() => undefined), reply({}, 500), reply({ user: "ana", files: [] }), reply({ user: null, files: {} })]) {
++    answer = a;
++    await load();
++    expect(fs.files.has(`${DIR}/pcbnew.json`)).toBe(false);
++    write("pcbnew.json", { aui: { show_search: true } });
++    await next();
++    expect(sent).toEqual([]);
++  }
++  expect(warned.length).toBe(3);
++});
++
++it("a file that is broken is dropped with a line in the log; the others are there", async () => {
++  answer = reply({ user: "ana", files: { "eeschema.json": 5, "../x.json": { "aui.a": 1 }, ...PCB } });
++  await load();
++  expect([...fs.files.keys()].sort()).toEqual([`${DIR}/kicad_common.json`, `${DIR}/pcbnew.json`]);
++  expect(warned).toEqual([expect.stringContaining("eeschema.json is dropped")]);
++});
++
++it("a server that is away is asked again later; a refused save goes with the next change", async () => {
++  await load();
++  put200 = 503;
++  write("pcbnew.json", { aui: { show_search: true } });
++  await next();
++  put200 = 200;
++  await next();
++  expect(sent).toEqual([]);
++  await vi.advanceTimersByTimeAsync(30_000);
++  expect(sent.length).toBe(1);
++  put200 = 409;
++  write("pcbnew.json", { aui: { show_search: false } });
++  await next();
++  expect(warned.at(-1)).toContain("409");
++  put200 = 200;
++  await vi.advanceTimersByTimeAsync(60_000);
++  expect(sent.length).toBe(1); // the same isn't asked again and again
++  write("pcbnew.json", { aui: { show_search: false, show_net_inspector: true } });
++  await next();
++  expect(sent.at(-1)!.files).toEqual({ "pcbnew.json": { "aui.show_search": false, "aui.show_net_inspector": true } }); // with the next change, what was refused, too
++});
++
++it("two starts that stopped on the way: the third goes without them; leaving early on purpose doesn't count", async () => {
++  const leave = () => (listeners.pagehide?.forEach((f) => f({})), (listeners = {}));
++  const has = () => fs.files.has(`${DIR}/pcbnew.json`);
++  for (let i = 0; i < 4; i++) await load(false), expect(has()).toBe(true), leave();
++  for (let i = 0; i < 2; i++) await load(false), expect(has()).toBe(true), listeners.error!.forEach((f) => f({ error: new WebAssembly.RuntimeError("unreachable") })), leave();
++  await load();
++  expect(has()).toBe(false);
++  write("pcbnew.json", { aui: { show_search: true } });
++  await next();
++  expect(sent).toEqual([]);
++  leave();
++  await load();
++  expect(has()).toBe(true);
++});
++
++it("a colour theme of the user's own is known as such", () => {
++  const f = new Mem(), own = (t?: string) => (t === undefined || f.writeFile(`${DIR}/pcbnew.json`, t), ownColours(f, DIR, "pcbnew.json"));
++  const theme = (t: string) => JSON.stringify({ appearance: { color_theme: t } });
++  expect([own(), own(theme("_builtin_default")), own(theme("pcbjam-dark")), own("{"), own(theme("_builtin_classic")), own(theme("user")), ownColours(undefined, DIR, "pcbnew.json")]).toEqual([false, false, false, false, true, true, false]);
++});
+diff --git a/web/standalone/src/wasm/boot.ts b/web/standalone/src/wasm/boot.ts
+index d1169db..fdaa68e 100644
+--- a/web/standalone/src/wasm/boot.ts
++++ b/web/standalone/src/wasm/boot.ts
+@@ -1,6 +1,7 @@
+ import { hostEngineSaid } from "@/lib/host-bridge";
+ import { loadEditorScript } from "@/lib/is1-fetch-retry";
+ import { is1LanguageEnv, is1LanguageFetch, is1LanguagePreRun, is1LanguageReady } from "@/lib/is1-languages";
++import { userSettingsFetch, userSettingsPreRun, userSettingsReady } from "@/lib/is1-user-settings";
+ import { mapLimit, type Tool } from "@pcbjam/shared";
+ import {
+   ICONS_WAIT_MS,
+@@ -646,6 +647,8 @@ async function doBoot(opts: BootOptions): Promise<void> {
+   // instantiateWasm below.
+   // iS1: the catalog of the UI language, fetched beside the wasm (is1-languages.ts).
+   is1LanguageFetch();
++  // iS1: and the user's own settings (is1-user-settings.ts).
++  userSettingsFetch();
+   const icons = iconArchiveGate(
+     fetch(`${base}/images.tar.gz`).then(async (r) => {
+       if (!r.ok) throw new Error(`HTTP ${r.status}`);
+@@ -794,6 +797,8 @@ async function doBoot(opts: BootOptions): Promise<void> {
+ 
+   const preRun = [createCanvas, writeResources];
+   if (TOOL_NEEDS_CONFIG_SEED[tool]) preRun.push(seedKicadConfig);
++  // iS1: the user's own settings over the ones above; the language after them.
++  if (TOOL_NEEDS_CONFIG_SEED[tool]) preRun.push(() => userSettingsPreRun(moduleFS(), KICAD_CONFIG_DIR));
+   // iS1: KiCad starts in the chosen language (its catalog in place, the choice in kicad_common.json).
+   preRun.push(() => is1LanguagePreRun(moduleFS(), KICAD_CONFIG_DIR));
+ 
+@@ -907,6 +912,7 @@ async function doBoot(opts: BootOptions): Promise<void> {
+           // download has ended (wasm/icon-gate).
+           await icons.beforeStart(() => onStatus("Loading toolbar icons…"));
+           await is1LanguageReady();
++          await userSettingsReady();
+           success(made.instance, made.module);
+           onStatus("Starting the editor…");
+         } catch (e) {

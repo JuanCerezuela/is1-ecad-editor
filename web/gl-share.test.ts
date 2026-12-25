@@ -30,10 +30,13 @@ class Fake {
   enableVertexAttribArray(i: number) { this.vao!.attrs.get(i).on = true; }
   getVertexAttrib(i: number, p: string) { const x = this.vao!.attrs.get(i); return x ? { VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: x.buffer, VERTEX_ATTRIB_ARRAY_ENABLED: x.on, VERTEX_ATTRIB_ARRAY_SIZE: x.a[0], VERTEX_ATTRIB_ARRAY_TYPE: x.a[1], VERTEX_ATTRIB_ARRAY_NORMALIZED: x.a[2], VERTEX_ATTRIB_ARRAY_STRIDE: x.a[3] }[p] : null; }
   getVertexAttribOffset(i: number) { return this.vao!.attrs.get(i).a[4]; }
+  deleteVertexArray(o: any) { if (o) o.gone = true; }
+  deleteTexture(o: any) { if (o) o.gone = true; }
+  getExtension(name: string) { this.calls.push(name); return { loseContext: () => void (this.lost = true) }; }
   createTexture() { return { gl: this, how: {} as any, px: null }; }
   isTexture(o: any) { return o.gl === this; }
   bindTexture(t: string, o: any) { this.calls.push("texture"); if (this.mine(o, "texture") && t === "TEXTURE_2D") this.tex = o; }
-  texImage2D(...a: any[]) { this.tex.px = a[8].slice(); }
+  texImage2D(...a: any[]) { this.tex.px = a[8]?.slice() ?? null; }
   texParameteri(_: string, p: string, v: number) { this.tex.how[p] = v; }
   getTexParameter(_: string, p: string) { return this.tex.how[p] ?? 1; }
   createFramebuffer() { return { gl: this }; }
@@ -121,4 +124,39 @@ test("what can't be copied is passed on as before", () => {
   two.bindVertexArray(indexed);
   two.bindTexture("TEXTURE_2D", one.createTexture()); // its size isn't known
   assert.deepEqual(two.refused, ["vao", "texture"]);
+});
+
+test("the only drawing area is closed and made anew (Fallback Graphics on and off): the new one has what KiCad made once", () => {
+  const old = new Fake(), next = new Fake();
+  share(old);
+  const array = (bytes: number) => {
+    const v = old.createVertexArray();
+    old.bindVertexArray(v);
+    old.bindBuffer("ARRAY_BUFFER", old.createBuffer());
+    old.bufferData("ARRAY_BUFFER", new Uint8Array(bytes).fill(7));
+    old.vertexAttribPointer(0, 4, "FLOAT", false, 32, 0);
+    old.enableVertexAttribArray(0);
+    return v;
+  };
+  const texture = (px: Uint8Array | null) => {
+    const t = old.createTexture();
+    old.bindTexture("TEXTURE_2D", t);
+    old.texImage2D("TEXTURE_2D", 0, "RGB8", 1, 1, 0, "RGB", "UNSIGNED_BYTE", px);
+    return t;
+  };
+  const quad = array(192), board = array(65 * 1024), deleted = array(64), font = texture(new Uint8Array([1, 2, 3, 255])), target = texture(null);
+  old.deleteVertexArray(deleted);
+  const read: number[] = [], get = old.getBufferSubData.bind(old);
+  old.getBufferSubData = (t: string, o: number, out: Uint8Array) => (read.push(out.length), get(t, o, out));
+  (old.getExtension("WEBGL_lose_context") as { loseContext(): void }).loseContext(); // as wx.js closes it
+  assert.deepEqual(read, [192], "neither a drawing's large buffers nor what was deleted is read");
+  assert.equal(old.vao, deleted, "what was bound stays bound");
+
+  share(next);
+  next.bindVertexArray(quad);
+  next.bindTexture("TEXTURE_2D", font);
+  assert.deepEqual([next.refused, next.vao!.attrs.get(0).buffer.bytes.length, [...next.tex.px]], [[], 192, [1, 2, 3, 255]]);
+  next.bindVertexArray(board);
+  next.bindTexture("TEXTURE_2D", target);
+  assert.deepEqual(next.refused, ["vao", "texture"], "the rest isn't kept: refused, as before");
 });

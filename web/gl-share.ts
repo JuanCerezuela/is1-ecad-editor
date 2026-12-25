@@ -7,7 +7,8 @@
 // every further context: the Symbol Editor and the previews in dialogs were black.
 // Here a context that is given another one's object gets a copy of its own, made once, from what the owner has. Both never change after they were
 // made. That goes for every context: on a board the first one is the Design Blocks preview's, and the main drawing comes later. What was read is
-// kept, for the window that made the original can be closed. The engine should make both per context: then this does nothing any more.
+// kept, for the window that made the original can be closed. If it is closed before anybody asked, it is read at that moment: with Preferences ›
+// Fallback Graphics switched on and off again the main drawing itself is closed and made anew, and it stayed black (94). The engine should make both per context: then this does nothing any more.
 
 type GL = WebGL2RenderingContext;
 interface Size { width: number; height: number }
@@ -23,28 +24,33 @@ interface TextureData extends Size { pixels: Uint8Array; how: (readonly [number,
 const vaoData = new WeakMap<WebGLVertexArrayObject, VaoData>();
 const textureData = new WeakMap<WebGLTexture, TextureData>();
 
+/** More than this is no rectangle of two triangles: a drawing's own buffers can have hundreds of MB. */
+const SMALL = 64 * 1024;
+
 const ownerOf = (gl: GL, is: (g: GL) => boolean) => contexts.find((g) => g !== gl && !g.isContextLost() && is(g));
 
-/** A vertex array of `from` with its buffers; null: it can't be copied. */
-function readVertexArray(from: GL, vao: WebGLVertexArrayObject): VaoData | null {
+/** A vertex array of `from` with its buffers; null: it can't be copied, or a buffer is larger than `most`. */
+function readVertexArray(from: GL, vao: WebGLVertexArrayObject, most = Infinity): VaoData | null {
   const attrs: Attr[] = [], data = new Map<WebGLBuffer, Uint8Array>();
   const vaoBefore = from.getParameter(from.VERTEX_ARRAY_BINDING), copyBefore = from.getParameter(from.COPY_READ_BUFFER_BINDING);
   from.bindVertexArray(vao);
-  const indexed = from.getParameter(from.ELEMENT_ARRAY_BUFFER_BINDING);
-  for (let i = 0, n = from.getParameter(from.MAX_VERTEX_ATTRIBS) as number; i < n && !indexed; i++) {
+  let no = !!from.getParameter(from.ELEMENT_ARRAY_BUFFER_BINDING);
+  for (let i = 0, n = from.getParameter(from.MAX_VERTEX_ATTRIBS) as number; i < n && !no; i++) {
     const get = (what: number) => from.getVertexAttrib(i, what);
     const buffer = get(from.VERTEX_ATTRIB_ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
     if (!get(from.VERTEX_ATTRIB_ARRAY_ENABLED) || !buffer) continue;
     attrs.push({ i, size: get(from.VERTEX_ATTRIB_ARRAY_SIZE), type: get(from.VERTEX_ATTRIB_ARRAY_TYPE), normalized: get(from.VERTEX_ATTRIB_ARRAY_NORMALIZED), stride: get(from.VERTEX_ATTRIB_ARRAY_STRIDE), offset: from.getVertexAttribOffset(i, from.VERTEX_ATTRIB_ARRAY_POINTER), buffer });
     if (data.has(buffer)) continue;
     from.bindBuffer(from.COPY_READ_BUFFER, buffer);
-    const bytes = new Uint8Array(from.getBufferParameter(from.COPY_READ_BUFFER, from.BUFFER_SIZE) as number);
+    const size = from.getBufferParameter(from.COPY_READ_BUFFER, from.BUFFER_SIZE) as number;
+    if ((no = size > most)) break;
+    const bytes = new Uint8Array(size);
     from.getBufferSubData(from.COPY_READ_BUFFER, 0, bytes);
     data.set(buffer, bytes);
   }
   from.bindBuffer(from.COPY_READ_BUFFER, copyBefore);
   from.bindVertexArray(vaoBefore);
-  return indexed || !attrs.length ? null : { attrs, data };
+  return no || !attrs.length ? null : { attrs, data };
 }
 
 function makeVertexArray(gl: GL, { attrs, data }: VaoData): WebGLVertexArrayObject {
@@ -103,8 +109,30 @@ export function shareGl(gl: GL): void {
     fill.apply(gl, a);
     // (target, level, format, width, height, border, …): the form KiCad's code uses.
     const texture = a[0] === gl.TEXTURE_2D && a[1] === 0 && a.length >= 9 ? (gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null) : null;
-    if (texture) sizes.set(texture, { width: a[3] as number, height: a[4] as number });
+    if (!texture) return;
+    sizes.set(texture, { width: a[3] as number, height: a[4] as number });
+    if (a[8]) filled.add(texture); // not the pictures it draws into
   } as GL["texImage2D"];
+
+  // What this context has made and not deleted. KiCad deletes a drawing's own things when it closes it; what is left then is what it uses elsewhere, too.
+  const arrays = new Set<WebGLVertexArrayObject>(), filled = new Set<WebGLTexture>();
+  const dropVao = gl.deleteVertexArray.bind(gl), dropTexture = gl.deleteTexture.bind(gl), extension = gl.getExtension.bind(gl) as (name: string) => unknown;
+  gl.deleteVertexArray = (o) => (o && arrays.delete(o), dropVao(o));
+  gl.deleteTexture = (o) => (o && filled.delete(o), dropTexture(o));
+  // The wx port asks for this right before it gives a closed drawing area's context back (wx.js, destroyGLCanvas).
+  gl.getExtension = ((name: string) => {
+    if (name === "WEBGL_lose_context" && !gl.isContextLost()) {
+      for (const o of arrays) {
+        const d = vaoData.has(o) ? null : readVertexArray(gl, o, SMALL);
+        if (d) vaoData.set(o, d);
+      }
+      for (const o of filled) {
+        const d = textureData.has(o) ? null : readTexture(gl, o, sizes.get(o)!);
+        if (d) textureData.set(o, d);
+      }
+    }
+    return extension(name);
+  }) as GL["getExtension"];
 
   const replacing = <T extends object, D>(make: () => T | null, bind: (o: T | null) => void, kept: WeakMap<T, D>, read: (o: T) => D | null, copy: (d: D) => T) => {
     const own = new WeakSet<T>(), copies = new WeakMap<T, T>();
@@ -135,7 +163,11 @@ export function shareGl(gl: GL): void {
     const from = ownerOf(gl, (g) => g.isTexture(o)), size = sizes.get(o);
     return from && size ? readTexture(from, o, size) : null;
   }, (d) => makeTexture(gl, d));
-  gl.createVertexArray = vaos.make as GL["createVertexArray"];
+  gl.createVertexArray = (() => {
+    const o = vaos.make();
+    if (o) arrays.add(o);
+    return o;
+  }) as GL["createVertexArray"];
   gl.bindVertexArray = vaos.bind;
   gl.createTexture = textures.make as GL["createTexture"];
   gl.bindTexture = (target, o) => (target === gl.TEXTURE_2D ? textures.bind(o) : bindTexture(target, o));

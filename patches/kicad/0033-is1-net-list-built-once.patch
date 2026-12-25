@@ -1,0 +1,31 @@
+iS1: the net inspector's list is built once when a board is opened
+
+What it changes: PCB_NET_INSPECTOR_PANEL::OnBoardChanged() puts the board's filter
+text into the search field, whose event built the whole list, and then builds
+the list itself, with its columns. The event's list is left out while the
+board is loading.
+
+Why the result stays the same: the second list replaced the first one whole,
+from the same settings; SaveSettings() already does nothing while a board loads.
+
+When it is KiCad's own way: always, except between those two lines of
+OnBoardChanged(). A text that the user types is handled as before.
+
+Not compiled yet.
+
+diff --git a/pcbnew/widgets/pcb_net_inspector_panel.cpp b/pcbnew/widgets/pcb_net_inspector_panel.cpp
+index c4cd61bc..fe8d69cc 100644
+--- a/pcbnew/widgets/pcb_net_inspector_panel.cpp
++++ b/pcbnew/widgets/pcb_net_inspector_panel.cpp
+@@ -1154,6 +1154,11 @@ void PCB_NET_INSPECTOR_PANEL::OnNetsListContextMenu( wxDataViewEvent& event )
+ 
+ void PCB_NET_INSPECTOR_PANEL::OnSearchTextChanged( wxCommandEvent& event )
+ {
++    // iS1: OnBoardChanged() sets the text of a board's settings and builds the list right after it
++    // (SaveSettings() does nothing meanwhile)
++    if( m_boardLoading )
++        return;
++
+     SaveSettings();
+     buildNetsList();
+ }

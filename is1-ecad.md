@@ -79,7 +79,7 @@ anywhere in what is served (the wasm's strings included), or if a page still nam
   `Cross-Origin-Embedder-Policy: require-corp` (KiCad's threads need a cross-origin-isolated
   page; the worker script `wasm/<hash>/kicad_editor.js` must carry them too), except `/is1-ecad/recover`
   (→ `recover.html`), which must be served **without** them (it exists to leave the isolated
-  process when the browser runs out of memory). The PDM page that holds the iframe must allow
+  process when the browser runs out of memory), but **with** them when it is framed (`Sec-Fetch-Dest: iframe`). The PDM page that holds the iframe must allow
   that isolation as well.
 - Workers: the simulator (`ngspice_service`, with its own threads), live simulation and the 3D
   service start Workers from `blob:` URLs that load `wasm/*.js` with `importScripts`. A
@@ -429,6 +429,12 @@ Tests, only when asked for (GBs of memory): `e2e/ecad-heap.e2e.ts` (`HEAP_BOARD`
 the minute after "ready", and with an automatic draft) and `e2e/ecad-big-agent.e2e.ts` (`BIG_AGENT_BOARD`: the agent's first
 questions). Not measured yet.
 
+**Measuring an opening.** `scripts/is1-ecad/measure-open/run.sh` measures one build of the editor on a stack of its own, on a computer
+that does nothing else: openings of the big demo boards, a trace of every thread, each demo board as the editor saves it with its DRC
+and two pictures, and 50 openings in a row. Run it for the old build (`before`, and `again` for what differs by itself) and the new one
+(`after`); `compare.mts` then says what was won and which board isn't the same any more. A change of the engine's opening counts as
+done only when no board differs.
+
 ## Automatic drafts
 
 The page saves what an editor holds into the user's draft by itself (the working copy on the server, NEVER a
@@ -461,6 +467,8 @@ the seconds after a change (the e2e tests).
 - **The page**: not in a read-only or demo session, with the session ended or offline, in a background tab
   (KiCad gets no frames there), with one of its dialogs open, during Save to PDM (also from another window: it asks
   this one to save, then this one waits for its end, 60 s at most), checks, exports, imports.
+- **At the latest after 2 minutes** (10 where KiCad stands still for over 2 s to write the file, or for a board over 10 MB until that is measured): a change that old no longer waits for the 3 s of rest, only for a moment between two actions (0.3 s after the last
+  key, press or wheel, looked for four times a second). Everything else above still holds: never during a tool, a dialog or a drag, and the 20-fold wait after a slow save.
 - **Cost**: KiCad writes the file on the editor's main thread, which the page and a hidden editor share: a save waits
   for the pause in both, one at a time. The next one comes at least 20 times the last one's duration later (10
   minutes at most). A save asked for meanwhile (a switch, Save to PDM) waits for the one under way. The console
@@ -479,6 +487,23 @@ the seconds after a change (the e2e tests).
   64 MB of files (`MAX_RETAINED_SAVE_BYTES`): a larger board isn't uploaded by any save, and only the editor's own
   status says so.
 - Tests: `ecadAutosave.test.ts`, `ecadPause.test.ts`, `e2e/ecad-autosave.e2e.ts` (real editor; prints "[autosave-perf]").
+
+## When the editor stops
+
+KiCad's engine can abort (memory full, a fault). Nothing in it can be saved any more. PCBJam's own watch (`recovery/oom-watch.ts`) would leave for the
+airlock page; within the PDM's page it tells the page instead (`host-bridge.ts` `hostStopped`, message `error` with `dead: true`, whether the engine
+was refused memory, its size, a save still on its way). `EcadEditor.tsx` `engineStopped`, pure parts in `ecadAbort.ts`:
+
+- what KiCad had written whole arrives first (`nothing-on-its-way`, however long it takes; the user can cut it short), also when another file of that save is
+  refused; a refused one is only in that editor, so it isn't loaded again before that is saved after all or the user says so; short of memory, the hidden editor is saved and unloaded;
+- the editor is loaded again with its last draft, at most twice in 5 minutes, then only by the user's click;
+- a notice says when and why it stopped, which draft is loaded (each file's `draftAt` in the status, read then) and whether changes are lost. It stays until "I've read this", also after a
+  reload of the page (sessionStorage);
+- the server's log gets `ecad-abort` (editor, build, engine's memory, KiCad's last command, no names of the design). `ecad-freeze` comes when the
+  watchdog finds KiCad stuck, and when it computed for 10 s or more without a break (long tasks: Chrome and Edge only). A freeze that never ends isn't reported.
+
+An older build of the editor still goes through the airlock; framed, that page is answered isolated (`ecadIsolated`), or the browser refuses it.
+Tests: `ecadAbort.test.ts`, `host-bridge-stopped.test.ts`, `e2e/ecad-abort.e2e.ts`.
 
 ## Demo visitors: the demo jail
 
@@ -529,8 +554,8 @@ Editor to page, all with `source: "is1-ecad"`:
 | `{type: "ready", app}` | the editor can be used (load trace `ui:ready`) |
 | `{type: "document", state, error?}` | the board's shared document, which comes after `ready`: `"none"` (a file above 10 MB: made when something needs it), `"building"`, `"ready"`, `"failed"` (drawing and saving go on; `error` says why) |
 | `{type: "dirty", dirty, app, file?}` | the modified state changes, and in answer to `query` |
-| `{type: "settings", why, file, project}` | what became of the project's settings where the user must know: `"same-setting"`, `"first-kept"`, `"put-back"`, `"own-project"` (`ecadSettingsSaid.ts`) |
-| `{type: "notice", why, uuid?, one?, other?}` | what else the user must know, said by the page in their language (`noticeSaid`): `"preparing"`, `"apart"`, `"old-state"`, `"save-board"`, `"same-number"`, `"mixed-up"`, `"not-shared"` |
+| `{type: "settings", why, file, project, rule?}` | what became of the project's settings where the user must know: `"same-setting"`, `"first-kept"`, `"put-back"`, `"own-project"`, `"same-rule"` (with `rule`: its name) (`ecadSettingsSaid.ts`) |
+| `{type: "notice", why, uuid?, one?, other?}` | what else the user must know, said by the page in their language (`noticeSaid`): `"preparing"`, `"apart"`, `"old-state"`, `"save-board"`, `"same-number"`, `"mixed-up"`, `"not-shared"`, `"not-deleted"` (`one`: the file) |
 | `{type: "sheet", file, ok}` | in answer to `{type: "show-sheet", file}`: the sheet is shown; `ok: false`: the open schematic has none in that file |
 | `{type: "saved", files: [paths], at, dirty}` | the PDM committed the PUT of these files (a save), sent as soon as the last upload of that save is confirmed; until then the document counts as unsaved (`dirty`) |
 | `{type: "error", message}` | the wasm instance died (a terminal error); also if `save` cannot run |
@@ -1378,7 +1403,8 @@ bridge) wraps the editor's file system: a `.kicad_sym`, `.kicad_mod`, `.kicad_dr
 in the project folder that KiCad renames into place (its temp-file-then-rename write) or closes
 after opening it for writing is handed to the same save sink (`window.kicadCollab.onSave`), once
 per path and turn of the event loop; the page's own staging (`FS.writeFile`, `createDataFile`),
-temp files, autosaves and paths outside the project are not. E2e `ecad-project-libs`.
+temp files, autosaves and paths outside the project are not. E2e `ecad-project-libs`. A `.kicad_mod` or `.kicad_sym` that KiCad deletes or renames away is
+deleted in the draft (`web/project-file-gone.ts`, `DELETE …/files/{path}`), a design block's files too.
 
 Library files reach the PDM: the page uploads every file a library change wrote (the library,
 the table) into the user's draft with the editor's own save path (`uploadFileBytes`, CAS PUT,

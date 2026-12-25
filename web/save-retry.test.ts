@@ -80,3 +80,54 @@ test("no answer, but it was published after all: the next save's 409 adopts that
   // a plain conflict without an earlier unanswered save is untouched
   assert.deepEqual(await settleAmbiguousSave(deps(3, { bytes: MINE, revision: 4 }).d, "d", MINE, Promise.resolve({ kind: "conflict", message: "y" })), { kind: "conflict", message: "y" });
 });
+
+// The line drops answers, not requests: each save arrives (compared with the revision it is over), and its answer or the question after it can
+// be lost. Nobody else is there, so no save may end as "a newer version is on the server", which blocks the file until the page is loaded again.
+async function flaky(file: string, saves: { answer: boolean; asked: boolean }[]) {
+  const server = { bytes: enc("opened"), revision: 1 };
+  let base = 1;
+  const ends: string[] = [];
+  for (const [i, line] of saves.entries()) {
+    const bytes = enc(`state ${i}`), ok = base === server.revision;
+    if (ok) Object.assign(server, { bytes, revision: server.revision + 1 });
+    const put = !line.answer ? { kind: "unknown", message: "Save state unknown" } : ok ? { kind: "committed" } : { kind: "conflict", message: "Save conflict" };
+    if (put.kind === "committed") base = server.revision;
+    const o = await settleAmbiguousSave({ base, server: async () => (line.asked ? { ...server } : null), adoptBase: (r) => void (base = r), again: async () => {
+      if (base !== server.revision) return { kind: "conflict" };
+      Object.assign(server, { bytes, revision: server.revision + 1 });
+      base = server.revision;
+      return { kind: "committed" };
+    } }, file, bytes, Promise.resolve(put));
+    ends.push(o.kind);
+  }
+  return ends;
+}
+test("bad line: two saves in a row without an answer, the first of which arrived: the third isn't a conflict", async () => {
+  const ends = await flaky("two.kicad_pcb", [{ answer: false, asked: false }, { answer: false, asked: false }, { answer: true, asked: true }]);
+  assert.deepEqual(ends, ["not-committed", "not-committed", "committed"]);
+});
+test("bad line: any order of lost answers, for as long as nobody else saves: never a conflict, and the first clear line saves", async () => {
+  for (let n = 0; n < 4 ** 5; n++) {
+    const lines = Array.from({ length: 5 }, (_, i) => ({ answer: ((n >> (2 * i)) & 1) === 1, asked: ((n >> (2 * i + 1)) & 1) === 1 }));
+    const ends = await flaky(`n${n}.kicad_pcb`, [...lines, { answer: true, asked: true }]);
+    assert.ok(!ends.includes("conflict") && ends.at(-1) === "committed", `${JSON.stringify(lines)}: ${ends}`);
+  }
+});
+test("bad line, and somebody else saves in between: that is a conflict, and theirs is not written over", async () => {
+  const p = "theirs.kicad_pcb", none = { kind: "unknown", message: "Save state unknown" };
+  for (const mine of ["1", "2"]) await settleAmbiguousSave(deps(3, null).d, p, enc(mine), Promise.resolve(none));
+  const { d, adopted } = deps(3, { bytes: enc("theirs"), revision: 5 });
+  const o = await settleAmbiguousSave({ ...d, again: async () => assert.fail("sent over theirs") }, p, enc("3"), Promise.resolve({ kind: "conflict", message: "x" }));
+  assert.deepEqual([o.kind, adopted], ["conflict", []]);
+});
+test("bad line: a save without an answer arrived, and the question after the next save's 409 gets none: that isn't a conflict", async () => {
+  const ends = await flaky("one.kicad_pcb", [{ answer: false, asked: false }, { answer: true, asked: false }, { answer: true, asked: true }]);
+  assert.deepEqual(ends, ["not-committed", "not-committed", "committed"]);
+});
+test("bad line: a save arrives only after the server was asked: the next one goes over it", async () => {
+  const p = "late.kicad_pcb", none = { kind: "unknown", message: "Save state unknown" };
+  assert.equal((await settleAmbiguousSave(deps(3, { bytes: OLD, revision: 3 }).d, p, MINE, Promise.resolve(none))).kind, "not-committed");
+  const { d, adopted } = deps(3, { bytes: MINE, revision: 4 });
+  const o = await settleAmbiguousSave({ ...d, again: async () => ({ kind: "committed" }) }, p, enc("next"), Promise.resolve({ kind: "conflict", message: "x" }));
+  assert.deepEqual([o.kind, adopted], ["committed", [4]]);
+});

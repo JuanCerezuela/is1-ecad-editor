@@ -1,0 +1,718 @@
+diff --git a/web/pcbjam-shared/src/items-wire.ts b/web/pcbjam-shared/src/items-wire.ts
+index 5548c9f..33c9a42 100644
+--- a/web/pcbjam-shared/src/items-wire.ts
++++ b/web/pcbjam-shared/src/items-wire.ts
+@@ -436,6 +436,16 @@ export function itemLibRef(item: KicadItem): string | undefined {
+   return ref === undefined ? undefined : unquoteAtom(ref);
+ }
+ 
++/**
++ * What a rendering for the editor could not show (iS1). With it, a name in an item's body whose item is gone
++ * renders as nothing, and an item that can't be rendered at all is left out; without it either throws, and
++ * everything else in the delta is lost with it.
++ */
++export interface WireRenderReport {
++  missing(root: string, gone: string): void;
++  failed(uuid: string, err: unknown): void;
++}
++
+ /**
+  * Render a `KicadDelta` into the items wire for the editor. `view` must contain
+  * the delta's items AND their descendants (e.g. the post-apply Y items read back)
+@@ -460,6 +470,7 @@ export function deltaToItemsWire(
+   delta: KicadDelta,
+   view: Record<string, KicadItem>,
+   libDefs?: (libId: string) => string | undefined,
++  tell?: WireRenderReport,
+ ): ItemsWireDelta {
+   const removed = new Set(delta.removed);
+ 
+@@ -479,7 +490,7 @@ export function deltaToItemsWire(
+   };
+ 
+   const toWire = (uuid: string): WireItem => {
+-    let sexpr = renderItem({ items: view }, uuid);
++    let sexpr = renderItem({ items: view }, uuid, tell && { onMissingItem: (gone) => tell.missing(uuid, gone) });
+     const parent = view[uuid]?.parent ?? null;
+     if (libDefs && parent === null) {
+       const item = view[uuid];
+@@ -505,9 +516,19 @@ export function deltaToItemsWire(
+   // An added root's sexpr already carries every descendant — drop echoes.
+   for (const root of added) changed.delete(root);
+ 
++  const each = (uuids: Set<string>): WireItem[] =>
++    [...uuids].flatMap((uuid) => {
++      if (!tell) return [toWire(uuid)];
++      try {
++        return [toWire(uuid)];
++      } catch (err) {
++        tell.failed(uuid, err); // this one only: the others are for the editor all the same
++        return [];
++      }
++    });
+   return {
+-    added: [...added].map(toWire),
+-    changed: [...changed].map(toWire),
++    added: each(added),
++    changed: each(changed),
+     removed: delta.removed,
+   };
+ }
+diff --git a/web/pcbjam-shared/src/kicad-doc.ts b/web/pcbjam-shared/src/kicad-doc.ts
+index d40c328..4223d17 100644
+--- a/web/pcbjam-shared/src/kicad-doc.ts
++++ b/web/pcbjam-shared/src/kicad-doc.ts
+@@ -302,7 +302,8 @@ function renderSlot(
+ ): string {
+   if ("atom" in slot) return slot.atom;
+   if ("item" in slot) {
+-    if (!items[slot.item] && opts?.onMissingItem) {
++    // Without a type it is as good as gone: what it would render as makes its whole parent unreadable (iS1).
++    if (!items[slot.item]?.type && opts?.onMissingItem) {
+       opts.onMissingItem(slot.item);
+       return "";
+     }
+@@ -321,6 +322,7 @@ function renderItemInner(
+   if (seen.has(uuid)) throw new Error(`renderItem: cycle through item ${uuid}`);
+   const item = items[uuid];
+   if (!item) throw new Error(`renderItem: missing item ${uuid}`);
++  if (!item.type && opts?.onMissingItem) throw new Error(`renderItem: item ${uuid} has no type`);
+   seen.add(uuid);
+   const inner = renderSlots(item.body, items, seen, opts);
+   seen.delete(uuid);
+@@ -328,8 +330,8 @@ function renderItemInner(
+ }
+ 
+ /** Render a single item (and its nested items) back to s-expr text. */
+-export function renderItem(doc: Pick<KicadDoc, "items">, uuid: string): string {
+-  return renderItemInner(doc.items, uuid, new Set());
++export function renderItem(doc: Pick<KicadDoc, "items">, uuid: string, opts?: RenderDocOptions): string {
++  return renderItemInner(doc.items, uuid, new Set(), opts);
+ }
+ 
+ /**
+diff --git a/web/pcbjam-shared/src/kicad-y.ts b/web/pcbjam-shared/src/kicad-y.ts
+index 8a97e8d..29aedf0 100644
+--- a/web/pcbjam-shared/src/kicad-y.ts
++++ b/web/pcbjam-shared/src/kicad-y.ts
+@@ -1072,6 +1072,8 @@ export function repairLayoutY(ydoc: Y.Doc, origin?: unknown): boolean {
+ export function deltaFromYEvents(
+   items: KicadYItems,
+   events: Array<Y.YEvent<Y.Map<unknown>>>,
++  /** Told of an item that can't be read, which is left out (iS1); without it that throws, and all of them are lost. */
++  onSkip?: (uuid: string, err: unknown) => void,
+ ): KicadDelta {
+   const added = new Set<string>();
+   const updated = new Set<string>();
+@@ -1101,15 +1103,18 @@ export function deltaFromYEvents(
+   }
+ 
+   const delta = emptyKicadDelta();
+-  for (const uuid of added) {
++  const read = (uuid: string, into: Array<{ uuid: string } & KicadItem>): void => {
+     const ym = items.get(uuid);
+-    if (ym) delta.added.push({ uuid, ...yToItem(ym) });
+-  }
+-  for (const uuid of updated) {
+-    if (removed.has(uuid)) continue;
+-    const ym = items.get(uuid);
+-    if (ym) delta.updated.push({ uuid, ...yToItem(ym) });
+-  }
++    if (!ym) return;
++    try {
++      into.push({ uuid, ...yToItem(ym) });
++    } catch (err) {
++      if (!onSkip) throw err;
++      onSkip(uuid, err);
++    }
++  };
++  for (const uuid of added) read(uuid, delta.added);
++  for (const uuid of updated) if (!removed.has(uuid)) read(uuid, delta.updated);
+   delta.removed.push(...removed);
+   return delta;
+ }
+diff --git a/web/standalone/src/wasm/collab/is1-gone-items.test.ts b/web/standalone/src/wasm/collab/is1-gone-items.test.ts
+new file mode 100644
+index 0000000..c8448b4
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-gone-items.test.ts
+@@ -0,0 +1,240 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import * as Y from "yjs";
++import { kicadItemsMap, parseItemsWireDelta, renderItem, sexprToItems, unwrapWireItem, yToItemUnchecked, type KicadItem } from "@pcbjam/shared";
++import { bindKicadCollab, type KicadBinding, type KicadItemsBridge } from "./kicad-binding";
++
++// Edits of the same part that cross between windows (patches/pcbjam/0033): every window ends with the same board as the document,
++// no window loses a message, and what can't be shown is said. The binding from before instead: OLD_BINDING=./kicad-binding-old
++// (then it fails, and counts). More of it: ROUNDS=3000, DEPTH=5.
++const bind = process.env.OLD_BINDING ? ((await import(/* @vite-ignore */ process.env.OLD_BINDING)) as { bindKicadCollab: typeof bindKicadCollab }).bindKicadCollab : bindKicadCollab;
++
++interface Pad { u: string; x: number }
++interface Part { x: number; pads?: Pad[] }
++const U = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
++const text = (u: string, p: Part) => (p.pads ? `(footprint "L:R" (uuid "${u}") (at ${p.x} 2) ${p.pads.map((k) => `(pad "1" smd rect (at ${k.x} 0) (uuid "${k.u}"))`).join(" ")})` : `(segment (start 0 0) (end ${p.x} 1) (width 0.2) (uuid "${u}"))`);
++const at = (it: KicadItem) => Number((it.body.find((s) => "k" in s && (s.k === "at" || s.k === "end")) as unknown as { v: { atom: string }[] }).v[0]!.atom);
++const parse = (sexpr: string): [string, Part] => {
++  const { uuid, items } = sexprToItems(unwrapWireItem(sexpr)), root = items[uuid]!;
++  return [uuid, root.type === "footprint" ? { x: at(root), pads: Object.keys(items).filter((id) => id !== uuid).map((u) => ({ u, x: at(items[u]!) })) } : { x: at(root) }];
++};
++type Change = [uuid: string, before: Part | undefined, after: Part | undefined];
++
++/** KiCad in one window: applies as doApplyItems does (pcbnew_embind.cpp), undoes only its own, reports what it changed itself. */
++class Win implements KicadItemsBridge {
++  board = new Map<string, Part>();
++  doc = new Y.Doc();
++  binding!: KicadBinding;
++  inbox: Uint8Array[] = [];
++  threw: string[] = [];
++  past: Change[][] = [];
++  future: Change[][] = [];
++  private waiting: string[] = [];
++  private sink: (json: string) => void = () => undefined;
++  private resolve: (json: string) => string = (j) => j;
++  snapshotItems() { return JSON.stringify({ added: [...this.board].map(([u, p]) => ({ sexpr: text(u, p), parent: null })), changed: [], removed: [] }); }
++  applyItems(json: string) { this.waiting.push(json); }
++  onItems(cb: (json: string) => void) { this.sink = cb; }
++  onResolve(cb: (json: string) => string) { this.resolve = cb; }
++  private put(changes: Change[]) {
++    const wire = { added: [] as object[], changed: [] as object[], removed: [] as string[] };
++    for (const [u, , to] of changes) {
++      if (!to) { if (this.board.delete(u)) wire.removed.push(u); continue; }
++      (this.board.has(u) ? wire.changed : wire.added).push({ sexpr: text(u, to), parent: null });
++      this.board.set(u, to);
++    }
++    if (wire.added.length + wire.changed.length + wire.removed.length) this.sink(JSON.stringify(wire));
++  }
++  edit(changes: [string, Part | undefined][]) {
++    const all = changes.map(([u, to]): Change => [u, this.board.get(u), to]);
++    this.past.push(all);
++    this.future = [];
++    this.put(all);
++  }
++  undo(redo = false) {
++    const all = (redo ? this.future : this.past).pop();
++    if (!all) return;
++    (redo ? this.past : this.future).push(all);
++    // What another window deleted meanwhile isn't there to be changed back.
++    this.put(all.map(([u, a, b]): Change => (redo ? [u, a, b] : [u, b, a])).filter(([u, from]) => !from || this.board.has(u)));
++  }
++  /** The document's messages. */
++  hear() {
++    for (const u of this.inbox.splice(0)) try { Y.applyUpdate(this.doc, u, "net"); } catch (e) { this.threw.push(String(e)); }
++  }
++  /** KiCad gets to what it was handed. */
++  apply() {
++    for (const json of this.waiting.splice(0)) {
++      const w = parseItemsWireDelta(this.resolve(json));
++      for (const id of w.removed) {
++        if (this.board.delete(id)) continue;
++        for (const [u, p] of this.board) if (p.pads?.some((k) => k.u === id)) this.board.set(u, { ...p, pads: p.pads.filter((k) => k.u !== id) });
++      }
++      for (const x of [...w.added, ...w.changed])
++        try {
++          if (/^\(pad /.test(x.sexpr)) continue; // KiCad's parser refuses one without its part ("blob parse failed"): the part is gone
++          const [u, p] = parse(x.sexpr);
++          for (const [r, q] of this.board) if (q.pads?.some((k) => k.u === u)) this.board.delete(r);
++          this.board.set(u, p);
++        } catch (e) { this.threw.push(String(e)); }
++    }
++  }
++}
++function windows(n: number, start: [string, Part][], clients: number[]) {
++  const first = new Win();
++  first.board = new Map(start);
++  first.binding = bindKicadCollab(first.doc, first);
++  first.binding.seed();
++  first.doc.getMap("kdoc_meta").set("root", "kicad_pcb"); // as every board's: one with nothing left on it is still one
++  const state = Y.encodeStateAsUpdate(first.doc);
++  const wins = Array.from({ length: n }, () => new Win());
++  wins.forEach((w, i) => {
++    w.doc.clientID = clients[i]!;
++    w.board = new Map(start);
++    Y.applyUpdate(w.doc, state, "net");
++    w.binding = bind(w.doc, w);
++    w.binding.seed(undefined, { editorMatchesDoc: true });
++    w.doc.on("update", (u: Uint8Array, from: unknown) => { if (from !== "net") for (const o of wins) if (o !== w) o.inbox.push(u); });
++  });
++  return wins;
++}
++const settle = (wins: Win[]) => { for (let i = 0; i < 4; i++) for (const w of wins) w.hear(), w.apply(); };
++/** A board as one string; pads by their place, for a pasted copy has other numbers inside in the window that made it. */
++const shown = (board: Map<string, Part>) => JSON.stringify([...board].map(([u, p]) => [u, p.x, p.pads?.map((k) => k.x).sort()]).sort());
++const itemsOf = (doc: Y.Doc) => Object.fromEntries([...kicadItemsMap(doc)].map(([id, ym]) => [id, yToItemUnchecked(ym)]));
++const documentShows = (doc: Y.Doc) => {
++  const items = itemsOf(doc);
++  return shown(new Map(Object.keys(items).filter((id) => items[id]!.parent === null).map((id) => parse(renderItem({ items }, id, { onMissingItem: () => undefined })))));
++};
++const dangling = (doc: Y.Doc) => { const items = itemsOf(doc); return Object.values(items).flatMap((it) => it.body.filter((s) => "item" in s && !items[s.item])).length; };
++/** A window that only looks, open with the file before there was a document (0019), is given this one: its board, and what it threw. */
++const lateViewer = (doc: Y.Doc, file: [string, Part][]) => {
++  const w = new Win();
++  w.board = new Map(file);
++  w.binding = bind(w.doc, w, { readOnly: true });
++  w.binding.seed();
++  w.inbox.push(Y.encodeStateAsUpdate(doc));
++  w.hear(); w.apply();
++  expect(Y.encodeStateVector(w.doc)).toEqual(Y.encodeStateVector(doc)); // it wrote nothing
++  return w;
++};
++
++let said: string[] = [];
++beforeEach(() => { said = []; vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) => void said.push(a.join(" "))); });
++afterEach(() => vi.restoreAllMocks());
++
++const FP = U(0xf0), P = (n: number) => U(0xa0 + n), START: [string, Part][] = [[FP, { x: 1, pads: [{ u: P(1), x: 1 }, { u: P(2), x: 2 }] }]];
++const step = (w: Win, what: string): boolean => {
++  const p = w.board.get(FP);
++  if (what === "undo") { if (!w.past.length) return false; w.undo(); return true; }
++  if (what === "redo") { if (!w.future.length) return false; w.undo(true); return true; }
++  if (what === "hears") { if (!w.inbox.length) return false; w.hear(); return true; }
++  if (what === "applies") { const { waiting } = w as unknown as { waiting: string[] }; if (!waiting.length) return false; w.apply(); return true; }
++  if (!p) return false;
++  if (what === "deletes the part") w.edit([[FP, undefined]]);
++  else if (what === "moves the part") w.edit([[FP, { ...p, x: p.x + w.doc.clientID * 10 }]]);
++  else if (what === "deletes a pad") { if (!p.pads!.length) return false; w.edit([[FP, { ...p, pads: p.pads!.slice(1) }]]); }
++  else if (what === "adds a pad") { if (p.pads!.some((k) => k.u === P(3))) return false; w.edit([[FP, { ...p, pads: [...p.pads!, { u: P(3), x: 3 }] }]]); }
++  else throw new Error(what);
++  return true;
++};
++/** `null`: a step wasn't possible. */
++const play = (steps: string[], clients: number[]) => {
++  const wins = windows(2, START, clients);
++  for (const s of steps) if (!step(wins[s[0] === "A" ? 0 : 1]!, s.slice(2))) return null;
++  settle(wins);
++  return wins;
++};
++const orders = [[1, 2], [2, 1]];
++
++describe("edits of one part that cross", () => {
++  const all = (p: number[], x = 1) => shown(new Map([[FP, { x, pads: p.map((n) => ({ u: P(n), x: n })) }]]));
++  it.each([
++    // The shortest there are (none of three steps): both delete the same, B before KiCad there has shown it that A did, and B undoes it.
++    ["both delete the part, one undoes it: it is back, with its pads", ["A deletes the part", "B hears", "B deletes the part", "B undo"], all([1, 2]), 0],
++    ["both delete a pad, one undoes it", ["A deletes a pad", "B hears", "B deletes a pad", "B undo"], all([1, 2]), 0],
++    ["one deletes a pad, the other the part, and undoes it", ["A deletes a pad", "B hears", "B deletes the part", "B undo"], null, 0],
++    ["one moves it, both delete it, one undoes it", ["A deletes the part", "B moves the part", "B hears", "B deletes the part", "B undo"], null, 0],
++    // A brings the part back whole, B's last word on the pad is that it is deleted: the part names it, and it is gone.
++    ["one deletes the part and undoes it, the other a pad, undoes it and does it again", ["A deletes the part", "A undo", "B deletes a pad", "B undo", "B redo"], null, 1],
++  ] as [string, string[], string | null, number][])("%s", (_, steps, ends, names) => {
++    let most = 0;
++    for (const clients of orders) {
++      const [a, b] = play(steps, clients)!;
++      expect([a!.threw, b!.threw]).toEqual([[], []]);
++      expect(shown(a!.board)).toBe(documentShows(a!.doc));
++      expect(shown(b!.board)).toBe(shown(a!.board));
++      const late = lateViewer(a!.doc, START);
++      expect([shown(late.board), late.threw]).toEqual([shown(a!.board), []]);
++      if (ends) expect(shown(a!.board)).toBe(ends);
++      most = Math.max(most, dangling(a!.doc));
++      if (dangling(a!.doc)) expect(said.join("\n")).toMatch(new RegExp(`${FP} names an item that is gone \\(${P(1)}\\)`));
++    }
++    expect(most).toBe(names);
++  });
++
++  const DEPTH = Number(process.env.DEPTH ?? 4);
++  it(`every sequence of up to ${DEPTH} steps in two windows`, () => {
++    const steps = ["A", "B"].flatMap((w) => ["deletes the part", "moves the part", "deletes a pad", "adds a pad", "undo", "redo", "hears", "applies"].map((s) => `${w} ${s}`));
++    const n = { sequences: 0, names: 0, threw: 0, unequal: 0 }, first: string[] = [];
++    const go = (done: string[]) => {
++      for (const s of steps) {
++        if (!done.length && s[0] === "B") continue;
++        const now = [...done, s], runs = orders.map((o) => play(now, o));
++        if (!runs.some(Boolean)) continue; // (one order can allow a step the other doesn't)
++        for (const w of runs) {
++          if (!w) continue;
++          n.sequences++;
++          if (dangling(w[0]!.doc)) n.names++;
++          const threw = w.some((x) => x.threw.length > 0), unequal = w.some((x) => shown(x.board) !== documentShows(w[0]!.doc));
++          if (threw) n.threw++;
++          if (unequal) n.unequal++;
++          if ((threw || unequal) && first.length < 5) first.push(now.join(", "));
++        }
++        if (now.length < DEPTH) go(now);
++      }
++    };
++    go([]);
++    process.stdout.write(`${JSON.stringify(n)}\n`);
++    expect({ ...n, first }).toMatchObject({ threw: 0, unequal: 0, first: [] });
++  }, 600_000);
++
++  const ROUNDS = Number(process.env.ROUNDS ?? 150);
++  it(`three windows, ${ROUNDS} boards of six items, 40 steps each, and one that looks and gets the document at the end: all boards are the document's`, () => {
++    const n = { boards: 0, steps: 0, threw: 0, boardsWithNames: 0, unequalBoards: 0 }, first: string[] = [];
++    for (let round = 0; round < ROUNDS; round++) {
++      let seed = round * 7919 + 1, last = 0;
++      const rnd = (k: number) => (seed = (seed * 48271) % 2147483647) % k, id = () => U(++last), pad = (): Pad => ({ u: id(), x: ++last });
++      const part = (): Part => (rnd(3) ? { x: rnd(99), pads: Array.from({ length: 1 + rnd(3) }, pad) } : { x: rnd(99) });
++      const file = Array.from({ length: 6 }, (): [string, Part] => [id(), part()]), wins = windows(3, file, [11, 22, 33]);
++      const log: string[] = [];
++      for (let k = 0; k < 40; k++) {
++        const i = rnd(3), w = wins[i]!, ids = [...w.board.keys()], u = ids[rnd(ids.length || 1)], p = u ? w.board.get(u)! : undefined, what = rnd(11);
++        n.steps++;
++        if (what === 0) w.edit([[id(), part()]]);
++        else if (what === 1 || what === 2) w.undo();
++        else if (what === 3) w.undo(true);
++        else if (!u || !p) continue;
++        else if (what <= 5) w.edit([[u, undefined]]);
++        else if (what === 6) w.edit([[u, { ...p, x: rnd(99) }]]);
++        else if (what === 7) w.edit(ids.filter(() => rnd(2)).map((q) => [q, rnd(3) ? { ...w.board.get(q)!, x: rnd(99) } : undefined]));
++        else if (p.pads) {
++          if (what === 8 && p.pads.length) w.edit([[u, { ...p, pads: p.pads.filter((_, j) => j !== 0) }]]);
++          else if (what === 9) w.edit([[u, { ...p, pads: [...p.pads, pad()] }]]);
++          else w.edit([[u, { ...p, pads: p.pads.map(() => pad()) }]]); // the part anew from the library
++        }
++        log.push(`${i}:${what}:${u?.slice(-3)}`);
++        for (const o of wins) { if (rnd(3) === 0) o.hear(); if (rnd(3) === 0) o.apply(); }
++      }
++      settle(wins);
++      wins.push(lateViewer(wins[0]!.doc, file));
++      n.boards++;
++      n.threw += wins.reduce((s, w) => s + w.threw.length, 0);
++      if (dangling(wins[0]!.doc)) n.boardsWithNames++;
++      if (wins.some((w) => shown(w.board) !== documentShows(wins[0]!.doc))) { n.unequalBoards++; if (first.length < 3) first.push(`board ${round}: document ${documentShows(wins[0]!.doc)}\n${wins.map((w) => shown(w.board)).join("\n")}`); }
++      expect(documentShows(wins[1]!.doc)).toBe(documentShows(wins[0]!.doc));
++      expect(documentShows(wins[2]!.doc)).toBe(documentShows(wins[0]!.doc));
++    }
++    process.stdout.write(`${JSON.stringify(n)}\n`);
++    expect({ ...n, first }).toMatchObject({ threw: 0, unequalBoards: 0, first: [] });
++  }, 600_000);
++});
+diff --git a/web/standalone/src/wasm/collab/is1-kept-children.test.ts b/web/standalone/src/wasm/collab/is1-kept-children.test.ts
+index 59a347a..b87dcfc 100644
+--- a/web/standalone/src/wasm/collab/is1-kept-children.test.ts
++++ b/web/standalone/src/wasm/collab/is1-kept-children.test.ts
+@@ -9,6 +9,9 @@ import { lateDocument } from "./is1-late-document";
+ // One edit costs what it changes (patches/pcbjam/0023): the same documents, native views and messages as from a binding that reads
+ // the whole document for every edit, as it was before; and no more items looked at on a big board than on a small one.
+ // The old file itself instead (copied from before the patch): OLD_BINDING=./kicad-binding-old. More of it: ROUNDS=300.
++// Against that file every other board is a calm one: nothing crosses and no number is used twice, and it is compared to its end. The rest is
++// compared until edits cross in it in one of the ways patch 0024 mends (`crossed`), and no further. What the old file left over in what
++// KiCad last had (a pad its part doesn't name, a name without its pad) isn't compared: it is what made edits get lost.
+ 
+ type Bind = typeof bindKicadCollab;
+ let old: Bind;
+@@ -85,6 +88,22 @@ const sorted = (json: string) => { const w = parseItemsWireDelta(json); return {
+ const bodies = (doc: Y.Doc) => Object.fromEntries([...kicadItemsMap(doc)].map(([id, ym]) => [id, yToItemUnchecked(ym)]));
+ const layoutOf = (doc: Y.Doc) => doc.getArray("kdoc_layout").toJSON();
+ 
++/** What KiCad last had; against the old file only what is inside a part and named by it. */
++function had(binding: KicadBinding) {
++  const base = binding.nativeBaseline()!, view = base.view;
++  if (!process.env.OLD_BINDING) return { ...base };
++  const kept: Record<string, KicadItem> = {};
++  const keep = (u: string): void => {
++    const less = (b: KicadItem["body"]): KicadItem["body"] => b.flatMap((s): KicadItem["body"] => {
++      if ("item" in s) return view[s.item]?.parent === u ? (keep(s.item), [s]) : [];
++      return "k" in s ? [{ ...s, v: less(s.v) }] : [s];
++    });
++    kept[u] = { type: view[u]!.type, parent: view[u]!.parent, body: less(view[u]!.body) };
++  };
++  for (const u of Object.keys(view)) if (view[u]!.parent === null) keep(u);
++  return { ...base, view: kept };
++}
++
+ /** What is kept answers as a look at everything does; without having looked at everything. */
+ function checkKept(doc: Y.Doc, binding: KicadBinding) {
+   const by = (all: Record<string, { parent: string | null }>) => {
+@@ -107,8 +126,9 @@ describe("the same as before, for every edit", () => {
+   const ROUNDS = Number(process.env.ROUNDS ?? 20), STEPS = 40;
+   it(`three windows, ${ROUNDS} boards, ${STEPS} steps each: edits, undo, redo, late messages, groups, definitions, a window closed and opened`, async () => {
+     const done: Record<string, number> = {};
+-    let compared = 0, readAgain = 0, thrown = 0;
+-    // Two edits that cross can leave a part naming a pad that is gone; showing that throws, before as now: the same in both.
++    let compared = 0, readAgain = 0, thrown = 0, stepsCompared = 0, calmSteps = 0;
++    const parted: Record<string, number> = {};
++    // Nothing may (patch 0024); in the old file a part that names a pad that is gone does.
+     const either = (o: { kicad: Kicad }, f: () => void) => {
+       try { f(); } catch (e) { thrown++; o.kicad.threw.push(String(e)); }
+     };
+@@ -181,6 +201,9 @@ describe("the same as before, for every edit", () => {
+       model[1] = new Map(structuredClone(model[0]!)); model[2] = new Map(structuredClone(model[0]!));
+ 
+       const past: { win: number; back: [string, Root | undefined][]; forth: [string, Root | undefined][] }[][] = [[], [], []], future: typeof past = [[], [], []];
++      // A calm one: everything arrives at once, nothing waits for KiCad.
++      const calm = round % 2 === 1;
++      const moved = new Set<string>(), named = [new Set<string>(), new Set<string>(), new Set<string>()];
+       for (let step = 0; step < STEPS; step++) {
+         const win = rnd(3), mine = model[win]!, ids = [...mine.keys()], pick = () => ids[rnd(ids.length)]!;
+         const next: [string, Root | undefined][] = [];
+@@ -193,13 +216,14 @@ describe("the same as before, for every edit", () => {
+         else if (what === "move" && ids.length) change(pick(), (r) => (r.x = rnd(99)));
+         else if (what === "many") for (const u of ids) rnd(3) || (rnd(5) ? change(u, (r) => (r.x = rnd(99))) : next.push([u, undefined]));
+         else if (what === "inside" && withKids().length) change(withKids()[rnd(withKids().length)]!, (r) => { const k = rnd(r.kids.length), how = rnd(3); how === 0 ? r.kids.splice(k, 1) : how === 1 ? r.kids.push({ u: id(), x: 1 }) : (r.kids[k]!.x = rnd(50)); });
+-        else if (what === "between" && withKids().length > 1) {
++        else if (what === "between" && !calm && withKids().length > 1) {
+           // A pad goes from one part to another, or stands alone, by its number.
+           const from = withKids()[0]!, to = withKids()[1]!, k = structuredClone((mine.get(from) as { kids: Kid[] }).kids[0]!);
+           change(from, (r) => r.kids.shift());
++          moved.add(k.u), k.text && moved.add(k.text.u);
+           if (rnd(3)) change(to, (r) => r.kids.push(k));
+           else next.push([k.u, { t: "track", x: k.x }]);
+-        } else if (what === "copy" && withKids().length) next.push([id(), structuredClone(mine.get(withKids()[0]!)!)]); // KiCad's copies keep the numbers inside
++        } else if (what === "copy" && !calm && withKids().length) next.push([id(), structuredClone(mine.get(withKids()[0]!)!)]); // KiCad's copies keep the numbers inside
+         else if (what === "definition") { const u = ids.find((u) => mine.get(u)!.t === "symbol"); if (u) change(u, (r) => ((r as { def: number }).def = rnd(9))); }
+         else if (what === "undo" || what === "redo") {
+           const e = (what === "undo" ? past : future)[win]!.pop();
+@@ -228,24 +252,57 @@ describe("the same as before, for every edit", () => {
+           if (!r) mine.delete(u), report.removed.push(u);
+           else report[mine.has(u) ? "changed" : "added"].push(text(u, r)), mine.set(u, r);
+         }
+-        const deliver = [rnd(3), rnd(3), rnd(3)], twice = rnd(6) === 0, back = rnd(5) === 0, apply = [rnd(2), rnd(2), rnd(2)];
++        // Told from the old side alone: what 0024 does otherwise can't excuse itself.
++        let crossed = "";
++        const oldWins = worlds[0]!.wins;
++        const willApply = (o: (typeof oldWins)[0]) => { if (o.kicad.waiting.some((j) => parseItemsWireDelta(j).removed.some((u) => kicadItemsMap(o.doc).has(u)))) crossed ||= "deleted, and back before KiCad was told"; };
++        if (process.env.OLD_BINDING) {
++          const o = oldWins[win]!, view = o.binding.nativeBaseline()!.view;
++          if (next.some(([u]) => u in view && !kicadItemsMap(o.doc).has(u))) crossed ||= "edited here, and deleted by another before KiCad was told";
++        }
++        const soon = (now: number, later: number) => (calm ? now : later);
++        const deliver = [0, 0, 0].map(() => soon(2, rnd(3))), twice = rnd(6) === 0, back = rnd(5) === 0, apply = [0, 0, 0].map(() => soon(1, rnd(2)));
+         for (const [i, w] of worlds.entries()) {
+           for (const [u, r] of next) r ? w.wins[win]!.kicad.board.set(u, text(u, r)) : w.wins[win]!.kicad.board.delete(u);
+           if (next.length) w.wins[win]!.kicad.report(report);
++          if (what === "reopen" && !i) willApply(w.wins[win]!);
+           act?.(w, i);
+           w.wins.forEach((o, k) => {
+             if (deliver[k] === 0) return;
+             const us = o.inbox.splice(0, deliver[k] === 1 ? 2 : Infinity);
+             for (const u of back ? us.reverse() : us) { hear(o, u); if (twice) hear(o, u); }
+           });
+-          w.wins.forEach((o, k) => apply[k] && o.kicad.apply());
++          w.wins.forEach((o, k) => { if (apply[k]) { if (!i) willApply(o); o.kicad.apply(); } });
++        }
++        if (process.env.OLD_BINDING) {
++          const broken = oldWins.some((o) => { const all = bodies(o.doc), names = (b: KicadItem["body"], in_: string): boolean => b.some((s) => ("item" in s ? !all[s.item]?.type || all[s.item]!.parent !== in_ : "k" in s && names(s.v, in_))); return o.kicad.threw.length > 0 || Object.entries(all).some(([u, it]) => !it.type || names(it.body, u)); });
++          // KiCad has the part without the pad, or no part any more, and the old view of KiCad still has the pad.
++          const stale = oldWins.some((o) => { const view = o.binding.nativeBaseline()?.view ?? {}; return Object.entries(view).some(([u, it]) => it.parent !== null && !JSON.stringify(view[it.parent]?.body ?? []).includes(`{"item":"${u}"}`)); });
++          if (stale) crossed ||= "KiCad deleted a pad the document had lost already";
++          // The other way round: the pad is gone from the old view of KiCad, and its part there still names it. (A pad that goes to another
++          // part in one edit leaves the same in the window that did it, without anything crossing: that is as before, and stays compared.)
++          oldWins.forEach((o, k) => {
++            const view = o.binding.nativeBaseline()?.view ?? {}, now = new Set<string>();
++            const names = (b: KicadItem["body"]): void => b.forEach((s) => { if ("item" in s) { if (!view[s.item]) now.add(s.item); } else if ("k" in s) names(s.v); });
++            for (const it of Object.values(view)) names(it.body);
++            const own = k === win && ["between", "undo", "redo"].includes(what);
++            if ([...now].some((u) => !named[k]!.has(u) && !(own && moved.has(u)))) crossed ||= "a pad deleted elsewhere is still named in what KiCad has";
++            named[k] = now;
++          });
++          if (broken) crossed ||= "a part names a pad that is gone or in another part, or an item has no type";
++          // On a calm board only this: the undo of the document (the app has none) brings half of an item back that another window deleted.
++          const half = oldWins.some((o) => o.kicad.threw.length > 0 || Object.values(bodies(o.doc)).some((it) => !it.type));
++          if (calm) crossed = half ? "calm board: half an item is back" : "";
++          if (crossed) { parted[crossed] = (parted[crossed] ?? 0) + 1; break; }
+         }
++        stepsCompared++;
++        if (calm) calmSteps++;
+         for (const k of [0, 1, 2]) {
+           const [a, b] = [worlds[0]!.wins[k]!, worlds[1]!.wins[k]!], at = `board ${round}, step ${step} (${what}), window ${k}`;
+           expect(bodies(b.doc), at).toEqual(bodies(a.doc));
+           expect(layoutOf(b.doc), at).toEqual(layoutOf(a.doc));
+           expect(kicadLibSymbolsMap(b.doc).toJSON(), at).toEqual(kicadLibSymbolsMap(a.doc).toJSON());
+-          expect({ ...b.binding.nativeBaseline() }, at).toEqual({ ...a.binding.nativeBaseline() });
++          expect(had(b.binding), at).toEqual(had(a.binding));
+           expect(b.kicad.heard.map(sorted), at).toEqual(a.kicad.heard.map(sorted));
+           expect([...b.kicad.board], at).toEqual([...a.kicad.board]);
+           expect(b.kicad.threw, at).toEqual(a.kicad.threw);
+@@ -263,8 +320,9 @@ describe("the same as before, for every edit", () => {
+       }
+       for (const o of worlds[1]!.wins) readAgain = Math.max(readAgain, keptChildren(o.doc).reads);
+     }
+-    process.stdout.write(`${JSON.stringify(done)}; ${compared} messages compared; ${thrown / 2} updates that throw in both; read whole at most ${readAgain} time(s) per document\n`);
++    process.stdout.write(`${JSON.stringify(done)}; ${compared} messages compared; ${stepsCompared} steps, ${calmSteps} of them on calm boards, ${thrown} updates that throw; crossed: ${JSON.stringify(parted)}; read whole at most ${readAgain} time(s) per document\n`);
+     for (const what of ["add", "delete", "move", "inside", "between", "copy", "many", "definition", "undo", "redo", "agent", "agent undo", "reopen"]) expect(done[what], what).toBeGreaterThan(0);
++    if (!process.env.OLD_BINDING) expect(thrown).toBe(0);
+     expect(readAgain).toBeLessThanOrEqual(1); // opened with something in it: once
+   }, 600_000);
+ });
+diff --git a/web/standalone/src/wasm/collab/kicad-binding.ts b/web/standalone/src/wasm/collab/kicad-binding.ts
+index 48c7d8e..626723a 100644
+--- a/web/standalone/src/wasm/collab/kicad-binding.ts
++++ b/web/standalone/src/wasm/collab/kicad-binding.ts
+@@ -33,6 +33,7 @@ import {
+   type KicadItem,
+   type KicadYItems,
+   type WireItem,
++  type WireRenderReport,
+ } from "@pcbjam/shared";
+ import { clog, cwarn } from "./debug";
+ import { keptChildren, liveItems } from "./is1-kept-children";
+@@ -156,6 +157,22 @@ export interface SeedOptions {
+ /** An item of a view as a value of its own: it stays what it is when the doc changes. */
+ const plainItem = (it: KicadItem): KicadItem => ({ type: it.type, parent: it.parent, body: it.body });
+ 
++/** A body without the names of the items `gone` says; the same one when there are none. */
++function withoutRefs(body: KicadItem["body"], gone: (uuid: string) => boolean): KicadItem["body"] {
++  let out: KicadItem["body"] | undefined;
++  body.forEach((slot, i) => {
++    let now: typeof slot | undefined = slot;
++    if ("item" in slot) now = gone(slot.item) ? undefined : slot;
++    else if ("k" in slot) {
++      const v = withoutRefs(slot.v, gone);
++      if (v !== slot.v) now = { k: slot.k, v };
++    }
++    if (now !== slot) out ??= body.slice(0, i);
++    if (out && now) out.push(now);
++  });
++  return out ?? body;
++}
++
+ /** Root ancestor of `uuid` within `view` (cycle-guarded; dangling chains stop). */
+ function liftRoot(view: Record<string, KicadItem>, uuid: string): string {
+   let cur = uuid;
+@@ -278,7 +295,26 @@ export function bindKicadCollab(
+   const foldResolved = (resolved: Record<string, KicadItem>, removed: readonly string[]): void => {
+     if (!nativeView) return;
+     for (const [id, item] of Object.entries(resolved)) setNative(id, item);
+-    for (const id of removed) delete nativeView[id];
++    // In both: a pad that went from one part to another in one edit; as before this.
++    for (const id of removed) if (id in resolved) delete nativeView[id]; else dropNative(id);
++  };
++  /**
++   * An item the editor no longer has goes out of the native view with all that is inside it (iS1), also what the doc
++   * lost before: taken for "the editor still has it, a peer deleted it", it would be dropped when an undo brings it back.
++   * Its parent stops naming it, as in the editor: else the next edit of the parent would write "no longer in it" over a
++   * pad that came back meanwhile.
++   */
++  const dropNative = (id: string): void => {
++    const item = nativeView![id];
++    for (const kid of children.inView(nativeView!)(id)) dropNative(kid);
++    delete nativeView![id];
++    const parent = item?.parent ? nativeView![item.parent] : undefined;
++    if (parent) nativeView![item!.parent!] = { ...plainItem(parent), body: withoutRefs(parent.body, (ref) => ref === id) };
++  };
++  /** Of what is inside `ids`, the editor has only what is in `listed`. */
++  const onlyListed = (ids: Iterable<string>, listed: ReadonlySet<string>): void => {
++    const inside = children.inView(nativeView!);
++    for (const id of ids) for (const kid of inside(id)) if (!listed.has(kid)) dropNative(kid);
+   };
+   /** Fold `roots` and their subtrees from `view` (a payload sent to the editor). */
+   const foldRootsFromView = (
+@@ -288,17 +324,21 @@ export function bindKicadCollab(
+   ): void => {
+     if (!nativeView) return;
+     const inside = children.inDoc(); // every view here is the doc's
++    const listed = new Set<string>();
+     for (const root of roots) {
+       const stack = [root];
+       while (stack.length) {
+         const id = stack.pop()!;
+         const it = view[id];
+         if (!it) continue;
+-        setNative(id, plainItem(it));
++        // As the editor got it: without the names whose items are gone.
++        setNative(id, { ...plainItem(it), body: withoutRefs(it.body, (ref) => !(ref in view)) });
++        listed.add(id);
+         stack.push(...inside(id));
+       }
+     }
+-    for (const id of removed) delete nativeView[id];
++    onlyListed(listed, listed);
++    for (const id of removed) dropNative(id);
+   };
+   const wireRoots = (wire: ItemsWireDelta): string[] =>
+     [...wire.added, ...wire.changed].flatMap((w) => (w.uuid ? [w.uuid] : []));
+@@ -342,6 +382,21 @@ export function bindKicadCollab(
+   const warnSkip = (w: { sexpr: string }, err: unknown): void =>
+     cwarn("wire entry skipped (un-resolvable):", err, w.sexpr.slice(0, 200));
+ 
++  // The other direction (iS1): edits that cross can leave a part naming a pad that is gone. It is shown without it, in every
++  // window alike, for all have the same doc. The name stays in the doc: the pad may be on its way back (an undo in another
++  // window), and a window that cleaned up meanwhile would take it out of the part for good.
++  // Always said in the console, not only with the collab log on; each name once.
++  const told = new Set<string>();
++  const say = (key: string, ...what: unknown[]): void => {
++    if (told.has(key)) return;
++    told.add(key);
++    console.warn("[collab]", ...what);
++  };
++  const tell: WireRenderReport = {
++    missing: (root, gone) => say(`${root} ${gone}`, `${root} names an item that is gone (${gone}): shown without it`),
++    failed: (uuid, err) => say(uuid, `${uuid} can't be shown and is left out:`, err),
++  };
++
+   // DOWN: local editor change → Y.Doc
+   const report = (json: string): void => {
+     if (readOnly) {
+@@ -385,6 +440,7 @@ export function bindKicadCollab(
+       // child riding on it); the queued removal folds it out of the native
+       // view when it executes. A genuinely new item is in neither, so it
+       // still lands; the resolver applies the same policy in the UP direction.
++      const listed = new Set(Object.keys(resolved));
+       const concurrentlyDeleted = new Set<string>();
+       if (nativeView) {
+         for (const it of delta.added) {
+@@ -429,6 +485,7 @@ export function bindKicadCollab(
+         }, ORIGIN);
+       }
+       foldResolved(resolved, delta.removed);
++      if (nativeView) onlyListed(listed, listed);
+     } catch (err) {
+       cwarn("⬇ onItems from wasm: batch failed to apply", err);
+     }
+@@ -489,10 +546,10 @@ export function bindKicadCollab(
+       }
+       return;
+     }
+-    const delta = deltaFromYEvents(items, events);
++    const delta = deltaFromYEvents(items, events, tell.failed);
+     if (isEmptyKicadDelta(delta)) return;
+     const view = live;
+-    const wire = deltaToItemsWire(delta, view, libDefs);
++    const wire = deltaToItemsWire(delta, view, libDefs, tell);
+     if (isEmptyItemsWireDelta(wire)) return;
+     sendToEditor(wire, view, "remote Y change");
+   };
+@@ -526,7 +583,7 @@ export function bindKicadCollab(
+     });
+     if (roots.length === 0) return;
+     const updated = roots.map((uuid) => ({ uuid, ...view[uuid]! }));
+-    const wire = deltaToItemsWire({ added: [], updated, removed: [] }, view, libDefs);
++    const wire = deltaToItemsWire({ added: [], updated, removed: [] }, view, libDefs, tell);
+     if (isEmptyItemsWireDelta(wire)) return;
+     sendToEditor(wire, view, "remote library definition change");
+   };
+@@ -541,7 +598,8 @@ export function bindKicadCollab(
+     try {
+       const wire = parseItemsWireDelta(json);
+       const view = live;
+-      const removed = [...wire.removed];
++      // Deleted, and back since (an undo here, or in another window): the editor keeps it.
++      const removed = wire.removed.filter((uuid) => !(uuid in view));
+       const fresh = (entries: WireItem[]): WireItem[] => {
+         const out: WireItem[] = [];
+         for (const w of entries) {
+@@ -562,6 +620,7 @@ export function bindKicadCollab(
+             { added: [], updated: [{ uuid: w.uuid, ...now }], removed: [] },
+             view,
+             libDefs,
++            tell,
+           ).changed[0];
+           out.push(re ?? w);
+         }
+@@ -690,7 +749,7 @@ export function bindKicadCollab(
+       }
+       // A root that became a child is covered by its new parent's re-apply.
+     }
+-    const catchUp = deltaToItemsWire({ added, updated, removed }, view, libDefs);
++    const catchUp = deltaToItemsWire({ added, updated, removed }, view, libDefs, tell);
+     clog(
+       `seed: doc changed during load → catching up:`,
+       `+${catchUp.added.length} ~${catchUp.changed.length} -${catchUp.removed.length}`,
+@@ -870,6 +929,8 @@ export function bindKicadCollab(
+     const changedRoots = [
+       ...new Set([
+         ...editorDelta.updated.filter((it) => it.uuid in view).map((it) => liftToRoot(it.uuid)),
++        // iS1: the editor has a pad that is gone from the doc, and the part there still names it (`tell`): no body differs, and it would stay.
++        ...editorDelta.added.flatMap((it) => (it.parent !== null && it.parent in view && !(it.uuid in view) ? [liftToRoot(it.parent)] : [])),
+         // Definition-only changes while unwatched leave the item diff empty.
+         ...rootsUsingLibs(view, new Set(opts?.refreshLibIds ?? [])).filter((uuid) =>
+           editorUuids.has(uuid),
+@@ -886,6 +947,7 @@ export function bindKicadCollab(
+       { added: docOnly, updated: changedRoots, removed },
+       view,
+       libDefs,
++      tell,
+     );
+ 
+     clog(

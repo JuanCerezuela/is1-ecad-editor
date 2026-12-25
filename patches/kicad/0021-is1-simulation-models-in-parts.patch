@@ -1,0 +1,66 @@
+iS1: KiCad's table of simulation models is built part by part
+
+Its 17 parts were merged into one function of 1.6 MB when the program was linked (Binaryen puts a
+function that is called once into its caller, whatever its size). The browser's optimising compiler
+needed 3.8 GB for it, for half a second, the first time the table was built. noinline doesn't help:
+it is clang's, and the merging comes after clang (tried with Emscripten 6.0.6: the same bytes).
+Called through a table of pointers the parts stay functions of their own.
+
+diff --git a/eeschema/sim/sim_model_ngspice.cpp b/eeschema/sim/sim_model_ngspice.cpp
+index 776c2f1..8a2a39a 100644
+--- a/eeschema/sim/sim_model_ngspice.cpp
++++ b/eeschema/sim/sim_model_ngspice.cpp
+@@ -348,21 +348,35 @@ const SIM_MODEL_NGSPICE::MODEL_INFO& SIM_MODEL_NGSPICE::ModelInfo( MODEL_TYPE aT
+ NGSPICE_MODEL_INFO_MAP::NGSPICE_MODEL_INFO_MAP()
+ {
+     modelInfos[SIM_MODEL_NGSPICE::MODEL_TYPE::NONE] = {};
+-    addBJT();
+-    addBSIM1();
+-    addBSIM2();
+-    addBSIM3();
+-    addBSIM4();
+-    addB3SOI();
+-    addB4SOI();
+-    addDIODE();
+-    addHFET();
+-    addHICUM2();
+-    addHSIM();
+-    addJFET();
+-    addMES();
+-    addMOS();
+-    addMOS6();
+-    addMOS9();
+-    addVBIC();
++
++    // iS1: called through a table the compiler can't see through. Called by name, each once, they
++    // were all merged into this function by the linker's optimiser (Binaryen, which doesn't know
++    // of noinline): 1.6 MB, for which the browser's optimising compiler needed 3.8 GB.
++    using ADD_MODELS = void ( NGSPICE_MODEL_INFO_MAP::* )();
++
++    static volatile ADD_MODELS parts[] = {
++        &NGSPICE_MODEL_INFO_MAP::addBJT,
++        &NGSPICE_MODEL_INFO_MAP::addBSIM1,
++        &NGSPICE_MODEL_INFO_MAP::addBSIM2,
++        &NGSPICE_MODEL_INFO_MAP::addBSIM3,
++        &NGSPICE_MODEL_INFO_MAP::addBSIM4,
++        &NGSPICE_MODEL_INFO_MAP::addB3SOI,
++        &NGSPICE_MODEL_INFO_MAP::addB4SOI,
++        &NGSPICE_MODEL_INFO_MAP::addDIODE,
++        &NGSPICE_MODEL_INFO_MAP::addHFET,
++        &NGSPICE_MODEL_INFO_MAP::addHICUM2,
++        &NGSPICE_MODEL_INFO_MAP::addHSIM,
++        &NGSPICE_MODEL_INFO_MAP::addJFET,
++        &NGSPICE_MODEL_INFO_MAP::addMES,
++        &NGSPICE_MODEL_INFO_MAP::addMOS,
++        &NGSPICE_MODEL_INFO_MAP::addMOS6,
++        &NGSPICE_MODEL_INFO_MAP::addMOS9,
++        &NGSPICE_MODEL_INFO_MAP::addVBIC,
++    };
++
++    for( volatile ADD_MODELS& part : parts )
++    {
++        ADD_MODELS add = part;
++        ( this->*add )();
++    }
+ }
+\ No newline at end of file

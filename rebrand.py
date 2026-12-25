@@ -118,7 +118,10 @@ if need(f'{SA}/src/main.tsx'):
     write(f'{SA}/src/wasm/collab/is1-late-document.ts', ours('late-document.ts'), 'when a board gets its shared document, and which window makes it (new)')
     write(f'{SA}/src/wasm/collab/is1-late-board.ts', ours('late-board.ts'), "the document from KiCad's own state, in slices (new)")
     write(f'{SA}/src/wasm/collab/is1-late-start.ts', ours('late-start.ts'), 'a board opened without its document, or with that of another window (new)')
+    # One edit costs what it changes, not what the board has (patches/pcbjam/0023 has the calls).
+    write(f'{SA}/src/wasm/collab/is1-kept-children.ts', ours('kept-children.ts'), 'who is inside whom in a shared document, kept from edit to edit (new)')
     # The library editors' files (.kicad_sym, .kicad_mod, lib tables, .kicad_dru) go through the save hook too.
+    write(f'{SA}/src/lib/is1-project-file-gone.ts', ours('project-file-gone.ts'), 'what KiCad deletes in a library is deleted in the draft (new)')
     write(f'{SA}/src/lib/is1-project-file-sync.ts', ours('project-file-sync.ts'), 'library and table files saved like documents (new)')
 # The company ECAD library (iS1 PDM's vault, /api/v1/ecad/api/company-libs) in the global library
 # tables next to KiCad's official libraries, which stay what they are (static files, /is1-ecad/libs).
@@ -242,10 +245,14 @@ if need(f'{SA}/src/wasm/boot.ts'):
 # (web/menu-fixes.ts, 29-36), started after the host bridge.
 write(f'{SA}/src/lib/is1-languages.ts', ours('languages.ts'), "KiCad's translations, fetched when chosen (new)")
 write(f'{SA}/src/lib/is1-menu-fixes.ts', ours('menu-fixes.ts'), 'KiCad menu entries made to work in the browser (new)')
+# The user's own settings, there again after every load (web/user-settings.ts, CHANGES-IS1-ECAD.md 97); used through patches/pcbjam/0039.
+write(f'{SA}/src/lib/is1-user-settings.ts', ours('user-settings.ts'), "the user's own editor settings, kept by iS1 PDM (new)")
 # A window's drawing area moves with the window (web/gl-follow.ts, CHANGES-IS1-ECAD.md 73).
 write(f'{SA}/src/lib/is1-gl-follow.ts', ours('gl-follow.ts'), "a moved window's drawing area moves with it (new)")
 # Every drawing area is painted, not only the first one (web/gl-share.ts, 74); before KiCad makes its first.
 write(f'{SA}/src/lib/is1-gl-share.ts', ours('gl-share.ts'), "what KiCad's drawing areas share by mistake, copied for each (new)")
+# While a file's opening waits on KiCad's message, only the message is used (web/load-message.ts, 98).
+write(f'{SA}/src/lib/is1-load-message.ts', ours('load-message.ts'), "KiCad's message on opening holds the editor (new)")
 sub(f'{SA}/src/wasm/boot.ts', 'import { loadEditorScript } from "@/lib/is1-fetch-retry";\n',
     'import { loadEditorScript } from "@/lib/is1-fetch-retry";\nimport { is1LanguageEnv, is1LanguageFetch, is1LanguagePreRun, is1LanguageReady } from "@/lib/is1-languages";\n',
     'translations import')
@@ -284,9 +291,9 @@ sub(f'{SA}/src/components/wasm-tool/quit-hook.ts', '''    setTimeout(() => {
       win.location.assign(opts.exitUrl);
     }, 0);
 ''', "the calculator's Close closes its tab")
-sub(f'{SA}/src/main.tsx', '\ninitHostBridge();\n', '\ninitHostBridge();\ninitMenuFixes();\ninitGlShare();\ninitGlFollow();\n', 'menu fixes and the drawing areas that move with their windows started')
+sub(f'{SA}/src/main.tsx', '\ninitHostBridge();\n', '\ninitHostBridge();\ninitLoadMessage();\ninitMenuFixes();\ninitGlShare();\ninitGlFollow();\n', 'menu fixes and the drawing areas that move with their windows started')
 sub(f'{SA}/src/main.tsx', 'import { initHostBridge } from "./lib/host-bridge";\n',
-    'import { initHostBridge } from "./lib/host-bridge";\nimport { initMenuFixes } from "./lib/is1-menu-fixes";\nimport { initGlFollow } from "./lib/is1-gl-follow";\nimport { initGlShare } from "./lib/is1-gl-share";\n', 'menu fixes and drawing areas import')
+    'import { initHostBridge } from "./lib/host-bridge";\nimport { initLoadMessage } from "./lib/is1-load-message";\nimport { initMenuFixes } from "./lib/is1-menu-fixes";\nimport { initGlFollow } from "./lib/is1-gl-follow";\nimport { initGlShare } from "./lib/is1-gl-share";\n', 'menu fixes and drawing areas import')
 sub(f'{SA}/src/pages/ToolPage.tsx', """      <div className="container py-10 text-destructive">
         {(error as Error)?.message ?? "project not found"}
       </div>""", """      <div
@@ -331,6 +338,7 @@ sub(f'{SA}/src/pages/ToolPage.tsx',
     '                      fetchFileBytes(slug, relPath, undefined, { adoptAsBase: false }).then((b) => ({ bytes: b, revision: observedFileRevision(slug, relPath) })),\n'
     '                    adoptBase: (r) => rememberFileBaseRevision(slug, relPath, r),\n'
     '                    log: (m) => console.info(m),\n'
+    '                    again: () => uploadFileBytes(slug, relPath, bytes, signal, { editorSave: true }),\n'
     '                  },\n'
     '                  relPath,\n'
     '                  bytes,\n'
@@ -411,6 +419,7 @@ write(f'{SA}/src/lib/is1-engine-settled.ts', ours('engine-settled.ts'), '"settle
 # (then the next Ctrl+S / "Save again" works, against the same base), or blocked as before when
 # someone else's version is there.
 write(f'{SA}/src/lib/is1-save-retry.ts', ours('save-retry.ts'), 'a save without a clear answer settled by what the server has (new)')
+write(f'{SA}/src/lib/is1-rules.ts', ours('rules-merge.ts'), 'two changes of the design rules put together, rule by rule (new)')
 # The project's settings and rules reach the server too, not only the other windows (patches/pcbjam/0017 has the calls).
 write(f'{SA}/src/lib/is1-settings-save.ts', ours('settings-save.ts'), "the project's settings and rules saved to the server, two changes put together (new)")
 PS = f'{SA}/src/lib/project-source.ts'
@@ -496,6 +505,21 @@ sub(VC, 'return {\n  define: {', "return {\n  // iS1 ECAD Editor: served by iS1 
 # for currentScope() (the path's first segment) and the PDM's adapter (server/src/ecad.ts).
 sub(f'{SA}/src/recovery/airlock.ts', 'export const AIRLOCK_PATH = "/recover";',
     'export const AIRLOCK_PATH = `${import.meta.env.BASE_URL}recover`;', 'airlock page under the base path')
+# Within the PDM's page an engine that stopped isn't answered by leaving for the airlock (every abort was taken for "out of memory", and
+# the edits went without a word): the page loads the editor again and says what is lost (host-bridge.ts hostStopped, EcadEditor.tsx).
+sub(f'{SA}/src/recovery/oom-watch.ts', '  showExhaustedDialog: () => void;\n',
+    '  showExhaustedDialog: () => void;\n  /** iS1: the page around the editor answers instead. True: it does. */\n  tellHost?: (reason: string, what?: string) => boolean;\n',
+    'an engine that stopped is the PDM page\'s to answer (option)')
+sub(f'{SA}/src/recovery/oom-watch.ts', '    if (recovering) return;\n    recovering = true;\n',
+    '    if (recovering) return;\n    if (opts.tellHost?.(reason, what)) {\n      clearOwnSentinel(); // told, not a tab that was killed\n      return;\n    }\n    recovering = true;\n',
+    'an engine that stopped is the PDM page\'s to answer')
+sub(f'{SA}/src/components/WasmTool.tsx', '      showExhaustedDialog: () => setOomExhausted(true),\n',
+    '      showExhaustedDialog: () => setOomExhausted(true),\n      tellHost: hostStopped,\n', 'the watch tells the PDM page')
+sub(f'{SA}/src/components/WasmTool.tsx', 'import { MemoryExhaustedDialog } from "@/recovery/MemoryExhaustedDialog";\n',
+    'import { MemoryExhaustedDialog } from "@/recovery/MemoryExhaustedDialog";\nimport { hostStopped } from "@/lib/host-bridge";\n', 'the watch tells the PDM page (import)')
+sub(f'{SA}/src/wasm/boot.ts', '      log(`[err] ${m}`);\n', '      log(`[err] ${m}`);\n      hostEngineSaid(m);\n', 'the engine\'s "no more memory" is kept for its abort')
+if need(f'{SA}/src/wasm/boot.ts'):
+    write(f'{SA}/src/wasm/boot.ts', 'import { hostEngineSaid } from "@/lib/host-bridge";\n' + read(f'{SA}/src/wasm/boot.ts'), 'the engine\'s lines (import)')
 sub(f'{SA}/src/components/SiteStatusGate.tsx', '"/favicon.svg"', '`${import.meta.env.BASE_URL}favicon.svg`',
     'favicon under the base path', count=2)
 # The brand base may be a path on this site (VITE_BRAND_BASE=/is1-ecad/brand): no preconnect then.
@@ -650,6 +674,7 @@ for rel, old, new, count in [
     (f'{SA}/src/components/wasm-tool/DownloadConsent.tsx', '"the KiCad build, downloaded now",', '"the editor (a KiCad build), downloaded now",', 1),
     (f'{SA}/src/libs/part-copy.ts', 'is read-only for you (it belongs to KiCad).', "is read-only for you (it is one of KiCad's libraries).", 1),
     (f'{SA}/src/wasm/sim-parts.ts', "KiCad's own model", "the editor's built-in model", 4),
+    (f'{SA}/src/wasm/sim-parts.ts', "for this symbol. the editor's", "for this symbol. The editor's", 1),
     (f'{SA}/src/wasm/sim-parts.ts', 'label: "KiCad\'s model"', 'label: "built-in model"', 1),
     (f'{SA}/src/wasm/sim-parts.ts', 'label: `KiCad\'s model, as ${read.shown}`', 'label: `built-in model, as ${read.shown}`', 1),
     (f'{SA}/src/wasm/sim-parts.ts', 'Neither the library nor KiCad has a model', 'Neither the library nor the editor has a model', 1),

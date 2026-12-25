@@ -1,0 +1,395 @@
+diff --git a/web/standalone/src/lib/is1-settings-crossing.test.ts b/web/standalone/src/lib/is1-settings-crossing.test.ts
+new file mode 100644
+index 0000000..5e69e0b
+--- /dev/null
++++ b/web/standalone/src/lib/is1-settings-crossing.test.ts
+@@ -0,0 +1,232 @@
++// Settings and rules changed in several windows within a moment, or beside an open dialog. Found by random sequences. The windows and the server are is1-settings-save.test.ts's.
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { memfsFilePath } from "@/wasm/constants";
++
++/** One browser's channels, and its server: files with revisions, a PUT compared with the one it is over (server/src/ecad.ts). */
++const open = new Set<Fake>();
++class Fake {
++  onmessage: ((e: { data: unknown }) => void) | null = null;
++  constructor(readonly name: string) { open.add(this); }
++  postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m), say = () => void (open.has(c) && c.onmessage?.({ data })); if (underway) underway.push(say); else queueMicrotask(say); } }
++  close() { open.delete(this); }
++}
++/** Set: what is said waits here until it is let go (two windows that write before they hear each other). */
++let underway: (() => void)[] | null = null;
++const crossed = () => { const all = underway!; underway = null; for (const say of all) say(); };
++/** Every window of a test is closed at its end: one left open would go on hearing, and hold its locks. */
++const windows: (() => void)[] = [];
++const REV = "x-pcbjam-file-revision";
++let files: Record<string, { text: string; revision: number }>;
++let calls: string[];
++/** What the server does with a request instead of answering it. */
++let instead: ((method: string, path: string) => Response | Promise<Response> | "taken, and no answer" | undefined) | null;
++const server = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
++  const path = decodeURIComponent(String(url).split("/files/")[1] ?? "?"), method = init?.method ?? "GET";
++  calls.push(`${method} ${path}`);
++  const other = await instead?.(method, path);
++  const f = files[path]; // compared and written in one step, as in its transaction
++  if (other instanceof Response) return other;
++  if (method === "GET") return f ? new Response(f.text, { headers: { [REV]: String(f.revision) } }) : new Response("{}", { status: 404 });
++  const over = Number(new Headers(init!.headers).get(REV) ?? NaN), current = f?.revision ?? 0;
++  if (Number.isNaN(over)) return new Response("{}", { status: 428 });
++  if (over !== current) return Response.json({ message: "changed", current: f ? { path, revision: current } : null }, { status: 409, headers: { [REV]: String(current) } });
++  files[path] = { text: new TextDecoder().decode(init!.body as Uint8Array), revision: current + 1 };
++  if (other) throw new TypeError("Failed to fetch");
++  return Response.json({ path, revision: current + 1 }, { headers: { [REV]: String(current + 1) } });
++};
++const PRO = "p.kicad_pro", DRU = "p.kicad_dru", PCB = "p.kicad_pcb";
++const puts = () => calls.filter((c) => c.startsWith("PUT")).length;
++
++/** The page around the editor hears this. */
++type Told = { started: string[]; saved: string[]; ended: string[]; failed: string[]; notices: string[] };
++
++/**
++ * An editor window with the project open: PCBJam's project source, save hook and rooms, and the sink ToolPage makes. `rooms: false`: it
++ * shares with nobody (another computer). `before`: the editor up to is1.37, whose settings stay in the room.
++ */
++async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
++  vi.resetModules();
++  vi.doMock("@/lib/config", () => ({
++    API_BASE_URL: "http://pdm", PROJECT_SOURCE_KIND: "remote", PROJECT_MANIFEST_URL: "", LOCAL_PROJECTS_ENABLED: false, LOCAL_FOLDERS_ENABLED: false,
++    userSlug: () => "ana", currentScope: () => "local", yjsProviderConfig: () => ({ kind: "broadcastchannel" }),
++  }));
++  const told: Told = { started: [], saved: [], ended: [], failed: [], notices: [] };
++  let asked = () => {};
++  vi.doMock("@/lib/host-bridge", () => ({
++    hostSaveStarted: (p: string) => told.started.push(p), hostSaved: (p: string) => told.saved.push(p), hostSaveAborted: (p: string) => told.ended.push(p), hostUpToDate: () => undefined,
++    hostSaveFailed: (p: string, e: { kind: string; message?: string }) => told.failed.push(`${p} ${e.kind}: ${e.message}`), hostSettings: (why: string, p: string, of = "", rule = "") => told.notices.push(`${why} ${p}${of && ` ${of}`}${rule && ` ${rule}`}`), onHostSave: (fn: () => void) => (asked = fn),
++  }));
++  const api = await import("./api"), S = await import("./is1-settings-save"), R = await import("@/wasm/collab/is1-room-files");
++  const { startSidecarRooms } = await import("@/wasm/collab/sidecar-rooms"), { registerSaveHook } = await import("@/wasm/save-flow");
++  const mem = new Map<string, string>();
++  const at = (p: string) => memfsFilePath("s", p);
++  const win = {
++    FS: { readFile: (f: string, how?: unknown) => { const t = mem.get(f); if (t === undefined) throw new Error("ENOENT"); return how ? t : new TextEncoder().encode(t); }, writeFile: (f: string, b: Uint8Array) => void mem.set(f, new TextDecoder().decode(b)), mkdirTree: () => undefined },
++    kicadCollab: {} as { onSave?(p: string): void },
++  };
++  R.openRoomFiles(Object.keys(files));
++  for (const p of Object.keys(files)) {
++    const bytes = await api.fetchFileBytes("s", p);
++    R.roomFileOpened(p, bytes);
++    S.settingsOpened("s", p, bytes);
++    mem.set(at(p), new TextDecoder().decode(bytes));
++  }
++  const rooms = o.rooms === false ? null : await startSidecarRooms({
++    win: win as never, slug: "s", scopeId: "local", projectId: "p", paths: [PRO, DRU], provider: { kind: "broadcastchannel", settleMs: 1 }, log: () => undefined, memfsPathOf: at,
++    ...(o.before ? {} : { together: (p: string, base: string, text: string, room: string, yields: boolean) => S.mergeSettings(p, base, text, room, yields)?.text ?? null, fresh: (p: string) => api.fetchFileBytes("s", p, undefined, { adoptAsBase: false }).then((b) => new TextDecoder().decode(b), () => null) }),
++    onRestaged: (p, text, there) => { if (!o.before) S.settingsHeard("s", p, text, there); },
++  });
++  const status: string[] = [], blocked: string[] = [];
++  const save = async (p: string, bytes: Uint8Array, signal?: AbortSignal) => {
++    if (S.isSettingsFile(p)) {
++      const outcome = await S.saveSettings("s", p, bytes, signal);
++      if (outcome.kind === "committed" && outcome.took && p === DRU) rooms?.confirmed(p, new TextDecoder().decode(bytes), new TextDecoder().decode(outcome.took));
++      return outcome;
++    }
++    S.saveOwedSettings("s");
++    return api.uploadFileBytes("s", p, bytes, signal, { editorSave: true });
++  };
++  registerSaveHook(win as never, {
++    slug: "s", saveBytes: o.before ? undefined : (R.notingSaves(save as never) as never), log: () => undefined, onStatus: (t) => status.push(t),
++    onBlocked: (b) => blocked.push(b.relPath), onSavedText: (p, t) => { if (!o.before) S.settingsWritten("s", p, t); rooms?.onSaved(p, t); },
++  });
++  const run = async <T>(what: () => T) => { vi.stubGlobal("kicadCollab", win.kicadCollab); vi.stubGlobal("FS", win.FS); return what(); };
++  windows.push(() => rooms?.destroy());
++  return {
++    /** Uploads the page was told of and not told the end of: it counts as unsaved. */
++    unsaved: () => told.started.length - told.saved.length - told.ended.length - told.failed.length,
++    /** "Save to PDM": the page asks the editor to save. */
++    asked: () => run(() => asked()),
++    told, status, blocked, S, R,
++    /** Another file is saved in this window: what the server didn't take comes along. (In its own page: its memory, its KiCad.) */
++    owed: () => run(() => S.saveOwedSettings("s")),
++    /** Board Setup is open in this window. */
++    setup: (open: boolean) => void (S.engine.setupOpen = () => open),
++    /** KiCad writes the file (its own memory's, whole) and says so. */
++    kicad: (p: string, text = mem.get(at(p))!) => run(() => { mem.set(at(p), text); win.kicadCollab.onSave!(at(p)); }),
++    /** KiCad writes it and says nothing. */
++    writes: (p: string, text: string) => void mem.set(at(p), text),
++    has: (p: string) => mem.get(at(p)),
++    looks: () => run(async () => { await vi.advanceTimersByTimeAsync(6000); await quiet(); }),
++  };
++}
++/** Nothing has gone to the server for a while (answers take some turns to be read). */
++const quiet = async () => { await calm(); for (const t = performance.now(); performance.now() - t < 8; ) await new Promise((r) => setImmediate(r)); await calm(); }; // (the browser's locks take real time, which the tests' clock doesn't know)
++const calm = async () => { for (let i = 0, last = calls.length; i < 40; i++) { await new Promise((r) => setImmediate(r)); if (last !== calls.length) (last = calls.length), (i = 0); } };
++const pro = (o: Record<string, unknown>) => `${JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1))), null, 2)}\n`;
++const net = (...classes: [string, number][]) => ({ classes: classes.map(([name, clearance]) => ({ clearance, name })) });
++const RULES = "(version 1)\n(rule a\n  (constraint clearance (min 1mm)))\n(rule b\n  (constraint clearance (min 2mm)))\n";
++const OPENED = pro({ erc: 1, net_settings: net(["Default", 0.2]) });
++const json = () => JSON.parse(files[PRO]!.text) as Record<string, any>;
++
++beforeEach(() => {
++  open.clear(); calls = []; instead = null;
++  files = { [PRO]: { text: OPENED, revision: 4 }, [DRU]: { text: RULES, revision: 2 }, [PCB]: { text: "(kicad_pcb)", revision: 9 } };
++  // Each test's own Web Locks (is1-room-windows.ts `mayFill`): one that waits when a test ends its clock would never be given back.
++  const real = navigator.locks, own = `${Math.random()} `;
++  vi.stubGlobal("navigator", { locks: { request: (name: string, ...x: unknown[]) => (real.request as (...y: unknown[]) => unknown).call(real, own + name, ...x) } });
++  vi.stubGlobal("BroadcastChannel", Fake); vi.stubGlobal("fetch", server);
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
++});
++afterEach(() => { for (const close of windows.splice(0)) close(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("@/lib/config"); vi.doUnmock("@/lib/host-bridge"); });
++
++const r = (name: string, mm: number) => `(rule ${name} (constraint clearance (min ${mm}mm)))\n`;
++const rules = (...all: [string, number][]) => `(version 1)\n${all.map(([n, mm]) => r(n, mm)).join("")}`;
++const there = () => [...files[DRU]!.text.matchAll(/\(rule (\w+) \S+ clearance \(min (\d+)mm/g)].map((m) => `${m[1]}=${m[2]}`);
++const START = rules(["r1", 0], ["r2", 0], ["r3", 0]);
++beforeEach(() => void (files[DRU] = { text: START, revision: 2 }));
++
++it("the same rule changed in two windows before they hear each other: no OTHER rule is changed by it", async () => {
++  const a = await editor(), b = await editor();
++  await a.kicad(DRU, rules(["r1", 0], ["r2", 5], ["r3", 0])); await b.kicad(DRU, rules(["r1", 0], ["r2", 6], ["r3", 0]));
++  await quiet(); for (let i = 0; i < 2; i++) for (const w of [a, b]) await w.looks();
++  expect([there(), a.has(DRU), b.told.notices, b.told.failed.length]).toEqual([["r1=0", "r2=5", "r3=0"], files[DRU]!.text, ["same-rule p.kicad_dru r2"], 1]);
++});
++
++it("a rule added in one window, another one changed in a second window within a second: the new rule is there once", async () => {
++  const a = await editor(), b = await editor();
++  await a.kicad(DRU, START + r("new", 1)); await vi.advanceTimersByTimeAsync(50); await quiet();
++  await b.kicad(DRU, rules(["r1", 0], ["r2", 0], ["r3", 4]));
++  await quiet(); for (let i = 0; i < 2; i++) for (const w of [a, b]) await w.looks();
++  expect([there(), a.has(DRU), b.has(DRU), a.told.failed, b.told.failed]).toEqual([["r1=0", "r2=0", "r3=4", "new=1"], files[DRU]!.text, files[DRU]!.text, [], []]);
++});
++
++it("Board Setup is open while another window adds a rule and changes one, and writes its whole text from before: both windows' changes stand, in both", async () => {
++  const a = await editor(), b = await editor();
++  b.setup(true);
++  await a.kicad(DRU, rules(["r1", 0], ["r2", 0], ["r3", 5]) + r("new", 1)); await vi.waitFor(() => expect(b.has(DRU)).toContain("rule new")); await quiet(); await a.looks(); await b.looks();
++  await b.kicad(DRU, rules(["r1", 7], ["r2", 0], ["r3", 0]));
++  b.setup(false); await quiet(); for (const w of [a, b]) await w.looks();
++  expect(there()).toEqual(["r1=7", "r2=0", "r3=5", "new=1"]);
++  expect([a.has(DRU), b.has(DRU), b.told.notices, b.told.failed]).toEqual([files[DRU]!.text, files[DRU]!.text, [], []]);
++  // Closed, and opened again: what is taken out now is meant.
++  await b.looks(); await b.kicad(DRU, rules(["r1", 7], ["r2", 0], ["r3", 5])); await quiet(); await a.looks();
++  expect([there(), a.has(DRU)]).toEqual([["r1=7", "r2=0", "r3=5"], files[DRU]!.text]);
++});
++it("the rules page of Board Setup opened only after the other window's rule came: what is taken out there is taken out", async () => {
++  const a = await editor(), b = await editor();
++  b.setup(true);
++  await a.kicad(DRU, START + r("new", 1) + r("more", 2)); await vi.waitFor(() => expect(b.has(DRU)).toContain("rule more")); await quiet();
++  await b.kicad(DRU, START + r("more", 2)); await quiet(); for (const w of [a, b]) await w.looks();
++  expect([there(), a.has(DRU)]).toEqual([["r1=0", "r2=0", "r3=0", "more=2"], files[DRU]!.text]);
++});
++it("an engine that can't say that Board Setup is open: the rule that is gone is said", async () => {
++  const a = await editor(), b = await editor();
++  await a.kicad(DRU, START + r("new", 1)); await vi.waitFor(() => expect(b.has(DRU)).toContain("rule new")); await quiet(); await a.looks(); await b.looks();
++  await b.kicad(DRU, rules(["r1", 7], ["r2", 0], ["r3", 0])); await quiet();
++  expect([there(), b.told.notices]).toEqual([["r1=7", "r2=0", "r3=0"], ["put-back p.kicad_dru"]]);
++});
++it("two windows write the same rule into the room at the same moment: never a third value, and all windows have the server's", async () => {
++  const a = await editor(), b = await editor(), c = await editor();
++  underway = [];
++  await a.kicad(DRU, rules(["r1", 0], ["r2", 5], ["r3", 0])); await quiet();
++  // b's Board Setup is over the version of a: its user knows it from the other computer, say.
++  b.S.settingsOpened("s", DRU, new TextEncoder().encode(files[DRU]!.text));
++  await b.kicad(DRU, rules(["r1", 0], ["r2", 6], ["r3", 0])); await quiet();
++  crossed(); await quiet(); for (let i = 0; i < 2; i++) for (const w of [a, b, c]) await w.looks();
++  for (const w of [a, b, c]) expect(w.has(DRU)).toBe(files[DRU]!.text);
++  expect(there()).toHaveLength(3);
++});
++/** Every rule as the only window that touched it left it; one that several touched has a value one of them gave it; none that nobody touched changes. */
++it.each(Array.from({ length: Number(process.env.RULES ?? 40) }, (_, i) => i + 1))("rules set, added, taken out and moved in three windows at any moment, some in a Board Setup that was open for long (%i): none lost, none twice, none mixed, or it is said", async (seed) => {
++  let n = seed * 7919;
++  const any = (of: number) => ((n = (Math.imul(n, 1103515245) + 12345) & 0x7fffffff) >>> 12) % of;
++  let other = false; // the third one is on another computer
++  const w = [await editor(), await editor(), await editor({ rooms: !(other = any(3) === 0) })];
++  const by = new Map<string, Set<number>>(), want = new Map<string, Set<number | null>>([["r1", new Set([0])], ["r2", new Set([0])], ["r3", new Set([0])]]), log: string[] = [];
++  const read = (t: string) => [...t.matchAll(/\(rule (\w+) \S+ clearance \(min (\d+)mm/g)].map((m) => [m[1]!, Number(m[2])] as [string, number]);
++  const open: (string | null)[] = [null, null, null];
++  for (let v = 1, steps = 3 + any(7); v <= steps; v++) {
++    const at = any(3), x = w[at]!, act = any(7);
++    if (x.blocked.length) continue;
++    if (act === 6 && open[at] === null) { open[at] = x.has(DRU)!; x.setup(true); log.push(`${at} opens`); }
++    else {
++      const now = read(open[at] ?? x.has(DRU)!), k = act < 2 ? `n${v}` : (now[any(now.length || 1)]?.[0] ?? "r1");
++      const next = act < 2 ? [...now.slice(0, 1), [k, v] as [string, number], ...now.slice(1)] : act === 2 ? now.filter(([y]) => y !== k) : now.map(([y, u]) => [y, y === k ? v : u] as [string, number]);
++      const one = by.get(k) ?? new Set(); by.set(k, one.add(at));
++      want.set(k, one.size > 1 ? (want.get(k) ?? new Set()).add(act === 2 ? null : v) : new Set([act === 2 ? null : v]));
++      log.push(`${at}${open[at] === null ? "" : " (Board Setup)"}: ${act === 2 ? "-" : ""}${k}=${v}`);
++      await x.kicad(DRU, rules(...next)); open[at] = null; x.setup(false);
++      if (x.told.failed.length) break;
++    }
++    const wait = [0, 50, 400, 2600][any(4)]!; log.push(`(${wait})`);
++    if (wait) { await vi.advanceTimersByTimeAsync(wait); await quiet(); }
++  }
++  await quiet(); for (let i = 0; i < 3; i++) for (const x of w) await x.looks();
++  const end = read(files[DRU]!.text), said = w.some((x) => x.told.failed.length || x.told.notices.length), wrong: string[] = [];
++  if (new Set(end.map(([k]) => k)).size < end.length) wrong.push("twice");
++  if (files[DRU]!.text !== rules(...end)) wrong.push("mixed text");
++  for (const [k, all] of want) { const is = end.find(([y]) => y === k)?.[1] ?? null; if (!all.has(is) && !(said && by.has(k))) wrong.push(`${k} is ${is}, not ${[...all]}`); }
++  if (!said && (other ? w[0]!.has(DRU) !== w[1]!.has(DRU) : w.some((x) => x.has(DRU) !== files[DRU]!.text))) wrong.push(`the windows show ${w.map((x) => read(x.has(DRU)!).join(" "))}`);
++  if (wrong.length) throw new Error(`${wrong} | ${log.join(" ")} => ${there()}`);
++});
++
++it("a setting changed and set back at once, and the server is busy for a moment: the value set back stands", async () => {
++  const a = await editor(), b = await editor(), P = (erc: number) => pro({ erc, net_settings: net(["Default", 0.2]) });
++  await b.kicad(PRO, P(3)); await vi.advanceTimersByTimeAsync(50); await b.kicad(PRO, P(1));
++  instead = (m) => (m === "PUT" ? new Response("", { status: 503 }) : undefined);
++  await vi.advanceTimersByTimeAsync(700); await quiet();
++  instead = null;
++  for (let i = 0; i < 3; i++) for (const w of [a, b]) { if (!i) await w.owed(); await w.looks(); }
++  expect([json().erc, a.told.notices, b.told.notices]).toEqual([1, [], []]);
++});
+diff --git a/web/standalone/src/wasm/collab/is1-crossing-edits.test.ts b/web/standalone/src/wasm/collab/is1-crossing-edits.test.ts
+new file mode 100644
+index 0000000..7341f6b
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-crossing-edits.test.ts
+@@ -0,0 +1,87 @@
++// Three editors on one board, each with KiCad's own queue of changes to take in; what is said arrives in the order of each window, whenever it does.
++// In the end all show the same, and what only one of them changed is as that one left it. RUNS=9000 for a longer look.
++import { expect, it } from "vitest";
++import * as Y from "yjs";
++import { docToFile, fileToDoc, itemsWireToDelta, parseItemsWireDelta, renderItem, yToDoc } from "@pcbjam/shared";
++import { bindKicadCollab, moduleItemsBridge, type KicadItemsWindow } from "./kicad-binding";
++
++// KiCad's side as a plain model: what a footprint is, written out whole with each change of it.
++type Fp = { x: number; layer: string; val: string; attr: string; pads: Record<string, number> };
++const print = (id: string, f: Fp) => `(footprint "R" (layer "${f.layer}") (uuid "${id}") (at ${f.x} 0) (property "Value" "${f.val}" (at 0 1) (uuid "${id}-v")) ${f.attr ? `(attr ${f.attr})` : ""} ${Object.entries(f.pads).map(([p, w]) => `(pad "${p}" smd rect (at ${p} 0) (size ${w} 1) (layers "F.Cu") (uuid "${id}-p${p}"))`).join(" ")})`;
++const read = (t: string): Fp => ({ x: Number(/\(uuid "[^"]+"\) \(at (\d+)/.exec(t)![1]), layer: /layer "(.*?)"/.exec(t)![1]!, val: /"Value" "(.*?)"/.exec(t)![1]!, attr: /\(attr (.*?)\)/.exec(t)?.[1] ?? "", pads: Object.fromEntries([...t.matchAll(/\(pad "(\d+)" smd rect \(at \d+ 0\) \(size (\d+)/g)].map((m) => [m[1]!, Number(m[2])])) });
++
++class Editor {
++  model = new Map<string, Fp>();
++  queue: string[] = [];
++  win: KicadItemsWindow = {};
++  bridge = moduleItemsBridge({
++    kicadCollabSnapshotItems: () => JSON.stringify({ added: [...this.model].map(([id, f]) => ({ sexpr: print(id, f), parent: null })), changed: [], removed: [] }),
++    kicadCollabApplyItems: (j: string) => void this.queue.push(j),
++  }, this.win);
++  apply() {
++    const j = this.queue.shift(); if (!j) return;
++    const w = parseItemsWireDelta(this.win.kicadCollab?.resolveItems?.(j) ?? j);
++    for (const e of [...w.added, ...w.changed]) if (!e.sexpr.startsWith("(footprint")) continue; else this.model.set(/\(uuid "([^"]+)"\) \(at/.exec(e.sexpr)![1]!, read(e.sexpr));
++    for (const id of w.removed) this.model.delete(id);
++  }
++  emit(id: string, was: boolean) {
++    const f = this.model.get(id);
++    const e = f && { sexpr: print(id, f), parent: null, uuid: id };
++    this.win.kicadCollab!.onItems!(JSON.stringify(!f ? { added: [], changed: [], removed: [id] } : was ? { added: [], changed: [e], removed: [] } : { added: [e], changed: [], removed: [] }));
++  }
++}
++const from_ = new WeakMap<Uint8Array, number>();
++const start = () => new Map<string, Fp>(["a", "b"].map((id) => [id, { x: 1, layer: "F.Cu", val: "v", attr: "", pads: { 1: 1, 2: 1 } }]));
++const file = (m: Map<string, Fp>) => `(kicad_pcb (version 20241229) ${[...m].map(([id, f]) => print(id, f)).join(" ")})`;
++type Op = [who: number, op: number, id: string, v: number];
++function play(ops: Op[], order: (n: number) => number) {
++  const N = 3, docs = Array.from({ length: N }, () => new Y.Doc()), eds = docs.map(() => new Editor()), wires: Uint8Array[][] = docs.map(() => []);
++  docs.forEach((d, i) => { d.clientID = i + 1; eds[i]!.model = start(); });
++  const binds = docs.map((d, i) => bindKicadCollab(d, eds[i]!.bridge));
++  binds[0]!.seed(fileToDoc(file(start())));
++  for (const i of [1, 2]) { Y.applyUpdate(docs[i]!, Y.encodeStateAsUpdate(docs[0]!), "r"); binds[i]!.seed(); while (eds[i]!.queue.length) eds[i]!.apply(); }
++  docs.forEach((d, i) => d.on("update", (u: Uint8Array, o: unknown) => { if (o !== "r") docs.forEach((_, k) => { if (k !== i) { const c = u.slice(); from_.set(c, i); wires[k]!.push(c); } }); }));
++  const hear = (k: number, twice = false) => { const q = wires[k]!; if (!q.length) return; const from = from_.get(q[order(q.length)]!), at = q.findIndex((x) => from_.get(x) === from), u = q[at]!; if (!twice) q.splice(at, 1); Y.applyUpdate(docs[k]!, u, "r"); };
++  const by = new Map<string, Set<number>>(), want = new Map<string, unknown>(), dead = new Set<string>();
++  for (const [who, op, id, v] of ops) {
++    const e = eds[who]!, f = e.model.get(id);
++    if (op === 0) hear(who); else if (op === 1) e.apply(); else if (op === 2) hear(who, true);
++    else {
++      let key = "", val: unknown = v;
++      if (op === 3) { const nid = `n${v}`; e.model.set(nid, { ...start().get("a")!, x: v }); e.emit(nid, false); by.set(`${nid}.x`, new Set([who])); want.set(`${nid}.x`, v); continue; }
++      if (!f) continue;
++      if (op === 4 && v % 3 === 0) { e.model.delete(id); e.emit(id, true); dead.add(id); continue; }
++      const g = structuredClone(f); e.model.set(id, g);
++      if (op === 5) (key = "x"), (g.x = v); else if (op === 6) (key = "val"), (g.val = String(val = `v${v}`)); else if (op === 7) (key = "attr"), (g.attr = String(val = v % 2 ? "smd" : ""));
++      else if (op === 8) (key = `pad${1 + (v % 2)}`), (g.pads[1 + (v % 2)] = v);
++      else if (op === 9) (key = "pad3"), v % 2 ? delete g.pads[3] : (g.pads[3] = v), (val = v % 2 ? undefined : v);
++      else (key = "layer"), (g.layer = String(val = v % 2 ? "B.Cu" : "F.Cu"));
++      e.emit(id, true);
++      const k = `${id}.${key}`; by.set(k, (by.get(k) ?? new Set()).add(who)); want.set(k, val);
++    }
++  }
++  for (let r = 0; r < 6; r++) docs.forEach((_, k) => { while (wires[k]!.length) hear(k); while (eds[k]!.queue.length) eds[k]!.apply(); });
++  const wrong: string[] = [], files = docs.map((d) => docToFile(yToDoc(d)));
++  if (new Set(files).size > 1) wrong.push("documents differ");
++  eds.forEach((e, i) => {
++    const is = Object.fromEntries([...e.model].sort()), d = yToDoc(docs[i]!), roots = Object.keys(d.items).filter((u) => d.items[u]!.parent === null).sort();
++    const doc = Object.fromEntries(roots.map((u) => [u, read(renderItem(d, u))]));
++    if (JSON.stringify(is, null, 0) !== JSON.stringify(doc)) wrong.push(`editor ${i} shows ${JSON.stringify(is)}, its document has ${JSON.stringify(doc)}`);
++  });
++  for (const [k, v] of want) {
++    const [id, key] = k.split(".") as [string, string]; if (by.get(k)!.size > 1 || dead.has(id)) continue;
++    const f = eds[0]!.model.get(id), is = !f ? "gone" : key.startsWith("pad") ? f.pads[Number(key.slice(3))] : f[key as "x"];
++    if (is !== v) wrong.push(`${k} is ${is}, not ${v}`);
++  }
++  binds.forEach((b) => b.destroy());
++  return wrong;
++}
++it("random edits, deletions and late messages: nobody's change is lost, and all windows show the same", () => {
++  for (let seed = 1; seed < Number(process.env.RUNS ?? 400); seed++) {
++    let n = seed; const any = (of: number) => ((n = (Math.imul(n, 1103515245) + 12345) & 0x7fffffff) >>> 12) % of;
++    for (let i = 0; i < 5; i++) any(2);
++    const ops: Op[] = Array.from({ length: 5 + any(30) }, (_, i) => [any(3), any(11), any(2) ? "a" : "b", i + 1 + any(2)]);
++    let q = any(1000);
++    expect(play(ops, (k) => (q = (q * 31 + 7) % 1009) % k), `seed ${seed}: ${JSON.stringify(ops)}`).toEqual([]);
++  }
++}, 600_000);
+diff --git a/web/standalone/src/wasm/collab/is1-crossing-windows.test.ts b/web/standalone/src/wasm/collab/is1-crossing-windows.test.ts
+new file mode 100644
+index 0000000..5d4f6a7
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-crossing-windows.test.ts
+@@ -0,0 +1,58 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import * as Y from "yjs";
++import { connectRoomWindows, type RoomWindows } from "./is1-room-windows";
++
++// Windows of one browser on one file, opened, edited, saved and closed at any moment; messages arrive in order from each window, each after a time of its own.
++const open = new Set<Chan>(); let delay: () => number = () => 0;
++class Chan {
++  onmessage: ((e: { data: unknown }) => void) | null = null; last = new Map<Chan, number>(); t = 0;
++  constructor(readonly name: string) { open.add(this); }
++  postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m), at = Math.max(this.last.get(c) ?? 0, Date.now() + delay()); this.last.set(c, at); setTimeout(() => { if (open.has(c)) c.onmessage?.({ data }); }, at - Date.now()); } }
++  close() { open.delete(this); }
++}
++beforeEach(() => { open.clear(); vi.stubGlobal("BroadcastChannel", Chan); vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }); });
++afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
++const spin = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
++const pass = async (ms: number) => { await spin(); for (let t = 0; t < ms; t += 25) { await vi.advanceTimersByTimeAsync(25); await spin(); } };
++type W = { id: number; doc: Y.Doc; list: Y.Array<string>; room: RoomWindows; ready: boolean; sum: string; tell: ((s: Promise<string | null>) => void) | null; ver: number; dead: boolean };
++type Op = [op: number, who: number, wait: number, d: number];
++let runs = 0;
++async function play(ops: Op[], maxDelay: number) {
++  const run = ++runs; let q = 7; const rnd = (n: number) => (q = (Math.imul(q, 1103515245) + 12345) & 0x7fffffff, (q >>> 12) % n);
++  delay = () => (maxDelay ? rnd(maxDelay) : 0);
++  const locks = navigator.locks;
++  vi.stubGlobal("navigator", { locks: { request: (n: string, ...x: unknown[]) => (locks.request as (...y: unknown[]) => unknown).call(locks, `${run} ${n}`, ...x) } });
++  // Contents name themselves: "v<version>|items"
++  let server = { ver: 1, items: ["v1:x"] }; const hash = (s: typeof server) => JSON.stringify(s);
++  const ws: W[] = []; const wrong: string[] = []; let made = 0;
++  const openW = () => {
++    const at = structuredClone(server), doc = new Y.Doc(), w = { id: ws.length, doc, list: doc.getArray<string>("l"), ready: false, sum: hash(at), tell: null, ver: at.ver, dead: false } as unknown as W;
++    w.room = connectRoomWindows(doc, "r", { contents: async () => w.sum, onSaved: (t) => ((w.tell = t), () => (w.tell = null)), took: (s) => (w.sum = s) });
++    ws.push(w);
++    void (async () => { await w.room.whenAnswered(300); await w.room.mayFill(300); if (w.dead) return; if (!doc.store.clients.size) doc.transact(() => w.list.push(at.items)); w.ready = true; })();
++  };
++  const check = (when: string) => { for (const w of ws) if (!w.dead) { const l = w.list.toArray(); if (new Set(l).size < l.length) wrong.push(`${when}: window ${w.id} twice ${l}`); if (l.some((x) => !x.startsWith(`v${w.ver}:`))) wrong.push(`${when}: window ${w.id} of version ${w.ver} has ${l}`); } };
++  openW();
++  for (const [op, who, wait] of ops) {
++    const alive = ws.filter((w) => !w.dead), w = alive[who % Math.max(1, alive.length)];
++    if (op <= 1 && alive.length < 4) openW();
++    else if (op <= 4 && w?.ready) w.list.push([`v${w.ver}:${w.id}.${++made}`]);
++    else if (op === 5 && w?.ready && w.sum === hash(server)) { server = { ver: w.ver, items: w.list.toArray() }; w.sum = hash(server); w.tell?.(Promise.resolve(w.sum)); }
++    else if (op === 6 && w && alive.length > 1) { w.dead = true; w.room.destroy(); }
++    else if (op === 7) server = { ver: ++made + 100, items: [`v${made + 100}:y`] };
++    await pass(wait); check(`${op}`);
++  }
++  await pass(40_000); check("end");
++  const alive = ws.filter((w) => !w.dead);
++  for (const a of alive) for (const b of alive) if (a.id < b.id && a.sum === b.sum && JSON.stringify(a.list.toArray().sort()) !== JSON.stringify(b.list.toArray().sort())) wrong.push(`windows ${a.id} and ${b.id} on one version: ${a.list.toArray()} / ${b.list.toArray()}`);
++  for (const w of ws) if (!w.dead) w.room.destroy();
++  return wrong;
++}
++it("random openings, edits, saves, closings and versions from elsewhere: nothing twice, no two versions mixed, one version one state", async () => {
++  for (let seed = 1; seed < Number(process.env.RUNS ?? 25); seed++) {
++    let n = seed; const any = (of: number) => ((n = (Math.imul(n, 1103515245) + 12345) & 0x7fffffff) >>> 12) % of; any(2); any(2);
++    const ops: Op[] = Array.from({ length: 4 + any(12) }, () => [any(8), any(4), [0, 25, 100, 350, 700, 1500][any(6)]!, 0]);
++    const slowest = [0, 60, 120][any(3)]!;
++    expect(await play(ops, slowest), `seed ${seed}, up to ${slowest} ms: ${JSON.stringify(ops)}`).toEqual([]);
++  }
++}, 600_000);

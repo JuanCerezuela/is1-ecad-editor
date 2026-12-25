@@ -1,0 +1,296 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 0a665ef..f6db876 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1,5 +1,5 @@
+ import { withBase } from "@/lib/base-path";
+-import { settingsHeard } from "@/lib/is1-settings-save";
++import { settingsHeard, settingsWritten } from "@/lib/is1-settings-save";
+ import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
+ import { hostBoardTouched, hostDocument, hostNotice, hostNotSaved } from "@/lib/host-bridge";
+ import type { LateBoard } from "@/wasm/collab/is1-late-start";
+@@ -570,7 +570,15 @@ export function WasmTool({
+       }),
+     [],
+   );
+-  const saveBytes = React.useMemo(() => notingSaves(fenceGuarded(saveBytesProp)), [saveBytesProp]);
++  const saveBytes = React.useMemo(() => {
++    const save = notingSaves(fenceGuarded(saveBytesProp));
++    // iS1: the rules' room has what the server took (sidecar-rooms.ts `confirmed`).
++    return save && (async (path: string, bytes: Uint8Array, signal?: AbortSignal) => {
++      const outcome = await save(path, bytes, signal), took = (outcome as { took?: Uint8Array | null }).took;
++      if (outcome.kind === "committed" && took && path.endsWith(".kicad_dru")) sidecarRoomsRef.current?.confirmed(path, new TextDecoder().decode(bytes), new TextDecoder().decode(took));
++      return outcome;
++    });
++  }, [saveBytesProp]);
+   const saveOutput = React.useMemo(() => fenceGuarded(saveOutputProp), [saveOutputProp]);
+   // Editor lifecycle for the loading chrome: false until the tool has booted +
+   // opened (covers the big WASM-compile freeze with a full-screen overlay).
+@@ -1753,6 +1761,7 @@ export function WasmTool({
+                 // Non-item document state (title block, paper, setup…) only reaches the
+                 // room at seed time; reconcile it from every save (miss 08B).
+                 onSavedText: (relPath: string, text: string) => {
++                  settingsWritten(slug, relPath, text); // iS1
+                   // Project sidecars patch their own room (WP5).
+                   if (sidecarRoomsRef.current?.onSaved(relPath, text)) return;
+                   if (sheetManagerRef.current) {
+@@ -1879,9 +1888,10 @@ export function WasmTool({
+               provider: yjsProviderConfig(),
+               log: append,
+               together: (p, base, text, room, yields) => mergeSettings(p, base, text, room, yields)?.text ?? null, // iS1
+-              onRestaged: (p, text) => {
++              fresh: (p) => fetchFileBytes(slug, p, undefined, { adoptAsBase: false }).then((b) => new TextDecoder().decode(b), () => null),
++              onRestaged: (p, text, there) => {
+                 sidecarSweepRef.current?.noteRestaged(p, new TextEncoder().encode(text));
+-                settingsHeard(slug, p, text); // iS1: sees to it that the server has it, too
++                settingsHeard(slug, p, text, there); // iS1: sees to it that the server has it, too
+                 if (p.endsWith(".kicad_pro")) lateBoardRef.current?.settingsReloaded();
+                 const m = win.Module as ReloadModule | undefined;
+                 if (p.endsWith(".kicad_dru")) m?.kicadReloadDesignRules?.();
+diff --git a/web/standalone/src/lib/is1-settings-save.test.ts b/web/standalone/src/lib/is1-settings-save.test.ts
+index 9c42dc8..4dd4391 100644
+--- a/web/standalone/src/lib/is1-settings-save.test.ts
++++ b/web/standalone/src/lib/is1-settings-save.test.ts
+@@ -53,7 +53,7 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+   let asked = () => {};
+   vi.doMock("@/lib/host-bridge", () => ({
+     hostSaveStarted: (p: string) => told.started.push(p), hostSaved: (p: string) => told.saved.push(p), hostSaveAborted: (p: string) => told.ended.push(p), hostUpToDate: () => undefined,
+-    hostSaveFailed: (p: string, e: { kind: string; message?: string }) => told.failed.push(`${p} ${e.kind}: ${e.message}`), hostSettings: (why: string, p: string, of = "") => told.notices.push(`${why} ${p}${of && ` ${of}`}`), onHostSave: (fn: () => void) => (asked = fn),
++    hostSaveFailed: (p: string, e: { kind: string; message?: string }) => told.failed.push(`${p} ${e.kind}: ${e.message}`), hostSettings: (why: string, p: string, of = "", rule = "") => told.notices.push(`${why} ${p}${of && ` ${of}`}${rule && ` ${rule}`}`), onHostSave: (fn: () => void) => (asked = fn),
+   }));
+   const api = await import("./api"), S = await import("./is1-settings-save"), R = await import("@/wasm/collab/is1-room-files");
+   const { startSidecarRooms } = await import("@/wasm/collab/sidecar-rooms"), { registerSaveHook } = await import("@/wasm/save-flow");
+@@ -72,18 +72,22 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+   }
+   const rooms = o.rooms === false ? null : await startSidecarRooms({
+     win: win as never, slug: "s", scopeId: "local", projectId: "p", paths: [PRO, DRU], provider: { kind: "broadcastchannel", settleMs: 1 }, log: () => undefined, memfsPathOf: at,
+-    ...(o.before ? {} : { together: (p: string, base: string, text: string, room: string, yields: boolean) => S.mergeSettings(p, base, text, room, yields)?.text ?? null }),
+-    onRestaged: (p, text) => { if (!o.before) S.settingsHeard("s", p, text); },
++    ...(o.before ? {} : { together: (p: string, base: string, text: string, room: string, yields: boolean) => S.mergeSettings(p, base, text, room, yields)?.text ?? null, fresh: (p: string) => api.fetchFileBytes("s", p, undefined, { adoptAsBase: false }).then((b) => new TextDecoder().decode(b), () => null) }),
++    onRestaged: (p, text, there) => { if (!o.before) S.settingsHeard("s", p, text, there); },
+   });
+   const status: string[] = [], blocked: string[] = [];
+   const save = async (p: string, bytes: Uint8Array, signal?: AbortSignal) => {
+-    if (S.isSettingsFile(p)) return S.saveSettings("s", p, bytes, signal);
++    if (S.isSettingsFile(p)) {
++      const outcome = await S.saveSettings("s", p, bytes, signal);
++      if (outcome.kind === "committed" && outcome.took && p === DRU) rooms?.confirmed(p, new TextDecoder().decode(bytes), new TextDecoder().decode(outcome.took));
++      return outcome;
++    }
+     S.saveOwedSettings("s");
+     return api.uploadFileBytes("s", p, bytes, signal, { editorSave: true });
+   };
+   registerSaveHook(win as never, {
+     slug: "s", saveBytes: o.before ? undefined : (R.notingSaves(save as never) as never), log: () => undefined, onStatus: (t) => status.push(t),
+-    onBlocked: (b) => blocked.push(b.relPath), onSavedText: (p, t) => void rooms?.onSaved(p, t),
++    onBlocked: (b) => blocked.push(b.relPath), onSavedText: (p, t) => { if (!o.before) S.settingsWritten("s", p, t); rooms?.onSaved(p, t); },
+   });
+   const run = async <T>(what: () => T) => { vi.stubGlobal("kicadCollab", win.kicadCollab); vi.stubGlobal("FS", win.FS); return what(); };
+   windows.push(() => rooms?.destroy());
+@@ -93,6 +97,8 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+     /** "Save to PDM": the page asks the editor to save. */
+     asked: () => run(() => asked()),
+     told, status, blocked, S, R,
++    /** Another file is saved in this window: what the server didn't take comes along. (In its own page: its memory, its KiCad.) */
++    owed: () => run(() => S.saveOwedSettings("s")),
+     /** KiCad writes the file (its own memory's, whole) and says so. */
+     kicad: (p: string, text = mem.get(at(p))!) => run(() => { mem.set(at(p), text); win.kicadCollab.onSave!(at(p)); }),
+     /** KiCad writes it and says nothing. */
+@@ -610,16 +616,16 @@ it.each(Array.from({ length: Number(process.env.LISTS ?? 40) }, (_, i) => i + 1)
+   files[PCB] = { text: "(kicad_pcb)", revision: 0 };
+   const w = [await editor({ before: any(4) === 0 }), await editor(), await editor({ rooms: any(3) !== 0 })];
+   const last: Record<string, number> = {}, log: string[] = [], over: string[] = [];
+-  /** Who set it last before that. */
+-  let had = 0;
+-  const also: Record<string, number> = {};
++  /** What each window left it at: one that set its change back can't say which of the others' stands, for it may not have heard of them. */
++  const left: Record<string, number[]> = { a: [], b: [], c: [] };
++  const undone = new Set<string>();
+   for (let v = 1, steps = 4 + any(8); v <= steps; v++) {
+     const at = any(3), now = JSON.parse(w[at]!.has(PRO)!), act = any(10);
+     if (act === 0) (instead = (m) => (m === "PUT" ? new Response("", { status: 503 }) : undefined)), log.push("down");
+     else if (act === 1) (instead = null), log.push("up");
+     else {
+       if (act < 4 || act === 8) now.l.push({ p: `n${v}` }), (last[`n${v}`] = v), log.push(`${at}: +n${v}`);
+-      else { const k = "abc"[any(3)]!; had = last[k] ?? 0; now[k] = v; last[k] = v; delete also[k]; log.push(`${at}: ${k}=${v}`); }
++      else { const k = "abc"[any(3)]!; now[k] = v; last[k] = v; left[k]![at] = v; undone.delete(k); log.push(`${at}: ${k}=${v}`); }
+       const was = JSON.parse(w[at]!.has(PRO)!);
+       await w[at]!.kicad(PRO, pro(now));
+       if (act > 7) {
+@@ -627,7 +633,7 @@ it.each(Array.from({ length: Number(process.env.LISTS ?? 40) }, (_, i) => i + 1)
+         const wait = [0, 50, 400][any(3)]!; await vi.advanceTimersByTimeAsync(wait);
+         const next = JSON.parse(w[at]!.has(PRO)!);
+         if (act === 8) { const e = next.l.find((x: { p: string }) => x.p === `n${v}`); if (e) (e.p = `m${v}`), delete last[`n${v}`], (last[`m${v}`] = v), over.push(`n${v}`); }
+-        else { const k = Object.keys(last).find((x) => last[x] === v)!; next[k] = last[k] = was[k]; also[k] = had; } // set back: a change of another window's that it hadn't heard of can stand as well
++        else { const k = Object.keys(last).find((x) => last[x] === v)!; next[k] = last[k] = was[k]; left[k]![at] = was[k]; undone.add(k); }
+         log.push(`(${wait}) again`);
+         await w[at]!.kicad(PRO, pro(next));
+       }
+@@ -636,10 +642,10 @@ it.each(Array.from({ length: Number(process.env.LISTS ?? 40) }, (_, i) => i + 1)
+     if (wait) { await vi.advanceTimersByTimeAsync(wait); await quiet(); }
+   }
+   instead = null;
+-  for (let i = 0; i < 3; i++) for (const x of w) { if (!i) x.S.saveOwedSettings("s"); await x.looks(); }
++  for (let i = 0; i < 3; i++) for (const x of w) { if (!i) await x.owed(); await x.looks(); }
+   const before = puts(); for (const x of w) await x.looks();
+   const list = json().l.map((e: { p: string }) => e.p) as string[], told = w.flatMap((x) => x.told.notices);
+-  const gone = Object.entries(last).filter(([k, v]) => (/^[nm]/.test(k) ? !list.includes(k) : json()[k] !== v && json()[k] !== also[k])).map(([k]) => k), back = over.filter((k) => list.includes(k));
++  const gone = Object.entries(last).filter(([k, v]) => (/^[nm]/.test(k) ? !list.includes(k) : json()[k] !== v && !(undone.has(k) && left[k]!.includes(json()[k])))).map(([k]) => k), back = over.filter((k) => list.includes(k));
+   expect([told.length ? [] : [...gone, ...back], new Set(list).size - list.length, puts() - before, w.map((x) => x.unsaved())], `${gone} / ${back} ${log.join(" ")}`).toEqual([[], 0, 0, [0, 0, 0]]);
+ });
+ 
+diff --git a/web/standalone/src/wasm/collab/sidecar-rooms.ts b/web/standalone/src/wasm/collab/sidecar-rooms.ts
+index d842027..88a73bd 100644
+--- a/web/standalone/src/wasm/collab/sidecar-rooms.ts
++++ b/web/standalone/src/wasm/collab/sidecar-rooms.ts
+@@ -16,8 +16,9 @@
+  * re-pulls on `touched`), exactly like the sibling-schematic mirror; a write
+  * activates the room first.
+  */
+-import { collabRoomId, sidecarCodecFor, type SidecarCodec } from "@pcbjam/shared";
++import { collabRoomId, sidecarCodecFor, Y_SIDECAR_TEXT, type SidecarCodec } from "@pcbjam/shared";
+ import { copySegment } from "@/lib/copy-context";
++import { markOf, mergeRules, rulePieces, rulesOnce, rulesTwice } from "@/lib/is1-rules";
+ import { memfsFilePath } from "../constants";
+ import { restageFile } from "../kicad-runner";
+ import { cwarn } from "./debug";
+@@ -33,6 +34,11 @@ export interface SidecarRooms {
+   isRoomPath(relPath: string): boolean;
+   /** A saved sidecar file's text: patch it into its room. False = not ours. */
+   onSaved(relPath: string, text: string): boolean;
++  /**
++   * iS1: the server has `took` now, after KiCad wrote `saved` here. The rules go into their room then, not before: a change the server refuses
++   * (the same rule changed elsewhere) never reaches another window.
++   */
++  confirmed(relPath: string, saved: string, took: string): void;
+   destroy(): void;
+ }
+ 
+@@ -72,9 +78,12 @@ export async function startSidecarRooms(opts: {
+   provider: ProviderConfig;
+   log: (m: string) => void;
+   /** A peer's version was restaged into MEMFS: reload it natively. */
+-  onRestaged: (relPath: string, text: string) => void;
++  /** `there` (iS1): the server has it. */
++  onRestaged: (relPath: string, text: string, there?: boolean) => void;
+   /** iS1: `text`, a change of `base`, put into what the room has by now; null: the codec sees to it. `yields`: where they disagree, the room's stays. */
+   together?: (relPath: string, base: string, text: string, room: string, yields: boolean) => string | null;
++  /** iS1: the server's file now; null: none, or no answer. */
++  fresh?: (relPath: string) => Promise<string | null>;
+   /** Where a room path lives in MEMFS (default: the project's staging tree). */
+   memfsPathOf?: (relPath: string) => string;
+   /** Test seam. */
+@@ -94,8 +103,61 @@ export async function startSidecarRooms(opts: {
+     }
+   };
+ 
++  /** iS1: `text` goes into the editor's memory, and the editor hears of it. */
++  const restage = (w: Watch, text: string, told = text, there = false): void => {
++    const bytes = new TextEncoder().encode(text);
++    if (opts.memfsPathOf && opts.win.FS?.writeFile) {
++      const dest = pathOf(w.path);
++      opts.win.FS.mkdirTree?.(dest.slice(0, dest.lastIndexOf("/")));
++      opts.win.FS.writeFile(dest, bytes);
++    } else {
++      restageFile(opts.win as never, opts.slug, w.path, bytes, opts.log);
++    }
++    opts.onRestaged(w.path, told, there);
++  };
++  /** iS1: the rules are put together by the server's word (is1-settings-save.ts), and written rule by rule. */
++  const byRule = (w: Watch): boolean => w.codec.kind === "text" && !!opts.together;
++  /** Beside the rules: which text the server has. An editor from before this doesn't write it. */
++  const mark = (w: Watch) => w.session.doc.getMap<string>("is1_rules");
++  const writeRules = (w: Watch, text: string, there: boolean): void => {
++    const y = w.session.doc.getText(Y_SIDECAR_TEXT);
++    w.session.doc.transact(() => {
++      for (const p of rulePieces(y.toString(), text)) {
++        if (p.out) y.delete(p.at, p.out);
++        if (p.put) y.insert(p.at, p.put);
++      }
++      if (there) mark(w).set("server", markOf(text));
++    }, "sidecar-save");
++  };
++  const pullRules = (w: Watch, room: string): void => {
++    const text = rulesOnce(room, w.baseline ?? "");
++    if (rulesTwice(text, w.baseline ?? "") && opts.fresh) {
++      // Two windows wrote one rule at the same moment: the server knows which it is.
++      void opts.fresh(w.path).then((now) => {
++        if (destroyed || now === null || w.codec.render(w.session.doc) !== room) return;
++        writeRules(w, now, true);
++        takeRules(w, now, true);
++      }, () => undefined);
++      return;
++    }
++    takeRules(w, text, mark(w).get("server") === markOf(text));
++  };
++  const takeRules = (w: Watch, text: string, there: boolean): void => {
++    if (text === w.baseline) return;
++    // What KiCad wrote here and the server doesn't have yet stays in the editor's file: its own save sees to it.
++    const here = readStaged(w.path);
++    const both = here === undefined || w.baseline === undefined || here === w.baseline ? text : mergeRules(w.baseline, here, text).text;
++    w.baseline = text;
++    restage(w, both, text, there);
++  };
++
+   const pullRemote = (w: Watch): void => {
+     try {
++      if (byRule(w)) {
++        const room = w.codec.render(w.session.doc);
++        if (room !== null && room !== w.baseline) pullRules(w, room);
++        return;
++      }
+       let text = w.codec.render(w.session.doc);
+       if (text === null || text === w.baseline) return;
+       // iS1: two windows saved at once, or an editor from before this wrote the whole list: what was just saved here goes back in.
+@@ -103,14 +165,7 @@ export async function startSidecarRooms(opts: {
+       if (whole !== text && w.codec.patch(w.session.doc, whole, text, "sidecar-save")) text = whole;
+       if (text === w.baseline) return;
+       w.baseline = text;
+-      if (opts.memfsPathOf && opts.win.FS?.writeFile) {
+-        const dest = pathOf(w.path);
+-        opts.win.FS.mkdirTree?.(dest.slice(0, dest.lastIndexOf("/")));
+-        opts.win.FS.writeFile(dest, new TextEncoder().encode(text));
+-      } else {
+-        restageFile(opts.win as never, opts.slug, w.path, new TextEncoder().encode(text), opts.log);
+-      }
+-      opts.onRestaged(w.path, text);
++      restage(w, text);
+     } catch (err) {
+       cwarn(`[sidecar-room] ${w.path}: remote render failed`, err);
+     }
+@@ -159,6 +214,7 @@ export async function startSidecarRooms(opts: {
+     onSaved(relPath, text) {
+       const w = watches.get(relPath);
+       if (!w || destroyed) return false;
++      if (byRule(w)) return true; // iS1: `confirmed`
+       const write = (): void => {
+         try {
+           // iS1: another window's change can be in the room and not in this editor yet. The codec writes a list without names whole: an
+@@ -183,6 +239,27 @@ export async function startSidecarRooms(opts: {
+       else write();
+       return true;
+     },
++    confirmed(relPath, saved, took) {
++      const w = watches.get(relPath);
++      if (!w || destroyed || !byRule(w)) return;
++      const write = (): void => {
++        if (destroyed) return;
++        try {
++          const room = w.codec.render(w.session.doc);
++          // Something in the room that the server doesn't have (an editor from before this put it there) stays in it.
++          const text = room === null || w.baseline === undefined ? took : mergeRules(w.baseline, took, rulesOnce(room, w.baseline)).text;
++          writeRules(w, text, text === took);
++          w.baseline = text;
++          // Rules of another window that KiCad's text here lacked. Written again meanwhile: that save brings them.
++          if (text !== saved && readStaged(relPath) === saved) restage(w, text, text, text === took);
++        } catch (err) {
++          cwarn(`[sidecar-room] ${relPath}: save patch failed`, err);
++        }
++      };
++      const activate = w.session.provider.activate?.();
++      if (activate) void activate.then(write).catch((err) => cwarn(`[sidecar-room] ${relPath}: activate failed`, err));
++      else write();
++    },
+     destroy() {
+       destroyed = true;
+       for (const w of watches.values()) {

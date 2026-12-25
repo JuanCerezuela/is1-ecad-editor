@@ -99,7 +99,7 @@ PCBJAM_REPO=https://github.com/JuanCerezuela/pcbjam.git
 PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10: its kicad is 10.0.7 + 168 PCBJam
 #   commits; patches/kicad/0000-kicad-10.0.9.patch moves it to KiCad 10.0.9 (below)
 PCBJAM_VERSION=0.4.5
-IS1_REVISION=41                                            # ours: bump with every change of the rebrand
+IS1_REVISION=42                                            # ours: bump with every change of the rebrand
 #   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink; 31: the agent gets no file contents, error reports say less, the engine-settled signal; 32: the maker is Solution.ONE GmbH; 33: high-speed design: impedance profiles, signal chains through connectors, copper roughness, agent tools; 34: the whole ERC/DRC report for the Verify dialog; 35: the company library's 3D models in the 3D view and STEP export, web-only)
 # The submodule commits PCBJam's commit pins (its gitlinks): checked, never followed elsewhere.
 SUBMODULES=(
@@ -348,6 +348,10 @@ if want wasm; then
     ./docker/build.sh "$APPS" --build-deps --release -j "${ECAD_JOBS:-6}"
   )
   ls "$SRC"/output/*.wasm >/dev/null || die "no wasm in $SRC/output"
+  # No function so large that a browser needs gigabytes to compile it.
+  if [[ -f $SRC/output/kicad_editor.wasm ]]; then
+    python3 -I "$HERE/scripts/is1-ecad/wasm-functions.py" "$SRC/output/kicad_editor.wasm" || die "kicad_editor.wasm: a function is too large (above)"
+  fi
   # The dependency sources the build downloaded (checked against PCBJam's SHA-256 pins) and the
   # emscripten ports it compiled in: part of the corresponding source of the wasm.
   if [[ ${ECAD_DEP_SOURCES:-1} != 0 ]]; then

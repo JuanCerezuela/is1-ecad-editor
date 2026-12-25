@@ -197,6 +197,13 @@ test("schematic from its files: sheets (a sheet used twice), references per inst
   assert.deepEqual(R.schematicFromFiles(() => null, "x.kicad_sch").missing, ["x.kicad_sch"]);
 });
 
+test("schematic from its files: a sheet marked 'do not populate' or out of the BOM marks all its parts, of that use of it only", () => {
+  const marked = ROOT.replace('(uuid "s2")', '(in_bom no) (on_board yes) (dnp yes) (uuid "s2")');
+  assert.notEqual(marked, ROOT);
+  const s = R.schematicFromFiles((f) => ({ "top.kicad_sch": marked, "driver.kicad_sch": DRIVER })[f] ?? null, "top.kicad_sch");
+  assert.deepEqual(s.symbols.filter((x) => x.ref !== "R9").map((x) => [x.ref, x.dnp, x.in_bom, x.on_board]), [["U2", false, true, true], ["U3", true, false, true]]);
+});
+
 test("component report: footprint, pads with nets and pins, symbol, BOM flags, 3D model, differences", () => {
   const b = R.boardFromText(BOARD);
   const files: Record<string, string> = { "top.kicad_sch": ROOT.replace(/R9/g, "Q1").replace('"10k"', '"C3M0040120K"'), "driver.kicad_sch": DRIVER };
@@ -265,4 +272,12 @@ test("cm5_minima demo (6 copper layers): the net report agrees with the board fi
   const s = R.schematicFromFiles((f) => (existsSync(dir + f) ? readFileSync(dir + f, "utf8") : null), "CM5_MINIMA_3.kicad_sch");
   assert.equal(s.sheets.length, 8);
   assert.ok(JSON.stringify(r).length < 24_000);
+});
+
+test("parts missing a field: a part of two units is one, and left out when one of its units is marked", () => {
+  const part = (ref: string, dnp: boolean, in_bom: boolean) => ({ ref, value: "OPA2333", footprint: "", fields: {}, dnp, in_bom });
+  const of = (...p: ReturnType<typeof part>[]) => { const r = R.partsMissing(p, ["MPN"]); return [r.checked, r.left_out]; };
+  assert.deepEqual(of(part("U40", false, true), part("U40", false, true)), [1, 0]);
+  assert.deepEqual(of(part("U40", false, true), part("U40", true, true)), [0, 1]);
+  assert.deepEqual(of(part("U40", false, false), part("U40", false, true)), [0, 1]);
 });

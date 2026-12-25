@@ -17,6 +17,9 @@
 //     save is a compare-and-swap on the same base, so it can't overwrite anything; if the earlier
 //     save was published after all, that save gets a 409, the server turns out to hold the bytes
 //     sent before (kept here), their revision becomes the base and saving again goes through;
+//   - more than one save can go without an answer, and any of them can have arrived: all are kept until one is found on the server. With its
+//     revision as the base the refused save is sent again at once. Without an answer to the question it is "not saved" as well, never a conflict:
+//     the user's own earlier save would be called somebody else's version, and the file blocked until the page is loaded again;
 //   - another version on the server (someone else's): a conflict, blocked as PCBJam does, so a
 //     stale base never overwrites it; the user can download their version (host-bridge.ts).
 
@@ -33,6 +36,8 @@ export interface SettleDeps {
   /** Make `revision` the model's base (the save was published). */
   adoptBase(revision: number): void;
   log?(message: string): void;
+  /** Send the same bytes again, over the base just adopted. */
+  again?(): Promise<SaveOutcomeLike>;
 }
 
 const same = (a: Uint8Array, b: Uint8Array): boolean => {
@@ -46,8 +51,19 @@ export function statusIn(message: string | undefined): number | null {
   return m ? Number(m[1]) : null;
 }
 
-/** Bytes of a save that got no answer, by file: maybe published after all (see above). */
-const unsure = new Map<string, Uint8Array>();
+/** The saves of a file that got no answer, by their SHA-256: any of them may have been published (see above). */
+const unsure = new Map<string, string[]>();
+const MANY = 50;
+/** (A board can be 100 MB: its sum is kept, not the file. Without https there is none: its length and some of it, then.) */
+async function sumOf(bytes: Uint8Array): Promise<string> {
+  try {
+    return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>)), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i]!, 0x01000193);
+    return `${bytes.length}:${h >>> 0}`;
+  }
+}
 
 export async function settleAmbiguousSave<O extends SaveOutcomeLike>(deps: SettleDeps, relPath: string, bytes: Uint8Array, upload: Promise<O>): Promise<O> {
   const outcome = await upload;
@@ -62,19 +78,23 @@ export async function settleAmbiguousSave<O extends SaveOutcomeLike>(deps: Settl
   } catch {
     now = null;
   }
+  /** One of the saves without an answer is what the server has: its revision is ours, and this one goes over it. */
+  const ours = async (): Promise<O | null> => {
+    if (!now || now.revision === undefined || !unsure.get(relPath)?.includes(await sumOf(now.bytes))) return null;
+    unsure.delete(relPath);
+    deps.adoptBase(now.revision);
+    deps.log?.(`[is1-save] ${relPath}: an earlier save was published (revision ${now.revision}): saved again over it`);
+    const next = await deps.again?.();
+    if (next?.kind === "unknown") await remember();
+    return (next && next.kind !== "unknown" ? next : { kind: "not-committed", message: `Save failed (no answer): ${relPath}` }) as O;
+  };
+  const remember = async () => void unsure.set(relPath, [...(unsure.get(relPath) ?? []), await sumOf(bytes)].slice(-MANY));
   if (outcome.kind === "conflict") {
-    // The save that got no answer was published after all: its revision is ours.
-    const earlier = unsure.get(relPath)!;
-    if (now && now.revision !== undefined && same(now.bytes, earlier)) {
-      unsure.delete(relPath);
-      deps.adoptBase(now.revision);
-      deps.log?.(`[is1-save] ${relPath}: the earlier save was published (revision ${now.revision}): save again`);
-      return { kind: "not-committed", message: `Save failed (no answer): ${relPath}` } as O;
-    }
-    return outcome;
+    if (!now) return { kind: "not-committed", message: `Save failed (no answer): ${relPath}` } as O;
+    return (await ours()) ?? outcome;
   }
   if (!now) {
-    unsure.set(relPath, bytes);
+    await remember();
     deps.log?.(`[is1-save] ${relPath}: the server isn't answering: not saved, can be saved again`);
     return { kind: "not-committed", message: `Save failed (no answer): ${relPath}` } as O;
   }
@@ -84,7 +104,10 @@ export async function settleAmbiguousSave<O extends SaveOutcomeLike>(deps: Settl
     deps.log?.(`[is1-save] ${relPath}: the server has these bytes (revision ${now.revision}): saved`);
     return { kind: "committed" } as O;
   }
+  const mine = await ours();
+  if (mine) return mine;
   if (deps.base !== undefined && now.revision === deps.base) {
+    await remember(); // it can still arrive
     const status = statusIn(outcome.message);
     deps.log?.(`[is1-save] ${relPath}: still at revision ${deps.base}: not saved, can be saved again`);
     return { kind: "not-committed", message: status ? `Save failed (${status}): ${relPath}` : `Save failed (no answer): ${relPath}` } as O;

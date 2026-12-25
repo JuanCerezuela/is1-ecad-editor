@@ -1,0 +1,698 @@
+diff --git a/web/pcbjam-shared/src/items-wire.ts b/web/pcbjam-shared/src/items-wire.ts
+index 2304755..5548c9f 100644
+--- a/web/pcbjam-shared/src/items-wire.ts
++++ b/web/pcbjam-shared/src/items-wire.ts
+@@ -92,13 +92,21 @@ function childrenIndex(items: Record<string, KicadItem>): Map<string, string[]>
+   return children;
+ }
+ 
+-function descendantsFrom(children: Map<string, string[]>, root: string): string[] {
++/** The direct children of an item. */
++export type ChildrenOf = (uuid: string) => readonly string[];
++
++function readChildren(items: Record<string, KicadItem>): ChildrenOf {
++  const children = childrenIndex(items);
++  return (uuid) => children.get(uuid) ?? [];
++}
++
++function descendantsFrom(children: ChildrenOf, root: string): string[] {
+   const out: string[] = [];
+-  const stack = [...(children.get(root) ?? [])];
++  const stack = [...children(root)];
+   while (stack.length) {
+     const uuid = stack.pop()!;
+     out.push(uuid);
+-    stack.push(...(children.get(uuid) ?? []));
++    stack.push(...children(uuid));
+   }
+   return out;
+ }
+@@ -108,7 +116,7 @@ export function descendants(
+   items: Record<string, KicadItem>,
+   root: string,
+ ): string[] {
+-  return descendantsFrom(childrenIndex(items), root);
++  return descendantsFrom(readChildren(items), root);
+ }
+ 
+ /**
+@@ -170,6 +178,23 @@ export interface WireToDeltaOptions {
+    * included) — how a caller keeps its native view current.
+    */
+   resolved?: Record<string, KicadItem>;
++  /**
++   * Who is inside whom in `current`, and in `baseline`, for a caller that keeps it (iS1, is1-kept-children.ts):
++   * then neither is read whole nor copied for one edit. Without them both are.
++   */
++  children?: ChildrenOf;
++  baselineChildren?: ChildrenOf;
++}
++
++/** `base` with changes over it, which `base` doesn't get, without a copy of it. */
++function changesOver(base: Record<string, KicadItem>): Record<string, KicadItem> {
++  const own = new Map<string | symbol, KicadItem | undefined>();
++  return new Proxy({} as Record<string, KicadItem>, {
++    get: (_, id) => (own.has(id) ? own.get(id) : base[id as string]),
++    has: (_, id) => (own.has(id) ? own.get(id) !== undefined : id in base),
++    set: (_, id, item: KicadItem) => (own.set(id, item), true),
++    deleteProperty: (_, id) => (own.set(id, undefined), true),
++  });
+ }
+ 
+ /** 32-bit FNV-1a over `str`, folded from `seed`. */
+@@ -283,16 +308,16 @@ export function itemsWireToDelta(
+   opts?: WireToDeltaOptions,
+ ): KicadDelta {
+   const delta = emptyKicadDelta();
+-  const children = childrenIndex(current); // once per conversion, not per item (opt 12)
++  const children = opts?.children ?? readChildren(current); // once per conversion, not per item (opt 12)
+   const baseline = opts?.baseline;
+-  const baseChildren = baseline ? childrenIndex(baseline) : undefined;
++  const baseChildren = baseline ? (opts?.baselineChildren ?? readChildren(baseline)) : undefined;
+   // The collision view (ysync 0012 #6): `current` plus every entry this batch
+   // has already produced. Two roots emitted in ONE batch can carry the same
+   // child uuid (eeschema keeps pin/field uuids on paste natively, so pasting
+   // two earlier copies of a symbol together does exactly that); checking only
+   // `current` let the second root steal the first's child, and deleting it
+   // later cascaded over the child and left the first root dangling.
+-  const working: Record<string, KicadItem> = { ...current };
++  const working: Record<string, KicadItem> = opts?.children ? changesOver(current) : { ...current };
+ 
+   const upsert = (w: WireItem): void => {
+     let flat: ReturnType<typeof sexprToItems>;
+diff --git a/web/standalone/src/wasm/collab/is1-kept-children.test.ts b/web/standalone/src/wasm/collab/is1-kept-children.test.ts
+new file mode 100644
+index 0000000..59a347a
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-kept-children.test.ts
+@@ -0,0 +1,441 @@
++import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
++import * as Y from "yjs";
++import { fileToLayoutDoc, kicadItemsMap, kicadLibSymbolsMap, parseItemsWireDelta, sexprToItems, unwrapWireItem, yToDoc, yToItemUnchecked, type KicadItem } from "@pcbjam/shared";
++import { bindKicadCollab, type KicadBinding, type KicadItemsBridge } from "./kicad-binding";
++import { keptChildren, liveItems } from "./is1-kept-children";
++import { layoutNow, seedBoard } from "./is1-late-board";
++import { lateDocument } from "./is1-late-document";
++
++// One edit costs what it changes (patches/pcbjam/0023): the same documents, native views and messages as from a binding that reads
++// the whole document for every edit, as it was before; and no more items looked at on a big board than on a small one.
++// The old file itself instead (copied from before the patch): OLD_BINDING=./kicad-binding-old. More of it: ROUNDS=300.
++
++type Bind = typeof bindKicadCollab;
++let old: Bind;
++beforeAll(async () => {
++  vi.spyOn(console, "log").mockImplementation(() => undefined);
++  vi.spyOn(console, "warn").mockImplementation(() => undefined);
++  if (process.env.OLD_BINDING) return void (old = ((await import(/* @vite-ignore */ process.env.OLD_BINDING)) as { bindKicadCollab: Bind }).bindKicadCollab);
++  vi.resetModules();
++  vi.doMock("./is1-kept-children", () => ({
++    liveItems,
++    /** Reads everything each time it is asked, and remembers nothing. */
++    keptChildren: (doc: Y.Doc) => {
++      const read = (all: Iterable<[string, string | null]>) => {
++        const kids = new Map<string, string[]>();
++        for (const [id, parent] of all) if (parent !== null) kids.set(parent, [...(kids.get(parent) ?? []), id]);
++        return (id: string) => kids.get(id) ?? [];
++      };
++      return {
++        note: () => undefined,
++        whole: () => true,
++        inDoc: () => read([...kicadItemsMap(doc)].map(([id, ym]) => [id, (ym.get("parent") as string | null) ?? null])),
++        inView: (view: Record<string, KicadItem>) => read(Object.entries(view).map(([id, it]) => [id, it.parent])),
++      };
++    },
++  }));
++  old = (await import("./kicad-binding")).bindKicadCollab;
++  vi.doUnmock("./is1-kept-children");
++});
++afterAll(() => vi.restoreAllMocks());
++
++const U = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
++interface Kid { u: string; x: number; text?: { u: string; x: number } }
++type Root =
++  | { t: "track"; x: number }
++  | { t: "group"; x: number; members: string[] }
++  | { t: "footprint"; x: number; kids: Kid[] }
++  | { t: "symbol"; x: number; lib: string; def: number; kids: Kid[] };
++const inner = (k: Kid) => (k.text ? `(dimension (type aligned) (height ${k.x}) (uuid "${k.u}") (gr_text "a" (at ${k.text.x} 0) (uuid "${k.text.u}")))` : `(pad "1" smd rect (at ${k.x} 0) (net "N") (uuid "${k.u}"))`);
++const text = (u: string, r: Root): string =>
++  r.t === "track" ? `(segment (start 0 0) (end ${r.x} 1) (width 0.2) (net "N") (uuid "${u}"))`
++  : r.t === "group" ? `(group "g${r.x}" (uuid "${u}") (members ${r.members.map((m) => `"${m}"`).join(" ")}))`
++  : r.t === "footprint" ? `(footprint "L:R" (uuid "${u}") (at ${r.x} 2) ${r.kids.map(inner).join(" ")})`
++  : `(lib_symbols (symbol "${r.lib}" (property "v" "${r.def}"))) (symbol (lib_id "${r.lib}") (at ${r.x} 0) (uuid "${u}") ${r.kids.map((k) => `(pin "1" (at ${k.x} 0) (uuid "${k.u}"))`).join(" ")})`;
++const wire = (d: { added?: string[]; changed?: string[]; removed?: string[] }) => {
++  const w = (s: string) => ({ sexpr: s, parent: null });
++  return JSON.stringify({ added: (d.added ?? []).map(w), changed: (d.changed ?? []).map(w), removed: d.removed ?? [] });
++};
++
++/** KiCad in one window: it applies what it is handed when it gets to it, and has its binding say then what is right by now. */
++class Kicad implements KicadItemsBridge {
++  board = new Map<string, string>();
++  sink: (json: string) => void = () => undefined;
++  resolve: (json: string) => string = (j) => j;
++  waiting: string[] = [];
++  heard: string[] = [];
++  threw: string[] = [];
++  snapshotItems() { return wire({ added: [...this.board.values()] }); }
++  applyItems(json: string) { this.waiting.push(json); this.heard.push(json); }
++  onItems(cb: (json: string) => void) { this.sink = cb; }
++  onResolve(cb: (json: string) => string) { this.resolve = cb; }
++  report(d: Parameters<typeof wire>[0]) { this.sink(wire(d)); }
++  apply() {
++    for (const json of this.waiting.splice(0)) {
++      const done = this.resolve(json);
++      this.heard.push(done);
++      const w = parseItemsWireDelta(done);
++      for (const id of w.removed) this.board.delete(id);
++      for (const x of [...w.added, ...w.changed])
++        try { this.board.set(sexprToItems(unwrapWireItem(x.sexpr)).uuid, x.sexpr); } catch (e) { this.threw.push(String(e)); }
++    }
++  }
++}
++const sorted = (json: string) => { const w = parseItemsWireDelta(json); return { ...w, removed: [...w.removed].sort() }; };
++const bodies = (doc: Y.Doc) => Object.fromEntries([...kicadItemsMap(doc)].map(([id, ym]) => [id, yToItemUnchecked(ym)]));
++const layoutOf = (doc: Y.Doc) => doc.getArray("kdoc_layout").toJSON();
++
++/** What is kept answers as a look at everything does; without having looked at everything. */
++function checkKept(doc: Y.Doc, binding: KicadBinding) {
++  const by = (all: Record<string, { parent: string | null }>) => {
++    const kids: Record<string, string[]> = {};
++    for (const [id, it] of Object.entries(all)) if (it.parent !== null) (kids[it.parent] ??= []).push(id);
++    return kids;
++  };
++  const same = (get: (id: string) => string[], all: Record<string, { parent: string | null }>) => {
++    const kids = by(all);
++    for (const id of new Set([...Object.keys(all), ...Object.keys(kids)])) if (get(id).sort().join() !== (kids[id] ?? []).sort().join()) throw new Error(`children of ${id}: ${get(id).join()} for ${(kids[id] ?? []).join()}`);
++  };
++  const kept = keptChildren(doc);
++  expect(kept.whole()).toBe(true);
++  same(kept.inDoc(), bodies(doc));
++  const native = binding.nativeBaseline()?.view;
++  if (native) same(kept.inView(native), native);
++}
++
++describe("the same as before, for every edit", () => {
++  const ROUNDS = Number(process.env.ROUNDS ?? 20), STEPS = 40;
++  it(`three windows, ${ROUNDS} boards, ${STEPS} steps each: edits, undo, redo, late messages, groups, definitions, a window closed and opened`, async () => {
++    const done: Record<string, number> = {};
++    let compared = 0, readAgain = 0, thrown = 0;
++    // Two edits that cross can leave a part naming a pad that is gone; showing that throws, before as now: the same in both.
++    const either = (o: { kicad: Kicad }, f: () => void) => {
++      try { f(); } catch (e) { thrown++; o.kicad.threw.push(String(e)); }
++    };
++    const hear = (o: { doc: Y.Doc; kicad: Kicad }, u: Uint8Array) => either(o, () => Y.applyUpdate(o.doc, u, "net"));
++    for (let round = 0; round < ROUNDS; round++) {
++      let seed = round * 7919 + 1, n = 0;
++      const rnd = (k: number) => (seed = (seed * 48271) % 2147483647) % k;
++      const id = () => U(++n);
++      const kid = (): Kid => ({ u: id(), x: rnd(50), ...(rnd(4) ? {} : { text: { u: id(), x: rnd(9) } }) });
++      const fresh = (known: string[]): Root => {
++        const x = rnd(99), what = rnd(7);
++        if (what < 2) return { t: "track", x };
++        if (what === 2) return { t: "group", x, members: known.filter(() => rnd(3) === 0) };
++        const kids = Array.from({ length: rnd(5) }, kid);
++        return what < 6 ? { t: "footprint", x, kids } : { t: "symbol", x, lib: `L:${rnd(2)}`, def: rnd(3), kids: kids.map(({ u, x }) => ({ u, x })) };
++      };
++      const start = new Map<string, Root>();
++      for (let i = 0; i < 12; i++) start.set(id(), fresh([...start.keys()]));
++
++      const world = async (bind: Bind) => {
++        const wins = [11, 22, 33].map((client) => ({ client, doc: null as unknown as Y.Doc, kicad: new Kicad(), binding: null as unknown as KicadBinding, inbox: [] as Uint8Array[] }));
++        type Win = (typeof wins)[number];
++        const connect = (w: Win) => w.doc.on("update", (u: Uint8Array, origin: unknown) => { if (origin !== "net") for (const o of wins) if (o !== w) o.inbox.push(u); });
++        return { wins, connect, undo: null as Y.UndoManager | null };
++      };
++      const worlds = [await world(old), await world(bindKicadCollab)];
++      const binds = [old, bindKicadCollab];
++
++      // The first window's document is made in slices (0019), with edits meanwhile; the others are given it.
++      const model = [new Map(start), new Map(start), new Map(start)];
++      const meanwhile: Parameters<typeof wire>[0][] = [];
++      for (let i = 0; i < 4; i++) {
++        const ids = [...model[0]!.keys()], u = ids[rnd(ids.length)]!, r = structuredClone(model[0]!.get(u)!);
++        if (rnd(4) === 0) model[0]!.delete(u), meanwhile.push({ removed: [u] });
++        else if ("kids" in r && rnd(2)) r.kids.length && rnd(2) ? r.kids.splice(rnd(r.kids.length), 1) : r.kids.push(kid()), model[0]!.set(u, r), meanwhile.push({ changed: [text(u, r)] });
++        else r.x = rnd(99), model[0]!.set(u, r), meanwhile.push({ changed: [text(u, r)] });
++      }
++      for (const [i, w] of worlds.entries()) {
++        const a = w.wins[0]!;
++        for (const [u, r] of start) a.kicad.board.set(u, text(u, r));
++        let turn = 0, t = 0;
++        const late = lateDocument<Y.Doc>({
++          busy: () => false, listen: (cb) => a.kicad.onItems(cb), snapshot: () => a.kicad.snapshotItems(),
++          build: async (snapshot, stopped) => {
++            const made = (await seedBoard(snapshot, layoutNow(fileToLayoutDoc(`(kicad_pcb (version 20260206) (generator "pcbnew") (layers (0 "F.Cu" signal)))`), null), { now: () => (t += 20), stopped, turn: async () => { const d = meanwhile[turn++]; if (d) a.kicad.report(d); } }))!;
++            made.doc.clientID = a.client;
++            a.doc = made.doc;
++            a.binding = binds[i]!(made.doc, a.kicad);
++            a.binding.begin(made.view);
++            return { handle: made.doc, apply: a.binding.report };
++          },
++          attached: () => undefined, wait: () => Promise.resolve(),
++        });
++        await late.need();
++        expect(turn).toBeGreaterThanOrEqual(meanwhile.length);
++        if (i) expect(keptChildren(a.doc).reads).toBe(0); // heard, slice by slice
++        w.connect(a);
++        const state = Y.encodeStateAsUpdate(a.doc);
++        for (const o of w.wins.slice(1)) {
++          o.doc = new Y.Doc(); o.doc.clientID = o.client;
++          for (const [u, r] of start) o.kicad.board.set(u, text(u, r));
++          o.binding = binds[i]!(o.doc, o.kicad);
++          Y.applyUpdate(o.doc, state, "net");
++          o.binding.seed();
++          o.kicad.apply();
++          w.connect(o);
++        }
++        w.undo = new Y.UndoManager(kicadItemsMap(w.wins[1]!.doc), { trackedOrigins: new Set(["agent"]), captureTimeout: 0 });
++      }
++      model[1] = new Map(structuredClone(model[0]!)); model[2] = new Map(structuredClone(model[0]!));
++
++      const past: { win: number; back: [string, Root | undefined][]; forth: [string, Root | undefined][] }[][] = [[], [], []], future: typeof past = [[], [], []];
++      for (let step = 0; step < STEPS; step++) {
++        const win = rnd(3), mine = model[win]!, ids = [...mine.keys()], pick = () => ids[rnd(ids.length)]!;
++        const next: [string, Root | undefined][] = [];
++        const what = ["add", "delete", "move", "inside", "between", "copy", "many", "definition", "undo", "redo", "agent", "agent undo", "reopen"][future[win]!.length && rnd(2) ? 9 : rnd(13)]!;
++        const withKids = () => ids.filter((u) => "kids" in mine.get(u)! && (mine.get(u) as { kids: Kid[] }).kids.length);
++        const change = (u: string, f: (r: Root & { kids: Kid[] }) => void) => { const r = structuredClone(mine.get(u)!); f(r as never); next.push([u, r]); };
++        let act: ((w: (typeof worlds)[0], i: number) => void) | null = null;
++        if (what === "add") next.push([id(), fresh(ids)]);
++        else if (what === "delete" && ids.length) next.push([pick(), undefined]);
++        else if (what === "move" && ids.length) change(pick(), (r) => (r.x = rnd(99)));
++        else if (what === "many") for (const u of ids) rnd(3) || (rnd(5) ? change(u, (r) => (r.x = rnd(99))) : next.push([u, undefined]));
++        else if (what === "inside" && withKids().length) change(withKids()[rnd(withKids().length)]!, (r) => { const k = rnd(r.kids.length), how = rnd(3); how === 0 ? r.kids.splice(k, 1) : how === 1 ? r.kids.push({ u: id(), x: 1 }) : (r.kids[k]!.x = rnd(50)); });
++        else if (what === "between" && withKids().length > 1) {
++          // A pad goes from one part to another, or stands alone, by its number.
++          const from = withKids()[0]!, to = withKids()[1]!, k = structuredClone((mine.get(from) as { kids: Kid[] }).kids[0]!);
++          change(from, (r) => r.kids.shift());
++          if (rnd(3)) change(to, (r) => r.kids.push(k));
++          else next.push([k.u, { t: "track", x: k.x }]);
++        } else if (what === "copy" && withKids().length) next.push([id(), structuredClone(mine.get(withKids()[0]!)!)]); // KiCad's copies keep the numbers inside
++        else if (what === "definition") { const u = ids.find((u) => mine.get(u)!.t === "symbol"); if (u) change(u, (r) => ((r as { def: number }).def = rnd(9))); }
++        else if (what === "undo" || what === "redo") {
++          const e = (what === "undo" ? past : future)[win]!.pop();
++          if (e) next.push(...(what === "undo" ? e.back : e.forth)), (what === "undo" ? future : past)[win]!.push(e);
++        } else if (what === "agent") {
++          const u = pick(), x = rnd(99), kill = rnd(3) === 0;
++          act = (w) => { const d = w.wins[1]!.doc, m = kicadItemsMap(d); either(w.wins[1]!, () => d.transact(() => { const ym = m.get(u); if (!ym || ym.get("parent")) return; if (kill) { const gone = new Set([u]); for (const id of gone) { for (const [c, y] of m) if (y.get("parent") === id) gone.add(c); m.delete(id); } const l = d.getArray<{ item?: string }>("kdoc_layout"); const at = l.toArray().findIndex((s) => s.item === u); if (at >= 0) l.delete(at, 1); } else ym.set("type", `t${x}`); }, "agent")); };
++        } else if (what === "agent undo") act = (w) => either(w.wins[1]!, () => w.undo!.undo());
++        else if (what === "reopen") {
++          // The window's binding goes and comes: on its document, or (every other time) on a new one given all of it.
++          const again = rnd(2) === 0 && win !== 1;
++          act = (w, i) => {
++            const o = w.wins[win]!;
++            o.kicad.apply();
++            o.binding.destroy();
++            if (again) { const state = Y.encodeStateAsUpdate(o.doc); o.doc = new Y.Doc(); o.doc.clientID = o.client + 1000 * (step + 1); Y.applyUpdate(o.doc, state, "net"); w.connect(o); }
++            for (const u of o.inbox.splice(0)) hear(o, u);
++            o.binding = binds[i]!(o.doc, o.kicad);
++            either(o, () => o.binding.seed());
++          };
++        }
++        if (what !== "undo" && what !== "redo" && next.length) past[win]!.push({ win, back: next.map(([u]) => [u, mine.get(u)]), forth: next }), (future[win]!.length = 0);
++        if (next.length || act) done[what] = (done[what] ?? 0) + 1;
++        const report: Required<Parameters<typeof wire>[0]> = { added: [], changed: [], removed: [] };
++        for (const [u, r] of next) {
++          if (!r) mine.delete(u), report.removed.push(u);
++          else report[mine.has(u) ? "changed" : "added"].push(text(u, r)), mine.set(u, r);
++        }
++        const deliver = [rnd(3), rnd(3), rnd(3)], twice = rnd(6) === 0, back = rnd(5) === 0, apply = [rnd(2), rnd(2), rnd(2)];
++        for (const [i, w] of worlds.entries()) {
++          for (const [u, r] of next) r ? w.wins[win]!.kicad.board.set(u, text(u, r)) : w.wins[win]!.kicad.board.delete(u);
++          if (next.length) w.wins[win]!.kicad.report(report);
++          act?.(w, i);
++          w.wins.forEach((o, k) => {
++            if (deliver[k] === 0) return;
++            const us = o.inbox.splice(0, deliver[k] === 1 ? 2 : Infinity);
++            for (const u of back ? us.reverse() : us) { hear(o, u); if (twice) hear(o, u); }
++          });
++          w.wins.forEach((o, k) => apply[k] && o.kicad.apply());
++        }
++        for (const k of [0, 1, 2]) {
++          const [a, b] = [worlds[0]!.wins[k]!, worlds[1]!.wins[k]!], at = `board ${round}, step ${step} (${what}), window ${k}`;
++          expect(bodies(b.doc), at).toEqual(bodies(a.doc));
++          expect(layoutOf(b.doc), at).toEqual(layoutOf(a.doc));
++          expect(kicadLibSymbolsMap(b.doc).toJSON(), at).toEqual(kicadLibSymbolsMap(a.doc).toJSON());
++          expect({ ...b.binding.nativeBaseline() }, at).toEqual({ ...a.binding.nativeBaseline() });
++          expect(b.kicad.heard.map(sorted), at).toEqual(a.kicad.heard.map(sorted));
++          expect([...b.kicad.board], at).toEqual([...a.kicad.board]);
++          expect(b.kicad.threw, at).toEqual(a.kicad.threw);
++          compared += b.kicad.heard.length;
++          a.kicad.heard = []; b.kicad.heard = [];
++          checkKept(b.doc, b.binding);
++          model[k] = new Map(model[k]); // (KiCad's board follows its own messages above; the model only makes edits)
++        }
++      }
++      for (const w of worlds) {
++        for (let i = 0; i < 3; i++) for (const o of w.wins) for (const u of o.inbox.splice(0)) hear(o, u);
++        const [a, b, c] = w.wins.map((o) => bodies(o.doc));
++        expect(b).toEqual(a);
++        expect(c).toEqual(a);
++      }
++      for (const o of worlds[1]!.wins) readAgain = Math.max(readAgain, keptChildren(o.doc).reads);
++    }
++    process.stdout.write(`${JSON.stringify(done)}; ${compared} messages compared; ${thrown / 2} updates that throw in both; read whole at most ${readAgain} time(s) per document\n`);
++    for (const what of ["add", "delete", "move", "inside", "between", "copy", "many", "definition", "undo", "redo", "agent", "agent undo", "reopen"]) expect(done[what], what).toBeGreaterThan(0);
++    expect(readAgain).toBeLessThanOrEqual(1); // opened with something in it: once
++  }, 600_000);
++});
++
++describe("what is kept, when the document is ahead of it", () => {
++  const ym = (parent: string | null) => { const m = new Y.Map<unknown>(); m.set("type", "pad"); m.set("parent", parent); m.set("body", []); return m; };
++  const start = () => {
++    const doc = new Y.Doc(), kept = keptChildren(doc), items = kicadItemsMap(doc);
++    doc.transact(() => { items.set("fp", ym(null)); items.set("a", ym("fp")); });
++    expect([kept.inDoc()("fp"), kept.reads]).toEqual([["a"], 0]);
++    return { doc, kept, items };
++  };
++  it("inside a transaction, and for one made by an observer whose own observers wait: read again, right, and kept again afterwards", () => {
++    const { doc, kept, items } = start();
++    doc.transact(() => {
++      items.set("b", ym("fp"));
++      expect(kept.inDoc()("fp")).toEqual(["a", "b"]);
++      items.set("c", ym("fp"));
++      expect(kept.inDoc()("fp")).toEqual(["a", "b", "c"]);
++    });
++    let once = true;
++    items.observe(() => {
++      if (!once) return;
++      once = false;
++      items.set("e", ym("fp"));
++      items.get("a")!.set("parent", "other");
++      expect(kept.inDoc()("fp")).toEqual(["b", "c", "d", "e"]);
++    });
++    items.set("d", ym("fp"));
++    expect([kept.inDoc()("fp"), kept.inDoc()("other")]).toEqual([["b", "c", "d", "e"], ["a"]]);
++    const { reads } = kept;
++    items.set("f", ym("fp"));
++    expect([kept.inDoc()("fp"), kept.reads]).toEqual([["b", "c", "d", "e", "f"], reads]);
++  });
++  it("a change it was never told of is noticed, also when another came after it", () => {
++    for (const after of [false, true]) {
++      const { doc, kept, items } = start();
++      const listeners = (doc as unknown as { _observers: Map<string, unknown> })._observers, all = new Map(listeners);
++      listeners.clear();
++      items.set("b", ym("fp"));
++      for (const [k, v] of all) listeners.set(k, v);
++      if (after) items.set("c", ym("fp"));
++      expect(kept.whole()).toBe(false);
++      expect([kept.inDoc()("fp").sort(), kept.reads, kept.whole()]).toEqual([after ? ["a", "b", "c"] : ["a", "b"], 1, true]);
++    }
++  });
++  it("somebody else's listener fails before it hears: noticed", () => {
++    const doc = new Y.Doc(), items = kicadItemsMap(doc);
++    let fail = false;
++    doc.on("beforeObserverCalls", () => { if (fail) throw new Error("x"); });
++    const kept = keptChildren(doc);
++    items.set("a", ym("fp"));
++    fail = true;
++    expect(() => items.set("b", ym("fp"))).toThrow("x");
++    fail = false;
++    items.set("c", ym("fp"));
++    expect(kept.inDoc()("fp").sort()).toEqual(["a", "b", "c"]);
++  });
++  it("deleted, back by undo, and taken by another part", () => {
++    const { doc, kept, items } = start();
++    const undo = new Y.UndoManager(items, { captureTimeout: 0 });
++    items.delete("a");
++    expect(kept.inDoc()("fp")).toEqual([]);
++    undo.undo();
++    expect(kept.inDoc()("fp")).toEqual(["a"]);
++    doc.transact(() => items.get("a")!.set("parent", "fp2"));
++    expect([kept.inDoc()("fp"), kept.inDoc()("fp2"), kept.reads]).toEqual([[], ["a"], 0]);
++  });
++  it("the document's items as a record: also for one who goes through all of them", () => {
++    const { items } = start(), live = liveItems(items);
++    expect({ ...live }).toEqual({ fp: { type: "pad", parent: null, body: [] }, a: { type: "pad", parent: "fp", body: [] } });
++    expect(["a" in live, "x" in live, live.x]).toEqual([true, false, undefined]);
++  });
++});
++
++describe("what one edit looks at", () => {
++  /** Counts every item that is looked up or passed in a map. */
++  class Counting<V> extends Map<string, V> {
++    static seen = 0;
++    override get(k: string) { Counting.seen++; return super.get(k); }
++    override has(k: string) { Counting.seen++; return super.has(k); }
++    override *entries() { for (const e of super.entries()) { Counting.seen++; yield e; } return undefined; }
++    override *values() { for (const [, v] of this.entries()) yield v; return undefined; }
++    override *keys() { for (const [k] of this.entries()) yield k; return undefined; }
++    override [Symbol.iterator]() { return this.entries(); }
++    override forEach(f: (v: V, k: string, m: Map<string, V>) => void) { for (const [k, v] of this.entries()) f(v, k, this); }
++  }
++  /** The native view, counted as well: also the names a loop over it takes. */
++  const counted = (view: Record<string, KicadItem>) => new Proxy(view, {
++    get: (t, k) => (Counting.seen++, t[k as string]),
++    has: (t, k) => (Counting.seen++, k in t),
++    ownKeys: (t) => { const k = Object.keys(t); Counting.seen += k.length; return k; },
++  });
++  const board = async (parts: number, bind: Bind) => {
++    const kicads = [new Kicad(), new Kicad()], docs: Y.Doc[] = [], bindings: KicadBinding[] = [];
++    const roots = [...Array.from({ length: parts }, (_, i): [string, Root] => [U(i * 100 + 1), { t: "footprint", x: 1, kids: Array.from({ length: 8 }, (_, k) => ({ u: U(i * 100 + 10 + k), x: k })) }]), ...Array.from({ length: parts }, (_, i): [string, Root] => [U(i * 100 + 50), { t: "track", x: 1 }])];
++    for (const [i, k] of kicads.entries()) {
++      for (const [u, r] of roots) k.board.set(u, text(u, r));
++      const made = (await seedBoard(k.snapshotItems(), fileToLayoutDoc("(kicad_pcb (version 20260206))"), { now: () => 0, turn: async () => undefined, stopped: () => false }))!;
++      if (i) { made.doc = new Y.Doc(); Y.applyUpdate(made.doc, Y.encodeStateAsUpdate(docs[0]!)); }
++      docs.push(made.doc);
++      bindings.push(bind(made.doc, k));
++      bindings[i]!.begin(counted(made.view));
++      keptChildren(made.doc).inDoc(); // the second one was opened with everything in it
++      const items = kicadItemsMap(made.doc) as unknown as { _map: Map<string, never> };
++      items._map = new Counting(items._map);
++    }
++    const net: Uint8Array[] = [];
++    docs[0]!.on("update", (u: Uint8Array) => net.push(u));
++    return (d: Parameters<typeof wire>[0], also = true) => {
++      const count = (f: () => void) => { Counting.seen = 0; f(); return Counting.seen; };
++      const here = count(() => kicads[0]!.report(d));
++      expect(net.length).toBe(1);
++      const u = net.pop()!;
++      const there = count(() => { Y.applyUpdate(docs[1]!, u, "net"); kicads[1]!.apply(); });
++      expect(bodies(docs[1]!)).toEqual(bodies(docs[0]!));
++      return also ? [here, there] : [here];
++    };
++  };
++  const part = (n: number, x: number, kids = 8) => text(U(n * 100 + 1), { t: "footprint", x, kids: Array.from({ length: kids }, (_, k) => ({ u: U(n * 100 + 10 + k), x: k })) });
++  const track = (n: number, x: number) => text(U(n), { t: "track", x });
++  const edits = async (parts: number, bind: Bind) => {
++    const edit = await board(parts, bind);
++    return {
++      "a part moved": edit({ changed: [part(3, 7)] }),
++      "a pad less in a part": edit({ changed: [part(3, 7, 7)] }, false),
++      "a track changed": edit({ changed: [track(450, 9)] }),
++      // The other window also checks its whole layout after these two (repairLayoutY): it still grows with the board there.
++      "a track drawn": edit({ added: [track(0xfffff0, 9)] }, false),
++      "a part deleted": edit({ removed: [U(501)] }, false),
++      "three moved at once": edit({ changed: [part(6, 2), part(7, 2), track(650, 2)] }),
++    };
++  };
++  it("is as many items on a board twenty times as big, here and in the other window", async () => {
++    const small = await edits(20, bindKicadCollab), big = await edits(400, bindKicadCollab);
++    process.stdout.write(`items looked at [here, other window], ${20 * 10} and ${400 * 10} on the board: ${JSON.stringify(big)}\n`);
++    expect(big).toEqual(small);
++    for (const [here, there = 0] of Object.values(big)) expect(Math.max(here!, there)).toBeLessThan(400);
++  });
++  it("(and the count does see it when everything is read)", async () => {
++    const small = await edits(20, old), big = await edits(400, old);
++    for (const k of Object.keys(big) as (keyof typeof big)[]) expect(big[k][0]!, k).toBeGreaterThan(small[k][0]! + 3000);
++  });
++  it.todo("another window that gets a drawn or deleted item doesn't check its whole layout for it (repairLayoutY)");
++});
++
++// KiCad gives a track another net by itself when a pad with one touches it (BOARD_COMMIT::Push, after the edit's own items). By its
++// source it doesn't report that track: neither its listeners are told (itemsChanged) nor has what the diff compares a net (itemToJson,
++// pcbnew_embind.cpp). Only a run of the engine can show it. This is what follows here, if it is so.
++describe("a track whose net alone is changed", () => {
++  const net = (n: string) => `(segment (start 0 0) (end 1 1) (width 0.2) (net "${n}") (uuid "${U(1)}"))`;
++  const two = async () => {
++    const a = new Kicad(), b = new Kicad();
++    a.board.set(U(1), net("OLD")); b.board.set(U(1), net("OLD"));
++    const made = (await seedBoard(a.snapshotItems(), fileToLayoutDoc("(kicad_pcb (version 20260206))"), { now: () => 0, turn: async () => undefined, stopped: () => false }))!;
++    bindKicadCollab(made.doc, a).begin(made.view);
++    const doc = new Y.Doc();
++    const other = bindKicadCollab(doc, b);
++    Y.applyUpdate(doc, Y.encodeStateAsUpdate(made.doc));
++    other.seed();
++    made.doc.on("update", (u: Uint8Array) => Y.applyUpdate(doc, u));
++    return { a, b };
++  };
++  it("reported, it reaches the other window; not reported, it doesn't until something else of that track is", async () => {
++    const { a, b } = await two();
++    a.board.set(U(1), net("NEW"));
++    a.report({ added: [`(segment (start 5 5) (end 6 6) (width 0.2) (net "NEW") (uuid "${U(2)}"))`] }); // what touched it
++    b.apply();
++    expect(b.board.get(U(1))).toContain('"OLD"');
++    a.report({ changed: [net("NEW")] });
++    b.apply();
++    expect(b.board.get(U(1))).toContain('"NEW"');
++  });
++});
+diff --git a/web/standalone/src/wasm/collab/kicad-binding.ts b/web/standalone/src/wasm/collab/kicad-binding.ts
+index 325edbe..48c7d8e 100644
+--- a/web/standalone/src/wasm/collab/kicad-binding.ts
++++ b/web/standalone/src/wasm/collab/kicad-binding.ts
+@@ -35,6 +35,7 @@ import {
+   type WireItem,
+ } from "@pcbjam/shared";
+ import { clog, cwarn } from "./debug";
++import { keptChildren, liveItems } from "./is1-kept-children";
+ import { viewerLocalChange } from "./local-change";
+ 
+ /**
+@@ -245,6 +246,17 @@ export function bindKicadCollab(
+   // user did not touch is never written, so a peer's concurrent edit to
+   // another field of the same root survives the editor's full-subtree emit.
+   let nativeView: Record<string, KicadItem> | undefined;
++  // Who is inside whom, in the doc and in the native view, kept from edit to edit (iS1): one edit costs what it
++  // changes, not what the board has. The native view is written by these two only.
++  const children = keptChildren(doc);
++  const setNative = (id: string, item: KicadItem): void => {
++    nativeView![id] = item;
++    children.note(id, item.parent);
++  };
++  const startNative = (view: Record<string, KicadItem>): void => {
++    nativeView = view;
++    for (const id in view) children.note(id, view[id]!.parent);
++  };
+   // The library definitions the NATIVE editor last agreed on (sync audit SYNC-03),
+   // lib id → `(symbol …)` text: the snapshot's at seed, then every definition a
+   // payload carried once the editor APPLIED it (resolve time — same rule as the
+@@ -265,7 +277,7 @@ export function bindKicadCollab(
+   const resolves = typeof bridge.onResolve === "function";
+   const foldResolved = (resolved: Record<string, KicadItem>, removed: readonly string[]): void => {
+     if (!nativeView) return;
+-    for (const [id, item] of Object.entries(resolved)) nativeView[id] = item;
++    for (const [id, item] of Object.entries(resolved)) setNative(id, item);
+     for (const id of removed) delete nativeView[id];
+   };
+   /** Fold `roots` and their subtrees from `view` (a payload sent to the editor). */
+@@ -275,21 +287,15 @@ export function bindKicadCollab(
+     removed: readonly string[],
+   ): void => {
+     if (!nativeView) return;
+-    const children = new Map<string, string[]>();
+-    for (const [id, it] of Object.entries(view)) {
+-      if (it.parent === null) continue;
+-      const list = children.get(it.parent) ?? [];
+-      list.push(id);
+-      children.set(it.parent, list);
+-    }
++    const inside = children.inDoc(); // every view here is the doc's
+     for (const root of roots) {
+       const stack = [root];
+       while (stack.length) {
+         const id = stack.pop()!;
+         const it = view[id];
+         if (!it) continue;
+-        nativeView[id] = plainItem(it);
+-        stack.push(...(children.get(id) ?? []));
++        setNative(id, plainItem(it));
++        stack.push(...inside(id));
+       }
+     }
+     for (const id of removed) delete nativeView[id];
+@@ -321,6 +327,8 @@ export function bindKicadCollab(
+     });
+     return view;
+   };
++  /** The same without reading any item before it is asked for (iS1): what one edit needs. */
++  const live = liveItems(items);
+ 
+   /** kdoc_libsymbols reader for the apply direction (miss 08). */
+   const libDefs = (libId: string): string | undefined =>
+@@ -361,10 +369,12 @@ export function bindKicadCollab(
+     // backstop for everything else.
+     try {
+       const resolved: Record<string, KicadItem> = {};
+-      const view = itemsView();
++      const view = live;
+       const delta = itemsWireToDelta(wire, view, warnSkip, {
+         baseline: nativeView,
+         resolved,
++        children: children.inDoc(),
++        ...(nativeView ? { baselineChildren: children.inView(nativeView) } : {}),
+       });
+       // Delete wins (ysync 0012 #2 follow-up): an emitted item that the doc no
+       // longer holds but the native view still does is one a peer deleted while
+@@ -481,7 +491,7 @@ export function bindKicadCollab(
+     }
+     const delta = deltaFromYEvents(items, events);
+     if (isEmptyKicadDelta(delta)) return;
+-    const view = itemsView();
++    const view = live;
+     const wire = deltaToItemsWire(delta, view, libDefs);
+     if (isEmptyItemsWireDelta(wire)) return;
+     sendToEditor(wire, view, "remote Y change");
+@@ -530,7 +540,7 @@ export function bindKicadCollab(
+     if (destroyed) return json; // stale hook (bug 07 family): apply as sent
+     try {
+       const wire = parseItemsWireDelta(json);
+-      const view = itemsView();
++      const view = live;
+       const removed = [...wire.removed];
+       const fresh = (entries: WireItem[]): WireItem[] => {
+         const out: WireItem[] = [];
+@@ -622,6 +632,7 @@ export function bindKicadCollab(
+       seedInner(seedDoc, opts);
+     } finally {
+       repairLayout("post-seed");
++      children.inDoc(); // read now, while opening, not in the first edit
+     }
+   }
+ 
+@@ -646,7 +657,7 @@ export function bindKicadCollab(
+     const wire = parseItemsWireDelta(snapshot);
+     const resolved: Record<string, KicadItem> = {};
+     const norm = itemsWireToDelta(wire, loaded, warnSkip, { resolved });
+-    nativeView = resolved;
++    startNative(resolved);
+     nativeLibDefs = new Map(Object.entries(wireLibSymbols(wire)));
+     if (!readOnly) {
+       const untouched = (uuid: string, parent: string | null): boolean =>
+@@ -724,7 +735,7 @@ export function bindKicadCollab(
+         const wire = parseItemsWireDelta(snapshot);
+         const resolved: Record<string, KicadItem> = {};
+         const local = itemsWireToDelta(wire, itemsView(), warnSkip, { resolved });
+-        nativeView = resolved;
++        startNative(resolved);
+         nativeLibDefs = new Map(Object.entries(wireLibSymbols(wire)));
+         if (!readOnly && !isEmptyKicadDelta(local)) {
+           clog(
+@@ -784,7 +795,7 @@ export function bindKicadCollab(
+         const wire = parseItemsWireDelta(bridge.snapshotItems());
+         const resolved: Record<string, KicadItem> = {};
+         const local = itemsWireToDelta(wire, itemsView(), warnSkip, { resolved });
+-        nativeView = resolved;
++        startNative(resolved);
+         nativeLibDefs = new Map(Object.entries(wireLibSymbols(wire)));
+         if (!isEmptyKicadDelta(local)) applyDeltaToY(doc, local, ORIGIN);
+       } catch (err) {
+@@ -812,7 +823,7 @@ export function bindKicadCollab(
+       // First tab, no file source: seed the shared doc from the editor model.
+       const resolved: Record<string, KicadItem> = {};
+       const local = itemsWireToDelta(wire, {}, warnSkip, { resolved });
+-      nativeView = resolved;
++      startNative(resolved);
+       nativeLibDefs = new Map(Object.entries(wireLibSymbols(wire)));
+       clog(`seed: doc empty → SEEDING from editor snapshot (${local.added.length} item(s))`);
+       doc.transact(() => {
+@@ -837,7 +848,7 @@ export function bindKicadCollab(
+     const view = itemsView();
+     const resolved: Record<string, KicadItem> = {};
+     const editorDelta = itemsWireToDelta(wire, view, warnSkip, { resolved }); // editor state vs doc view
+-    nativeView = resolved;
++    startNative(resolved);
+     nativeLibDefs = new Map(Object.entries(wireLibSymbols(wire)));
+     const editorUuids = wireItemUuids(wire, warnSkip);
+ 
+@@ -889,7 +900,9 @@ export function bindKicadCollab(
+   return {
+     seed,
+     begin: (view) => {
+-      nativeView = view;
++      // The doc was made of these very items, and heard while it was (is1-late-board.ts): nothing to go through.
++      if (children.whole()) nativeView = view;
++      else startNative(view);
+       nativeLibDefs = new Map();
+       seeded = true;
+     },

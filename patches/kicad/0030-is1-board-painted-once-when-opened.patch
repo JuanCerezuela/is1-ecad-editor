@@ -1,0 +1,204 @@
+iS1: a board that is opened is painted once, when it is complete
+
+What it changes: PCB_EDIT_FRAME::OpenProjectFiles holds the painting back from
+SetBoard() to the end of OnBoardLoaded(). The steps between ask for the canvas
+several times (the tools' reset through the grid, the active layer, zoom,
+Refresh), and OnBoardLoaded() then marks every item to be painted again. On
+KiCad's Jetson board each full painting took 1.0 to 1.2 s (one profile, busy PC).
+
+Why the result stays the same: only DoRePaint() is held, before it touches the
+view, the GAL or its timestamps. What has to be updated stays marked and is all
+done by the one painting at the end, where OnBoardLoaded() asked for it. That
+painting is never skipped. The canvas keeps its events, unlike with StopDrawing().
+
+When it is KiCad's own way: nothing is held for a new board, a file that can't be
+read, a cancel, or any return before SetBoard(). The hold is an object, so every
+way out after that (an exception too) ends it and paints. All other callers of
+DoRePaint() are as before. A window that KiCad opens in between (none is known
+in the normal case) stands before a canvas that isn't painted yet.
+
+Not compiled yet.
+
+diff --git a/common/draw_panel_gal.cpp b/common/draw_panel_gal.cpp
+index c0b1b8c6..a191bc2e 100644
+--- a/common/draw_panel_gal.cpp
++++ b/common/draw_panel_gal.cpp
+@@ -84,7 +84,8 @@ enum PAINT_STATE
+     PAINT_NOT_VISIBLE,
+     PAINT_CONTEXT_LOCKED,
+     PAINT_REENTRANT,
+-    PAINT_CONTEXT_BIND_FAILED
++    PAINT_CONTEXT_BIND_FAILED,
++    PAINT_HELD
+ };
+ 
+ const wxChar* paintStateName( int aState )
+@@ -98,6 +99,7 @@ const wxChar* paintStateName( int aState )
+     case PAINT_CONTEXT_LOCKED:      return wxT( "skipped, context locked" );
+     case PAINT_REENTRANT:           return wxT( "skipped, already drawing" );
+     case PAINT_CONTEXT_BIND_FAILED: return wxT( "skipped, context could not be made current" );
++    case PAINT_HELD:                return wxT( "held back until the work on the board is done" );
+     default:                        return wxT( "none yet" );
+     }
+ }
+@@ -352,6 +354,15 @@ bool EDA_DRAW_PANEL_GAL::DoRePaint( bool aAllowSkip )
+         return false;
+     }
+ 
++    // iS1: true, not false: a caller that hears false asks again on the next idle event. The
++    // PAINT_HOLD that ends paints. Nothing of the view is touched: what is to be updated stays so.
++    if( m_paintHolds > 0 )
++    {
++        tracePaintState( PAINT_HELD );
++        m_paintWanted = true;
++        return true;
++    }
++
+     if( !m_gal->IsInitialized() || !m_gal->IsVisible() )
+     {
+         tracePaintState( PAINT_NOT_VISIBLE );
+@@ -669,6 +680,38 @@ void EDA_DRAW_PANEL_GAL::ResizeGal( bool aForce )
+ }
+ 
+ 
++EDA_DRAW_PANEL_GAL::PAINT_HOLD::PAINT_HOLD( EDA_DRAW_PANEL_GAL* aPanel ) :
++        m_panel( aPanel )
++{
++    if( m_panel )
++        m_panel->m_paintHolds++;
++}
++
++
++EDA_DRAW_PANEL_GAL::PAINT_HOLD::~PAINT_HOLD()
++{
++    if( !m_panel || --m_panel->m_paintHolds > 0 || !m_panel->m_paintWanted )
++        return;
++
++    m_panel->m_paintWanted = false;
++
++    // Marks the view so that the painting isn't skipped as "nothing has changed": one of those held
++    // back may have been a native paint event or a ForceRefresh(), which are never skipped.
++    // It may run while an exception is on its way out, so nothing may leave it.
++    try
++    {
++        if( m_panel->m_view )
++            m_panel->m_view->MarkDirty();
++
++        m_panel->Refresh();
++    }
++    catch( ... )
++    {
++        m_panel->RequestRefresh();
++    }
++}
++
++
+ void EDA_DRAW_PANEL_GAL::RequestRefresh()
+ {
+     m_needIdleRefresh = true;
+diff --git a/include/class_draw_panel_gal.h b/include/class_draw_panel_gal.h
+index 8feaf750..ec5f6e68 100644
+--- a/include/class_draw_panel_gal.h
++++ b/include/class_draw_panel_gal.h
+@@ -30,6 +30,7 @@
+ 
+ #include <wx/window.h>
+ #include <wx/timer.h>
++#include <wx/weakref.h>
+ #include <wx/grid.h> // needed for MSVC to see wxScrolledCanvas indirectly exported
+ #include <math/box2.h>
+ #include <math/vector2d.h>
+@@ -163,6 +164,9 @@ public:
+      */
+     void RequestRefresh();
+ 
++    /// iS1: holds the painting back while it lives (defined below the class)
++    class PAINT_HOLD;
++
+     /**
+      * Resize the GAL to the current client size of this panel.
+      *
+@@ -332,6 +336,10 @@ protected:
+     /// True when canvas needs to be refreshed from idle handler
+     bool                     m_needIdleRefresh;
+ 
++    /// iS1: how many PAINT_HOLD live, and whether a painting was asked for meanwhile
++    int                      m_paintHolds = 0;
++    bool                     m_paintWanted = false;
++
+     /// Last cursor position sent to GAL for drawing
+     VECTOR2D                 m_lastCursorPosition;
+ 
+@@ -387,4 +395,26 @@ protected:
+     std::shared_ptr<KIGFX::VIEW_OVERLAY> m_debugOverlay;
+ };
+ 
++
++/**
++ * iS1: while one of these lives, the canvas isn't painted: DoRePaint() only notes that it was
++ * asked to. The last one to go paints once, if anything asked meanwhile.
++ *
++ * For work that shows its result once at its end and asks for paintings on the way (opening a
++ * board). An object, not a pair of calls, so that every way out ends it: return, error, cancel.
++ * Unlike StopDrawing(), the canvas keeps its event handlers.
++ */
++class EDA_DRAW_PANEL_GAL::PAINT_HOLD
++{
++public:
++    explicit PAINT_HOLD( EDA_DRAW_PANEL_GAL* aPanel );
++    ~PAINT_HOLD();
++
++    PAINT_HOLD( const PAINT_HOLD& ) = delete;
++    PAINT_HOLD& operator=( const PAINT_HOLD& ) = delete;
++
++private:
++    wxWeakRef<EDA_DRAW_PANEL_GAL> m_panel;    ///< The canvas may go before its hold does
++};
++
+ #endif
+diff --git a/pcbnew/files.cpp b/pcbnew/files.cpp
+index 2ddca0f9..12b26dc1 100644
+--- a/pcbnew/files.cpp
++++ b/pcbnew/files.cpp
+@@ -24,6 +24,7 @@
+  * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+  */
+ 
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -560,6 +561,9 @@ bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
+     if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
+         statusBar->ClearWarningMessages( "load" );
+ 
++    // iS1: taken once the file is read, given back when the board is complete (see below)
++    std::optional<EDA_DRAW_PANEL_GAL::PAINT_HOLD> paintHold;
++
+     WX_PROGRESS_REPORTER progressReporter( this, is_new ? _( "Create PCB" ) : _( "Load PCB" ), 1,
+                                            PR_CAN_ABORT );
+     WX_STRING_REPORTER loadReporter;
+@@ -779,6 +783,12 @@ bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
+         progressReporter.AdvancePhase( _( "Finalizing board" ) );
+         progressReporter.KeepRefreshing();
+ 
++        // iS1: from here to the end of OnBoardLoaded() the steps ask for the canvas several times
++        // (a tool's grid, the active layer, zoom, Refresh), and OnBoardLoaded() marks every item to
++        // be painted again at its end: on a large board each painting is a second. Paint once, when
++        // the board is complete. Every return before this point has nothing held.
++        paintHold.emplace( GetCanvas() );
++
+         PROF_TIMER postLoadTimer;
+         SetBoard( loadedBoard, false, &progressReporter );
+         wxLogTrace( traceAllegroPerf, wxT( "Post-load SetBoard: %.3f ms" ),
+@@ -922,6 +932,10 @@ bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
+ 
+     // Syncs the UI (appearance panel, etc) with the loaded board and project
+     OnBoardLoaded();
++
++    // iS1: the board's one painting, where OnBoardLoaded() asked for it
++    paintHold.reset();
++
+     wxLogTrace( traceAllegroPerf, wxT( "Post-load OnBoardLoaded: %.3f ms" ),
+                 connectivityTimer.msecs( true ) );
+     wxLogTrace( traceAllegroPerf, wxT( "=== Post-load pipeline total: %.3f ms ===" ),

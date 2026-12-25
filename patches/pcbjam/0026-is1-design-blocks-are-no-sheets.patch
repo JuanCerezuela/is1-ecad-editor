@@ -1,0 +1,13 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index f6db876..343b346 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1750,7 +1750,7 @@ export function WasmTool({
+                 // A sheet created mid-session ("Add Sheet") saves to a new .kicad_sch path the
+                 // page-load file list can't contain — warm its collab room so it stays in sync.
+                 onSaved: (relPath: string) => {
+-                  if (relPath.endsWith(".kicad_sch"))
++                  if (relPath.endsWith(".kicad_sch") && !/\.kicad_block\//i.test(relPath)) // iS1: not a design block's
+                     void sheetManagerRef.current?.onboard(relPath);
+                   // A board save — or a live project-settings save after Board
+                   // Setup (WP5) — is when the rules file may have changed too:

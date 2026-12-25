@@ -7,7 +7,7 @@
 //   { type: "document", state, error? }            the board's shared document, which comes after "ready" (is1-late-document.ts):
 //                                                  "none" (a big board: when something needs it), "building", "ready", "failed"
 //   { type: "dirty", dirty, app, file? }           the open document's modified state changed
-//   { type: "settings", why, file, project }       what became of the project's settings, where the user must know (SETTINGS below)
+//   { type: "settings", why, file, project, rule? } what became of the project's settings, where the user must know (SETTINGS below)
 //   { type: "notice", why, uuid?, one?, other? }   what else the user must know (NOTICES below)
 //   { type: "revision", revision, at }              the open design changed, by whoever and however (undo too), last at
 //                                                  that time; at most 4 a second, the number only grows
@@ -25,7 +25,9 @@
 //   { type: "saving", file }                       KiCad wrote a file (the project file too, which has no
 //                                                  mark of its own) and its upload starts; "saved" or
 //                                                  "save-failed" follows, and until then dirty is true
-//   { type: "error", message }                     the wasm instance died (terminal error)
+//   { type: "error", message, dead, memory, megabytes, uploading }  the wasm instance died (terminal error): out of
+//                                                  memory or not, its size, a save still on its way; the page loads it again
+//   { type: "nothing-on-its-way" }                 after that: every file KiCad had written has arrived or was refused
 //   { type: "downloaded", files: [names] }         "download" done (or files: [] and error)
 //   { type: "stalled", seconds, on, dirty }        KiCad has been stuck that long (the watchdog below):
 //                                                  the page offers to save and reload
@@ -306,6 +308,13 @@ function dirtyMessage(): Record<string, unknown> {
   return { type: "dirty", dirty, app: currentRoute().app ?? null, ...(file ? { file } : {}), ...(last ? { error: last[1].message, failure: { file: last[0], why: last[1].why, status: last[1].status }, failed } : {}), ...(blocked.length ? { blocked } : {}) };
 }
 
+/** Asked by the page as KiCad's own window closes (EcadEditor.tsx quitFrom), in this very moment: does a file KiCad has written still wait to
+ *  get to the server, or was its save refused? Otherwise what is unsaved was thrown away in KiCad's own question. */
+export function hostStillWaits(): boolean {
+  readTitle();
+  return uploading.size > 0 || unsent.size > 0 || failedSaves.size > 0 || ownFiles().some((f) => ledger.written(f));
+}
+
 function update(): void {
   const now = titleDirty || failedSaves.size > 0 || uploading.size > 0 || unsent.size > 0;
   if (now === dirty) return;
@@ -461,11 +470,12 @@ const SETTINGS = {
   "first-kept": (f: string) => `${f} was saved in another window or on another computer first. Its values stay where this project had none before: look at your settings, and change them again if they differ.`,
   "put-back": (f: string) => `A setting changed in another window has its earlier value again, saved from here (${f}). Change it once more if you want the other one.`,
   "own-project": (f: string, p: string) => `Settings not saved: KiCad keeps them in a project file named like the opened file (${f}), and this project's is ${p}. Open the schematic or board of that name to change the project's settings.`,
+  "same-rule": (f: string, _p: string, r: string) => `The design rule ${r || "file"} was changed in another window or on another computer, too, so your rules weren't saved (${f}). Open Board Setup > Custom Rules and copy yours, reload the page, and change the rule again there.`,
 };
-export function hostSettings(why: keyof typeof SETTINGS, path: string, project = ""): void {
+export function hostSettings(why: keyof typeof SETTINGS, path: string, project = "", rule = ""): void {
   const name = (p: string) => p.split("/").pop() ?? p;
-  if (embedded()) post({ type: "settings", why, file: name(path), project: name(project) });
-  else showNotice(SETTINGS[why](name(path), name(project)), why === "own-project" ? "error" : "info", 30_000);
+  if (embedded()) post({ type: "settings", why, file: name(path), project: name(project), ...(rule ? { rule } : {}) });
+  else showNotice(SETTINGS[why](name(path), name(project), rule), why === "own-project" || why === "same-rule" ? "error" : "info", 30_000);
 }
 
 /** What else the user must know: the page says it in their language, an editor on its own in English. */
@@ -476,6 +486,7 @@ const NOTICES = {
   "save-board": () => "You changed a setting of the project. Save the board now (Ctrl+S): until then, a change made in the schematic's window can replace it.",
   "same-number": (p: NoticeOf) => `Two different items of this board have the same number (${p.uuid}). The agent sees only the last of them, and other windows don't get your changes before you save.`,
   "mixed-up": (p: NoticeOf) => `The agent can't work on this board: two different items have the same number (${p.uuid}: ${p.one} and ${p.other}), so a change could hit the wrong one. Delete one of the two and draw it again. You can go on drawing and saving.`,
+  "not-deleted": (p: NoticeOf) => `${p.one} wasn't deleted: there is a newer version of it in the project, from another window or another person. It is back when you reload the page.`,
   "not-shared": () => "The board is open in another window too, and the two can't show each other's changes. Close one of them.",
 };
 export type NoticeWhy = keyof typeof NOTICES;
@@ -505,12 +516,55 @@ function showSheet(path: string): boolean {
 const beforeSave = new Set<() => void>();
 export const onHostSave = (fn: () => void): void => void beforeSave.add(fn);
 
-/** The wasm instance died: the host should offer a reload, not a save. */
+/** The engine's own lines: that it gets no more memory is said there, just before it aborts for a reason that no longer says so. */
+let memoryRefusedAt = -Infinity;
+export function hostEngineSaid(line: string): void {
+  if (/Cannot enlarge memory|Failed to grow the heap/.test(line)) memoryRefusedAt = Date.now();
+}
+/** Its memory now. (Not `wasmMemory`: this build doesn't export it, and asking for it aborts the engine.) */
+function megabytes(): number | undefined {
+  const bytes = (globalThis as { Module?: { HEAPU8?: Uint8Array } }).Module?.HEAPU8?.buffer?.byteLength;
+  return bytes ? Math.round(bytes / 1048576) : undefined;
+}
+
+let died = false;
+/** The scheduler's own latch: `terminal` after an abort or a trap in the engine (jspi-scheduler.js; its `dead` is an orderly end). */
+const engineDead = (): boolean => (globalThis as { __wxScheduler?: { terminal?: boolean } }).__wxScheduler?.terminal === true;
+/**
+ * An error that looks like the engine's end (error-reporting.ts). Only the engine's own word makes it one, a moment later at the most: a fault
+ * of a part beside it (a simulation, the 3D service) mustn't load the editor again, and what it holds may still be saved.
+ */
 export function hostError(message: string): void {
+  if (died) return;
+  if (engineDead()) return hostDied(message);
   post({ type: "error", message: message.slice(0, 500) });
+  setTimeout(() => engineDead() && hostDied(message), 500);
+}
+/** The wasm instance died, told once: the page loads the editor again, once a save still on its way has arrived. */
+function hostDied(message: string): void {
+  if (died) return;
+  died = true;
+  post({ type: "error", message: message.slice(0, 500), dead: true, memory: Date.now() - memoryRefusedAt < 60_000, megabytes: megabytes(), uploading: uploading.size > 0 });
+  // The page takes this frame away then, and with it what is still being sent. (A file just written is handed over a moment later.)
+  const over = setInterval(() => {
+    if (uploading.size > 0 || unsent.size > 0) return;
+    clearInterval(over);
+    post({ type: "nothing-on-its-way" });
+  }, 300);
+}
+/**
+ * What PCBJam's own watch (recovery/oom-watch.ts) would answer by leaving this page through its airlock: in the PDM's page it's the page's to
+ * answer, which knows the draft and tells the user. True: taken. A mere error of a script (a RangeError anywhere) leaves the engine as it is: no reason to load anything again.
+ */
+export function hostStopped(reason: string, what = ""): boolean {
+  if (!embedded()) return false;
+  if (reason === "onabort") hostDied(`Aborted(${what})`);
+  else if (/Aborted\(|memory access out of bounds/i.test(what)) hostError(what);
+  return true;
 }
 
 function save(): void {
+  if (died) return; // nothing is asked of an engine that stopped
   for (const fn of beforeSave) fn();
   const mod = (window as unknown as { Module?: { kicadTestRunAction?: (name: string) => boolean } }).Module;
   let ok = false;
@@ -556,7 +610,7 @@ async function download(): Promise<void> {
   // KiCad writes its current state into its memory file system (a blocked file isn't uploaded).
   const mod = (window as unknown as { Module?: { kicadTestRunAction?: (name: string) => boolean } }).Module;
   try {
-    mod?.kicadTestRunAction?.(SAVE_ACTION);
+    if (!died) mod?.kicadTestRunAction?.(SAVE_ACTION);
   } catch {
     /* what it saved last */
   }
@@ -765,6 +819,7 @@ export function initHostBridge(): void {
   }
   if (started || !embedded()) return;
   started = true;
+  (window as unknown as { __is1StillWaits?: () => boolean }).__is1StillWaits = hostStillWaits;
 
   window.addEventListener("message", (event: MessageEvent) => {
     if (event.origin !== location.origin || event.source !== window.parent) return;

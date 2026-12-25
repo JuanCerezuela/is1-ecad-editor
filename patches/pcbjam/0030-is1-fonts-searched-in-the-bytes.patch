@@ -1,0 +1,163 @@
+iS1: the fonts that a file names are searched in blocks of its bytes
+
+What it changes: before KiCad opens a file, the page looks which fonts it names
+(team library fonts, installed fonts). It made a text of the whole file for it
+with Emscripten's own reader: 0.22 s for KiCad's 84.8 MB Jetson board (one
+profile, busy PC), and a text of that size. Now blocks of 64 KB that end at a
+line's end are made a text one after the other, and only the (face "...") forms
+are kept.
+
+Why the result stays the same: the forms are the ones that facesIn() looks for,
+and all that the callers use of the texts. A form can't lie across two blocks:
+KiCad writes a quoted name on one line and reads it only so. A test compares both
+ways with blocks from one byte up.
+
+When it is PCBJam's own way: a file system that doesn't give bytes gives its text,
+which is searched whole.
+
+diff --git a/web/standalone/src/wasm/local-fonts.test.ts b/web/standalone/src/wasm/local-fonts.test.ts
+index 99ff657..16722f9 100644
+--- a/web/standalone/src/wasm/local-fonts.test.ts
++++ b/web/standalone/src/wasm/local-fonts.test.ts
+@@ -1,7 +1,8 @@
+ import { afterEach, describe, expect, it, vi } from "vitest";
+ import {
+   createLocalFontsProvider,
+-  documentTexts,
++  documentFaces,
++  faceForms,
+   facesIn,
+   installLocalFonts,
+   localFontPath,
+@@ -71,15 +72,47 @@ describe("localFontPath", () => {
+   });
+ });
+ 
+-describe("documentTexts", () => {
++describe("faceForms", () => {
++  const forms = (text: string, block?: number) => faceForms(new TextEncoder().encode(text), block);
++
++  it("finds in blocks of any size what facesIn finds in the whole text", () => {
++    const names = ["Zapfino", 'My \\"Quoted\\" Font', "back\\\\slash", "Ünïcode 字体 🎉", "a (face b) c", ""];
++    const line = (i: number) => `\t(gr_text "字 ${i} (face)" (effects (font (face "${names[i % names.length]}") (size 1 1))))\n`;
++    for (const text of [
++      Array.from({ length: 60 }, (_, i) => line(i)).join(""),
++      Array.from({ length: 60 }, (_, i) => line(i)).join("").replaceAll("\n", "\r\n"),
++      line(1).trimEnd(),
++      line(0).trimEnd() + line(3).trimEnd(),
++      `${"x".repeat(500)}\n${line(2)}${"y".repeat(500)}`,
++    ]) {
++      for (const block of [1, 2, 7, 64, 100, 1000, undefined]) {
++        expect(facesIn([forms(text, block)])).toEqual(facesIn([text]));
++      }
++    }
++  });
++
++  it("gives an empty text for a file without fonts, or an empty one", () => {
++    expect(forms("(kicad_pcb (version 1))\n(face Zapfino)\n(face \"cut off")).toBe("");
++    expect(forms("")).toBe("");
++  });
++});
++
++describe("documentFaces", () => {
++  it("looks into the bytes of the files", () => {
++    const FS = memfs();
++    FS.writeFile("/p/board.kicad_pcb", new TextEncoder().encode('(font (face "Zapfino") (size 1 1))\n'));
++    expect(documentFaces(FS, "/p/board.kicad_pcb")).toEqual(['(face "Zapfino")']);
++    expect(documentFaces(FS, "/p/missing.kicad_pcb")).toEqual([]);
++  });
++
+   it("reads a schematic with its sibling sheets, and a board alone", () => {
+     const FS = memfs({
+       "/p/main.kicad_sch": "main",
+       "/p/sub.kicad_sch": "sub",
+       "/p/board.kicad_pcb": "board",
+     });
+-    expect(documentTexts(FS, "/p/main.kicad_sch").sort()).toEqual(["main", "sub"]);
+-    expect(documentTexts(FS, "/p/board.kicad_pcb")).toEqual(["board"]);
++    expect(documentFaces(FS, "/p/main.kicad_sch").sort()).toEqual(["main", "sub"]);
++    expect(documentFaces(FS, "/p/board.kicad_pcb")).toEqual(["board"]);
+   });
+ });
+ 
+diff --git a/web/standalone/src/wasm/local-fonts.ts b/web/standalone/src/wasm/local-fonts.ts
+index e556e7b..081c78e 100644
+--- a/web/standalone/src/wasm/local-fonts.ts
++++ b/web/standalone/src/wasm/local-fonts.ts
+@@ -73,14 +73,41 @@ export function facesIn(texts: string[]): string[] {
+   return [...names];
+ }
+ 
++/** How much of a file {@link faceForms} makes a text of at a time. */
++const FACE_BLOCK_BYTES = 64 * 1024;
++
++/**
++ * iS1: the `(face "Name")` forms of a KiCad file, as they stand in it. The file is searched in
++ * blocks that end at a line's end, so that no text of the whole file is made (KiCad's own demo
++ * board has 85 MB). A form is never broken by it: KiCad writes a quoted name on one line, and
++ * reads it only so.
++ */
++export function faceForms(bytes: Uint8Array, blockBytes = FACE_BLOCK_BYTES): string {
++  const decoder = new TextDecoder();
++  const found = new Set<string>();
++  for (let from = 0; from < bytes.length; ) {
++    let to = Math.min(from + blockBytes, bytes.length);
++    if (to < bytes.length) {
++      const newline = bytes.indexOf(10, to - 1);
++      to = newline < 0 ? bytes.length : newline + 1;
++    }
++    const text = decoder.decode(bytes.subarray(from, to));
++    if (text.includes('(face "')) for (const m of text.matchAll(/\(face "(?:[^"\\]|\\.)*"\)/g)) found.add(m[0]);
++    from = to;
++  }
++  return [...found].join("\n");
++}
++
+ /**
+- * The KiCad files an open of `absPath` reads: the file, plus for a schematic its sibling
+- * sheets (a hierarchy loads them in the same open).
++ * The fonts named in the KiCad files an open of `absPath` reads, as {@link faceForms} gives
++ * them, a text per file: of the file, plus for a schematic of its sibling sheets (a hierarchy
++ * loads them in the same open).
+  */
+-export function documentTexts(FS: EmscriptenFS, absPath: string): string[] {
++export function documentFaces(FS: EmscriptenFS, absPath: string): string[] {
+   const read = (p: string): string | null => {
+     try {
+-      return FS.readFile(p, { encoding: "utf8" }) as string;
++      const data = FS.readFile(p);
++      return data instanceof Uint8Array ? faceForms(data) : (data as string);
+     } catch {
+       return null;
+     }
+diff --git a/web/standalone/src/wasm/open-flow.ts b/web/standalone/src/wasm/open-flow.ts
+index 2b4bd23..becef09 100644
+--- a/web/standalone/src/wasm/open-flow.ts
++++ b/web/standalone/src/wasm/open-flow.ts
+@@ -13,7 +13,7 @@
+  */
+ 
+ import { ICONS_WAIT_MS } from "./constants";
+-import { documentTexts } from "./local-fonts";
++import { documentFaces } from "./local-fonts";
+ 
+ export interface OpenFlowOptions {
+   log: (msg: string) => void;
+@@ -130,7 +130,7 @@ async function prefetchLocalFonts(win: ToolWindow, absPath: string, log: (m: str
+   if (!fonts || fonts.state() === "unsupported" || !win.FS) return;
+   try {
+     await Promise.race([fonts.ready(), sleep(3000)]);
+-    if (fonts.state() === "granted") await fonts.prefetchFor(documentTexts(win.FS, absPath));
++    if (fonts.state() === "granted") await fonts.prefetchFor(documentFaces(win.FS, absPath));
+   } catch (e) {
+     log(`[fonts] prefetch skipped: ${e}`);
+   }
+@@ -148,7 +148,7 @@ async function prefetchLibFonts(win: ToolWindow, absPath: string, opts: OpenFlow
+   const fonts = globalThis.__pcbjamLibFonts;
+   if (!fonts || !win.FS) return;
+   try {
+-    const texts = documentTexts(win.FS, absPath);
++    const texts = documentFaces(win.FS, absPath);
+     if (!texts.some((t) => t.includes("(face "))) return;
+     await Promise.race([fonts.ready(), sleep(LIB_FONTS_LIST_WAIT_MS)]);
+     if (fonts.named(texts).length === 0) return;

@@ -1,0 +1,120 @@
+iS1: the library names that a file uses are searched in blocks of its bytes
+
+What it changes: after opening, the page looks which libraries the file names, to
+hear of their changes. It made a text of the whole file for it: about 160 MB for
+KiCad's 84.8 MB Jetson board, for a moment. Now blocks of 64 KB that end at a
+line's end are searched one after the other, as for the fonts (0030), with the
+same search.
+
+Why the result stays the same: KiCad writes the name on the line of its form.
+A test compares both ways with blocks from one byte up.
+
+diff --git a/web/standalone/src/wasm/local-fonts.ts b/web/standalone/src/wasm/local-fonts.ts
+--- a/web/standalone/src/wasm/local-fonts.ts
++++ b/web/standalone/src/wasm/local-fonts.ts
+@@ -73,28 +73,35 @@ export function facesIn(texts: string[]): string[] {
+   return [...names];
+ }
+ 
+-/** How much of a file {@link faceForms} makes a text of at a time. */
+-const FACE_BLOCK_BYTES = 64 * 1024;
++/** How much of a file {@link fileBlocks} makes a text of at a time. */
++const BLOCK_BYTES = 64 * 1024;
+ 
+ /**
+- * iS1: the `(face "Name")` forms of a KiCad file, as they stand in it. The file is searched in
+- * blocks that end at a line's end, so that no text of the whole file is made (KiCad's own demo
+- * board has 85 MB). A form is never broken by it: KiCad writes a quoted name on one line, and
+- * reads it only so.
++ * iS1: a KiCad file's text in blocks that end at a line's end, for a search that needs no text of
++ * the whole file (KiCad's own demo board has 85 MB, and twice that as a text).
+  */
+-export function faceForms(bytes: Uint8Array, blockBytes = FACE_BLOCK_BYTES): string {
++export function* fileBlocks(bytes: Uint8Array, blockBytes = BLOCK_BYTES): Generator<string> {
+   const decoder = new TextDecoder();
+-  const found = new Set<string>();
+   for (let from = 0; from < bytes.length; ) {
+     let to = Math.min(from + blockBytes, bytes.length);
+     if (to < bytes.length) {
+       const newline = bytes.indexOf(10, to - 1);
+       to = newline < 0 ? bytes.length : newline + 1;
+     }
+-    const text = decoder.decode(bytes.subarray(from, to));
+-    if (text.includes('(face "')) for (const m of text.matchAll(/\(face "(?:[^"\\]|\\.)*"\)/g)) found.add(m[0]);
++    yield decoder.decode(bytes.subarray(from, to));
+     from = to;
+   }
++}
++
++/**
++ * iS1: the `(face "Name")` forms of a KiCad file, as they stand in it, searched in
++ * {@link fileBlocks}. A form is never broken by them: KiCad writes a quoted name on one line, and
++ * reads it only so.
++ */
++export function faceForms(bytes: Uint8Array, blockBytes?: number): string {
++  const found = new Set<string>();
++  for (const text of fileBlocks(bytes, blockBytes))
++    if (text.includes('(face "')) for (const m of text.matchAll(/\(face "(?:[^"\\]|\\.)*"\)/g)) found.add(m[0]);
+   return [...found].join("\n");
+ }
+ 
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -6,6 +6,7 @@ import { projectSyncNamespace, withCopyParam } from "../lib/copy-context";
+ import { defaultKicadPro } from "../lib/new-file";
+ import { memfsFilePath, memfsProjectDir } from "./constants";
+ import { mark } from "./load-trace";
++import { fileBlocks } from "./local-fonts";
+ import { deferBoardModelPrescan, prescanBoardModels } from "./libs/models-bridge";
+ import { openFileInTool } from "./open-flow";
+ import { isLocalSettingsPath, viewerLocalSettings } from "@/lib/viewer-local-settings";
+@@ -199,6 +200,13 @@ export function usedLibNicknames(text: string): string[] {
+   return [...out];
+ }
+ 
++/** iS1: the same from a file's bytes, without a text of the whole file (`fileBlocks`). */
++export function usedLibNicknamesIn(bytes: Uint8Array, blockBytes?: number): string[] {
++  const out = new Set<string>();
++  for (const text of fileBlocks(bytes, blockBytes)) for (const nick of usedLibNicknames(text)) out.add(nick);
++  return [...out];
++}
++
+ /** How many project files are fetched at once by the MEMFS staging below.
+  *  Matches the lib presync's default: enough to hide per-request latency on a
+  *  many-file project, low enough not to starve the parallel wasm download. */
+diff --git a/web/standalone/src/wasm/kicad-runner.is1-nicknames.test.ts b/web/standalone/src/wasm/kicad-runner.is1-nicknames.test.ts
+new file mode 100644
+--- /dev/null
++++ b/web/standalone/src/wasm/kicad-runner.is1-nicknames.test.ts
+@@ -0,0 +1,9 @@
++import { expect, it } from "vitest";
++import { usedLibNicknames, usedLibNicknamesIn } from "./kicad-runner";
++
++it("the library names found in blocks of any size are those of the whole text, in its order", () => {
++  const nicks = ["Device", "Müller 字体 🎉", "power", "a (symbol) b"];
++  const line = (i: number) => `\t(${["footprint", "symbol", "lib_id"][i % 3]} "${nicks[i % nicks.length]}:R_${i}"\r\n\t\t(at ${i} 0)\n`;
++  for (const text of ["", "(kicad_pcb)", line(1), line(1).replace(/\s+$/, ""), Array.from({ length: 80 }, (_, i) => line(i)).join("")])
++    for (const block of [1, 7, 64, 1000, undefined]) expect(usedLibNicknamesIn(new TextEncoder().encode(text), block)).toEqual(usedLibNicknames(text));
++});
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -56,7 +56,7 @@ import {
+   readStagedFile,
+   restageFile,
+   unstageFile,
+-  usedLibNicknames,
++  usedLibNicknamesIn,
+   type ToolFile,
+ } from "@/wasm/kicad-runner";
+ import { startFilesWatch, type FilesWatchHandle } from "@/wasm/collab/files-watch";
+@@ -2351,7 +2351,7 @@ export function WasmTool({
+         if (targetPath && source?.enableRealtime && !readOnly) {
+           const staged = readStagedFile(win, slug, targetPath);
+           const nicks = staged
+-            ? usedLibNicknames(new TextDecoder().decode(staged))
++            ? usedLibNicknamesIn(staged)
+             : [];
+           append(
+             `[libs] doc references ${nicks.length} lib nickname(s)` +

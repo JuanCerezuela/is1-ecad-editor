@@ -1,0 +1,79 @@
+iS1, for the next engine build: an entry that writes a user's own settings into KiCad's files
+
+NOT BUILT, not compiled. Goes to patches/pcbjam/ (next free number) with the build.
+
+KiCad writes which panels are shown, their sizes and the grid when its window is
+closed; in a browser it never is. The page keeps these files (web/user-settings.ts),
+but until now KiCad wrote them only with OK in Preferences. The page calls
+Module.is1WriteUserSettings() now and then (it looks whether it is there).
+
+diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_embind.cpp
+--- a/wasm/bindings/kicad_editor_embind.cpp
++++ b/wasm/bindings/kicad_editor_embind.cpp
+@@ -37,6 +37,7 @@
+ #include <wx/statusbr.h>
+ #include <wx/aui/framemanager.h>
+ #include <wx/hyperlink.h>
++#include <eda_draw_frame.h>
+ #include <kiway.h>
+ #include <kiway_player.h>
+ #include <frame_type.h>
+@@ -49,7 +50,10 @@
+ #include <widgets/wx_infobar.h>
+ #include <tool/tool_action.h>
+ #include <nlohmann/json.hpp>
++#include <pgm_base.h>
+ #include <project.h>
++#include <settings/app_settings.h>
++#include <settings/settings_manager.h>
+ 
+ #include "collab_common.h"
+ #include "pcbjam_libs_reload.h"
+@@ -1265,6 +1269,39 @@
+     return true;
+ }
+ 
++// iS1: what a window's own settings are now (panels, grid, sizes) is written into KiCad's settings files. KiCad does that when
++// a window is closed; in a browser it never is. A file is written only when something in it changed.
++static bool is1WriteUserSettings()
++{
++    EDA_BASE_FRAME* top = wxTheApp ? dynamic_cast<EDA_BASE_FRAME*>( wxTheApp->GetTopWindow() ) : nullptr;
++
++    // A read-only view and an editor without its bars hide panels by themselves: that is no choice of the user's.
++    if( !top || kicadOpenFileBusy() || PCBJAM_READ_ONLY::IsReadOnly() || s_chromeSnap.valid )
++        return false;
++
++    top->CallAfter(
++            []()
++            {
++                if( kicadOpenFileBusy() || s_chromeSnap.valid )
++                    return;
++
++                for( wxWindow* window : wxTopLevelWindows )
++                {
++                    EDA_DRAW_FRAME* frame = dynamic_cast<EDA_DRAW_FRAME*>( window );
++
++                    if( !frame || !frame->IsShown() || frame->IsBeingDeleted() )
++                        continue;
++
++                    if( APP_SETTINGS_BASE* cfg = frame->config() )
++                    {
++                        frame->SaveSettings( cfg );
++                        Pgm().GetSettingsManager().Save( cfg );
++                    }
++                }
++            } );
++    return true;
++}
++
+ 
+ // C++ → JS save notification. Called from BOTH fork save chokepoints
+ // (PCB_EDIT_FRAME::SavePcbFile and SCH_EDIT_FRAME::saveSchematicFile) — one shared
+@@ -1708,6 +1745,7 @@
+     // Cross-tab cross-probing (cross-probe 0001).
+     function("kicadCrossProbeExec", &kicadCrossProbeExec);
+     function("kicadTestRunAction", &kicadTestRunAction);
++    function("is1WriteUserSettings", &is1WriteUserSettings);
+ 
+     // Installed fonts (Local Font Access).
+     function("kicadSetLocalFonts", &kicadSetLocalFonts);

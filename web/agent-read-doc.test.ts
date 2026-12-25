@@ -2,7 +2,7 @@
 //   node --test --import tsx scripts/is1-ecad/web/agent-read-doc.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BoardFile, idsOfRefs, netMembers, netPads, partOf, partsOf, pinsOf, readDocChooser, type DocItems, type DocSlot, type Node, type ReadDocDeps } from "./agent-read-doc.ts";
+import { BoardFile, idsOfRefs, netMembers, netPads, partName, partOf, partsOf, pinsOf, readDocChooser, unitName, type DocItems, type DocSlot, type Node, type ReadDocDeps } from "./agent-read-doc.ts";
 
 type Doc = { items: string[]; from?: string };
 const SHEET = "/home/pcbjam/projects/3-abc/APP-1.kicad_sch";
@@ -157,6 +157,11 @@ test("references to ids: in the order asked, a symbol's units each, power symbol
   const sheet = docOf(`(kicad_sch (symbol (lib_id "A:B") (at 1 2 0) (unit 2) (uuid "b") (property "Reference" "U1") (property "Footprint" "Q:T") (pin "3" (uuid "b3")))
     (symbol (lib_id "A:B") (at 1 2 0) (unit 1) (uuid "a") (property "Reference" "U1") (pin "1" (uuid "a1")) (pin "2")) (symbol (lib_id "power:GND") (uuid "g") (property "Reference" "#PWR1")))`).items;
   assert.deepEqual(idsOfRefs(sheet, ["U1", "#PWR1"]), { ids: ["a", "b"], missing: ["#PWR1"] });
+  // With its unit, as KiCad shows it; a unit that isn't there is missing, and a part that is called so itself goes first.
+  assert.deepEqual(idsOfRefs(sheet, ["U1B", "U1A", "U1C", "U1"]), { ids: ["b", "a", "a", "b"], missing: ["U1C"] });
+  const own = docOf(`(kicad_sch (symbol (lib_id "A:B") (at 1 2 0) (unit 1) (uuid "a") (property "Reference" "R1")) (symbol (lib_id "A:B") (at 1 2 0) (unit 1) (uuid "x") (property "Reference" "R1A")))`).items;
+  assert.deepEqual(idsOfRefs(own, ["R1A", "R1"]), { ids: ["x", "a"], missing: [] });
+  assert.deepEqual(idsOfRefs(items, ["R2A"]), { ids: ["f2"], missing: [] });
   assert.deepEqual([partOf(sheet, "b")!.unit, partOf(sheet, "b")!.lib, partOf(sheet, "b")!.footprint, "layer" in partOf(sheet, "b")!], [2, "A:B", "Q:T", false]);
   assert.deepEqual(pinsOf(sheet, "a", new Map()), [{ number: "1" }, { number: "2" }]);
 });
@@ -207,4 +212,14 @@ test("a board file: brackets, quotes and a uuid inside a text change nothing; a 
   assert.equal(b.node("0000-000-t")![1], '"(uuid \\"no\\") ) ü"');
   assert.equal(b.layout.length, 2);
   assert.throws(() => new BoardFile(fileOf(text.slice(0, -40)).file, parseForm), /isn't complete/);
+});
+
+test("a part's name with its unit, as KiCad writes it in each of its ways", () => {
+  assert.deepEqual(["U40A", "U40.B", "U40-C", "U40_AA", "U40.12", "U40-1"].map(unitName), [["U40", 1], ["U40", 2], ["U40", 3], ["U40", 27], ["U40", 12], ["U40", 1]].map(([ref, unit]) => ({ ref, unit })));
+  assert.deepEqual(["U40", "U", "TP", "USB", "U?", "J1a", "", "R1ABC"].map(unitName), Array(8).fill(null));
+  // Only what the engine added: the unit fits, and there is no part of that name.
+  assert.equal(partName("U40A", 1, new Set(["U40"])), "U40");
+  assert.equal(partName("U40A", 2, new Set(["U40"])), "U40A");
+  assert.equal(partName("R1A", 1, new Set(["R1A", "R1"])), "R1A");
+  assert.equal(partName("U40", 1, new Set()), "U40");
 });

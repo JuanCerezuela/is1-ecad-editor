@@ -200,3 +200,20 @@ test("after a conflict or an unconfirmed save the next Ctrl+S, which is never se
     assert.equal(types().at(-1), "dirty:false");
   }
 });
+
+test("KiCad's window closes: does anything it has written still wait?", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  title("*a.kicad_pcb");
+  assert.equal(bridge.hostStillWaits(), false, "edited, and thrown away in KiCad's question");
+  files["/p/a.kicad_pcb"] = { mtime: ++clock, size: 10 };
+  assert.equal(bridge.hostStillWaits(), true, "written this moment: neither the title nor the upload has followed yet");
+  title("a.kicad_pcb");
+  assert.equal(bridge.hostStillWaits(), true, "not on its way yet");
+  bridge.hostSaveStarted("a.kicad_pcb");
+  assert.equal(bridge.hostStillWaits(), true, "on its way");
+  bridge.hostSaveFailed("a.kicad_pcb", { kind: "not-committed", message: "x" });
+  assert.equal(bridge.hostStillWaits(), true, "refused");
+  bridge.hostSaveStarted("a.kicad_pcb");
+  bridge.hostSaved("a.kicad_pcb");
+  assert.equal(bridge.hostStillWaits(), false);
+});

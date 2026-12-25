@@ -1,0 +1,90 @@
+iS1: no text of a board is made for a 3D view that isn't open
+
+What it changes: each project file that is put into the editor's memory and is a
+board was made a text, kept for the 3D view's search for models when it opens
+first (0.08 s and a text of 85 MB for KiCad's Jetson board; one profile, busy
+PC). Now the bytes are kept, and made a text when the 3D view opens.
+
+Why the result stays the same: they are the same bytes, decoded later by the same
+decoder. The editor's memory gets a copy of them, and nothing writes to them.
+
+When it is PCBJam's own way: where the search isn't deferred, the text is made and
+searched at once, as before.
+
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index 7ae40fa..c24bba9 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -236,10 +236,10 @@ async function syncProjectToMemfs(win: ToolWindow, opts: DriveOptions): Promise<
+     // open never waits on it; a ref that misses falls back to the C++ per-model
+     // ensure. No-op unless a model source is installed (bootKicadTool).
+     if (path.endsWith(".kicad_pcb")) {
+-      const text = new TextDecoder().decode(bytes);
+-      if (opts.deferModelPrescan) deferBoardModelPrescan(text);
++      // iS1: deferred, the bytes: no text of a large board is made for a 3D view that may never open.
++      if (opts.deferModelPrescan) deferBoardModelPrescan(bytes);
+       else
+-        void prescanBoardModels(text).catch((e) =>
++        void prescanBoardModels(new TextDecoder().decode(bytes)).catch((e) =>
+           opts.log(`[3d] prescan failed: ${String(e)}`),
+         );
+     }
+diff --git a/web/standalone/src/wasm/libs/models-bridge.test.ts b/web/standalone/src/wasm/libs/models-bridge.test.ts
+index 10a3595..9daec2e 100644
+--- a/web/standalone/src/wasm/libs/models-bridge.test.ts
++++ b/web/standalone/src/wasm/libs/models-bridge.test.ts
+@@ -367,6 +367,19 @@ describe("deferred board prescan (read-only sessions)", () => {
+     expect(t.fetches()).toBe(2);
+   });
+ 
++  it("scans a board parked as its bytes", async () => {
++    const t = installCounting();
++    deferBoardModelPrescan(
++      new TextEncoder().encode('(descr "ü 字") (model "${KICAD10_3DMODEL_DIR}/DeferBytes.3dshapes/A.step")'),
++    );
++    expect(t.fetches()).toBe(0);
++    await runDeferredModelPrescan();
++    expect(t.fetches()).toBe(1);
++    expect(t.files.has("/pcbjam/3dmodels/DeferBytes.3dshapes/A.step")).toBe(true);
++    await runDeferredModelPrescan();
++    expect(t.fetches()).toBe(1);
++  });
++
+   it("is a no-op when nothing was deferred", async () => {
+     const t = installCounting();
+     await runDeferredModelPrescan();
+diff --git a/web/standalone/src/wasm/libs/models-bridge.ts b/web/standalone/src/wasm/libs/models-bridge.ts
+index 8f1a17c..62fe30c 100644
+--- a/web/standalone/src/wasm/libs/models-bridge.ts
++++ b/web/standalone/src/wasm/libs/models-bridge.ts
+@@ -352,15 +352,18 @@ export async function collectBoardModelFiles(
+ 
+ /** Board text whose prescan was deferred (read-only sessions): run on the
+  *  first 3D open via {@link runDeferredModelPrescan}. */
+-let deferredBoardText: string | null = null;
++let deferredBoardText: string | Uint8Array | null = null;
+ 
+ /**
+  * Read-only viewers download nothing 3D until they actually open the viewer:
+  * park the board text instead of prescanning it at project open. The last
+  * board staged wins (one board per session).
++ *
++ * iS1: parked as its bytes, made a text when the viewer opens (a large board's text took part
++ * of every open). They must not be changed afterwards.
+  */
+-export function deferBoardModelPrescan(boardText: string): void {
+-  deferredBoardText = boardText;
++export function deferBoardModelPrescan(board: string | Uint8Array): void {
++  deferredBoardText = board;
+ }
+ 
+ /** Run the parked prescan (no-op when nothing was deferred or it already ran).
+@@ -371,7 +374,7 @@ export async function runDeferredModelPrescan(): Promise<void> {
+   const text = deferredBoardText;
+   if (text === null) return;
+   deferredBoardText = null;
+-  await prescanBoardModels(text);
++  await prescanBoardModels(typeof text === "string" ? text : new TextDecoder().decode(text));
+ }
+ 
+ /**

@@ -1,0 +1,188 @@
+iS1: at opening, only the clearances that are drawn are evaluated
+
+What it changes: OnBoardLoaded() evaluated the clearance rules for every track,
+arc, via and pad on every copper layer, for outlines that the canvas draws of
+pads only (KiCad's default; tracks and vias only with "Show always"): 60,308
+evaluations on KiCad's Jetson board, 5,807 of them for pads, and the window
+waited 0.98 s for them (one profile, busy PC). Now it evaluates those that the
+display settings draw. After a change of the preferences the same is done
+again, on the worker threads: InitEngine() empties the cache there, and KiCad
+then evaluated item by item while painting. So track and via clearances that are
+switched on show with that very painting.
+
+Why the result stays the same: the cache only keeps what the rules give.
+GetCachedOwnClearance() evaluates the same rules (the same constraint, item and
+layer) for an item that isn't in it, and keeps that; the painter, the item's
+properties and the reports all go through it. The conditions are PCB_PAINTER's
+own (pcb_painter.cpp: m_TrackClearance == SHOW_WITH_VIA_ALWAYS, m_PadClearance).
+DRC doesn't use this cache for its tests.
+
+When it is KiCad's own way: without the editor's settings everything is
+evaluated, as it is for a caller that gives no arguments. An item that was left
+out is evaluated when something asks for it.
+
+Not compiled yet.
+
+diff --git a/pcbnew/board.cpp b/pcbnew/board.cpp
+index 9af8af70..5da0bfdf 100644
+--- a/pcbnew/board.cpp
++++ b/pcbnew/board.cpp
+@@ -1154,10 +1154,10 @@ void BOARD::InvalidateClearanceCache( const KIID& aUuid )
+ }
+ 
+ 
+-void BOARD::InitializeClearanceCache()
++void BOARD::InitializeClearanceCache( bool aTracks, bool aPads )
+ {
+     if( m_designSettings && m_designSettings->m_DRCEngine )
+-        m_designSettings->m_DRCEngine->InitializeClearanceCache();
++        m_designSettings->m_DRCEngine->InitializeClearanceCache( aTracks, aPads );
+ }
+ 
+ 
+diff --git a/pcbnew/board.h b/pcbnew/board.h
+index 7eb448db..5a05cb0f 100644
+--- a/pcbnew/board.h
++++ b/pcbnew/board.h
+@@ -876,8 +876,10 @@ public:
+      * Initialize the clearance cache for all board items.
+      *
+      * Pre-populates the cache to avoid delays during first render.
++     *
++     * iS1: @a aTracks (with arcs and vias) and @a aPads leave out what isn't drawn.
+      */
+-    void InitializeClearanceCache();
++    void InitializeClearanceCache( bool aTracks = true, bool aPads = true );
+ 
+     BOARD_STACKUP GetStackupOrDefault() const;
+ 
+diff --git a/pcbnew/drc/drc_engine.cpp b/pcbnew/drc/drc_engine.cpp
+index 702ee1fa..d1561dbc 100644
+--- a/pcbnew/drc/drc_engine.cpp
++++ b/pcbnew/drc/drc_engine.cpp
+@@ -3253,9 +3253,9 @@ void DRC_ENGINE::ClearClearanceCache()
+ }
+ 
+ 
+-void DRC_ENGINE::InitializeClearanceCache()
++void DRC_ENGINE::InitializeClearanceCache( bool aTracks, bool aPads )
+ {
+-    if( !m_board )
++    if( !m_board || ( !aTracks && !aPads ) )
+         return;
+ 
+     // Pre-populate the cache for all connected items to avoid delays during first render.
+@@ -3273,10 +3273,13 @@ void DRC_ENGINE::InitializeClearanceCache()
+     for( FOOTPRINT* footprint : m_board->Footprints() )
+         estimatedPads += footprint->Pads().size();
+ 
+-    itemsToProcess.reserve( m_board->Tracks().size() + estimatedPads * 2 );
++    itemsToProcess.reserve( ( aTracks ? m_board->Tracks().size() : 0 ) + ( aPads ? estimatedPads * 2 : 0 ) );
+ 
+     for( PCB_TRACK* track : m_board->Tracks() )
+     {
++        if( !aTracks )
++            break;
++
+         if( track->Type() == PCB_VIA_T )
+         {
+             for( PCB_LAYER_ID layer : LSET( track->GetLayerSet() & copperLayers ).Seq() )
+@@ -3290,6 +3293,9 @@ void DRC_ENGINE::InitializeClearanceCache()
+ 
+     for( FOOTPRINT* footprint : m_board->Footprints() )
+     {
++        if( !aPads )
++            break;
++
+         for( PAD* pad : footprint->Pads() )
+         {
+             for( PCB_LAYER_ID layer : LSET( pad->GetLayerSet() & copperLayers ).Seq() )
+diff --git a/pcbnew/drc/drc_engine.h b/pcbnew/drc/drc_engine.h
+index 682a5023..212d53ec 100644
+--- a/pcbnew/drc/drc_engine.h
++++ b/pcbnew/drc/drc_engine.h
+@@ -261,8 +261,14 @@ public:
+      *
+      * Pre-populates the cache to avoid delays during first render. Should be called
+      * after InitEngine() when a board is loaded.
++     *
++     * iS1: whoever knows what is drawn can leave the rest out: GetCachedOwnClearance() evaluates
++     * the same rules for an item that isn't in the cache.
++     *
++     * @param aTracks fill it for tracks, arcs and vias.
++     * @param aPads fill it for pads.
+      */
+-    void InitializeClearanceCache();
++    void InitializeClearanceCache( bool aTracks = true, bool aPads = true );
+ 
+     void ProcessAssertions( const BOARD_ITEM* a,
+                             std::function<void( const DRC_CONSTRAINT* )> aFailureHandler,
+diff --git a/pcbnew/pcb_edit_frame.cpp b/pcbnew/pcb_edit_frame.cpp
+index cd6ca7f7..2025443c 100644
+--- a/pcbnew/pcb_edit_frame.cpp
++++ b/pcbnew/pcb_edit_frame.cpp
+@@ -1889,6 +1889,24 @@ void PCB_EDIT_FRAME::SetActiveLayer( PCB_LAYER_ID aLayer, bool aForceRedraw )
+ }
+ 
+ 
++void PCB_EDIT_FRAME::initializeDrawnClearances()
++{
++    if( !GetBoard() )
++        return;
++
++    const PCBNEW_SETTINGS* cfg = GetPcbNewSettings();
++
++    if( !cfg )
++    {
++        GetBoard()->InitializeClearanceCache();
++        return;
++    }
++
++    GetBoard()->InitializeClearanceCache( cfg->m_Display.m_TrackClearance == SHOW_WITH_VIA_ALWAYS,
++                                          cfg->m_ViewersDisplay.m_PadClearance );
++}
++
++
+ void PCB_EDIT_FRAME::OnBoardLoaded()
+ {
+     wxFileName fn( GetBoard()->GetFileName() );
+@@ -1919,7 +1937,8 @@ void PCB_EDIT_FRAME::OnBoardLoaded()
+         // we'll stay quiet for now.  Feel free to revisit this decision....
+     }
+ 
+-    GetBoard()->InitializeClearanceCache();
++    // iS1: by default only the pads' clearances are drawn, those of tracks and vias not
++    initializeDrawnClearances();
+ 
+     // Migrate obsolete WRL 3D model references to current STEP models.  Only
+     // runs in the GUI: CLI and scripting load paths must not mutate board
+@@ -3147,6 +3166,11 @@ void PCB_EDIT_FRAME::CommonSettingsChanged( int aFlags )
+                               WX_INFOBAR::MESSAGE_TYPE::DRC_RULES_ERROR );
+     }
+ 
++    // iS1: InitEngine() emptied the clearance cache, and the items to be painted next may just have
++    // got their clearance outlines switched on: fill it on the worker threads, not item by item
++    // while painting
++    initializeDrawnClearances();
++
+     GetCanvas()->GetView()->MarkTargetDirty( KIGFX::TARGET_NONCACHED );
+     GetCanvas()->ForceRefresh();
+ 
+diff --git a/pcbnew/pcb_edit_frame.h b/pcbnew/pcb_edit_frame.h
+index b228ad51..317a794b 100644
+--- a/pcbnew/pcb_edit_frame.h
++++ b/pcbnew/pcb_edit_frame.h
+@@ -664,6 +664,13 @@ public:
+      */
+     void OnBoardLoaded();
+ 
++    /**
++     * iS1: evaluate, on the worker threads, the clearances whose outlines the canvas draws now.
++     *
++     * The same conditions as in PCB_PAINTER. The painter evaluates any other one when it needs it.
++     */
++    void initializeDrawnClearances();
++
+     /**
+      * Set the main window title bar text.
+      *

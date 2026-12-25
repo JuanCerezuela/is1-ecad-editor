@@ -1,0 +1,60 @@
+iS1: tests of boards with teardrops (web/late-board.ts)
+
+diff --git a/web/standalone/src/wasm/collab/is1-teardrops.test.ts b/web/standalone/src/wasm/collab/is1-teardrops.test.ts
+new file mode 100644
+index 0000000..897dc3d
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-teardrops.test.ts
+@@ -0,0 +1,52 @@
++import { expect, it } from "vitest";
++import * as Y from "yjs";
++import { fileToLayoutDoc, renderItem, yToDoc, type KicadItem } from "@pcbjam/shared";
++import { bindKicadCollab, type KicadItemsBridge } from "./kicad-binding";
++import { isTeardrop, layoutNow, seedBoard } from "./is1-late-board";
++
++// KiCad writes a teardrop without a number. A board with teardrops gets its shared document all the same, without them, and no window
++// takes another's teardrops off its board: each KiCad has its own.
++const clock = { now: () => 0, turn: () => Promise.resolve(), stopped: () => false };
++const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
++const HEAD = `(version 20260206) (generator "pcbnew") (layers (0 "F.Cu" signal))`, FILE = `(kicad_pcb ${HEAD})`;
++const board = (item: string) => `(kicad_pcb ${HEAD} ${item})`;
++const track = (n: number, w = 0.2) => `(segment (start ${n} 0) (end ${n} 5) (width ${w}) (layer "F.Cu") (net "GND") (uuid "${U(n)}"))`;
++const zone = (rest: string) => `(zone (net "GND") (layer "F.Cu") ${rest} (hatch none 0.5) (priority 30000) (connect_pads yes (clearance 0)) (min_thickness 0.0254) (fill yes) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1))))`;
++const drop = zone(`(attr (teardrop (type padvia)))`), plain = zone(`(uuid "${U(9)}") (name "teardrop (teardrop)")`);
++const snapshot = (...items: string[]) => JSON.stringify({ added: items.map((x) => ({ sexpr: board(x), parent: null })), changed: [], removed: [] });
++const seed = (...items: string[]) => seedBoard(snapshot(...items), layoutNow(fileToLayoutDoc(FILE), null), clock);
++
++it("a teardrop is known by what it says it is", () => {
++  expect([drop, board(drop)].map(isTeardrop)).toEqual([true, true]);
++  expect([plain, board(plain), track(1), zone(""), board(`(gr_text "(zone (attr (teardrop)))" (at 0 0))`)].map(isTeardrop)).toEqual([false, false, false, false, false]);
++});
++it("the document is made without the teardrops; any other item without a number still stops it", async () => {
++  const made = (await seed(track(1), drop, plain, drop))!;
++  expect(Object.keys(yToDoc(made.doc).items).sort()).toEqual([U(1), U(9)]);
++  await expect(seed(track(1), zone(""))).rejects.toThrow("an item of the board can't be read");
++});
++it("another window takes the document over and keeps its own teardrops; changes go on in both", async () => {
++  class Kicad implements KicadItemsBridge {
++    applied: { added: { sexpr: string }[]; changed: { sexpr: string }[]; removed: string[] }[] = [];
++    say: (json: string) => void = () => undefined;
++    constructor(readonly items: string[]) {}
++    snapshotItems() { return snapshot(...this.items); }
++    applyItems(json: string) { this.applied.push(JSON.parse(json)); }
++    onItems(cb: (json: string) => void) { this.say = cb; }
++  }
++  const made = (await seed(track(1), track(2), drop))!, a = new Kicad([]), b = new Kicad([track(1), track(2), drop, drop]);
++  const doc = new Y.Doc();
++  Y.applyUpdate(doc, Y.encodeStateAsUpdate(made.doc));
++  bindKicadCollab(made.doc, a).seed(undefined, { editorMatchesDoc: true } as never);
++  bindKicadCollab(doc, b).seed();
++  expect(b.applied).toEqual([]);
++  made.doc.on("update", (u: Uint8Array) => Y.applyUpdate(doc, u));
++  // A widens a track; its KiCad makes the teardrop there anew and says so in the same message.
++  a.say(JSON.stringify({ added: [{ sexpr: board(drop), parent: null }], changed: [{ sexpr: board(track(2, 0.5)), parent: null }], removed: [U(777)] }));
++  const got = b.applied.flatMap((x) => [...x.added, ...x.changed].map((y) => y.sexpr));
++  expect(got.length).toBe(1);
++  expect(got[0]).toContain("(width 0.5)");
++  expect(b.applied.flatMap((x) => x.removed)).toEqual([]);
++  const item = yToDoc(doc).items as Record<string, KicadItem>;
++  expect(renderItem({ items: item }, U(2))).toContain("(width 0.5)");
++});

@@ -10,17 +10,20 @@ import {
   finishSeedInY,
   kicadItemsMap,
   parseItemsWireDelta,
+  parseSexpr,
   rekeyCollidingChildren,
   seedItemsToY,
   nodeToItems,
   unwrapWireNode,
   type KicadDoc,
   type KicadItem,
+  type SNode,
   type Slot,
 } from "@pcbjam/shared";
 import { cwarn } from "./debug";
 import { PCB_HEADER_HEADS, withHeads } from "./header-sync";
 import { inSlices } from "./is1-late-document";
+import { keptChildren } from "./is1-kept-children";
 
 export interface BoardSeed {
   doc: Y.Doc;
@@ -38,6 +41,15 @@ export class MixedUpError extends Error {
   constructor(readonly uuid: string, readonly one: string, readonly other: string) {
     super(`two different items of the board have the same number (${uuid}: ${one} and ${other}), so what the agent changes could hit the wrong one. Delete one of the two and draw it again`);
   }
+}
+
+/** KiCad's text of a teardrop: a zone that says so (pcb_io_kicad_sexpr.cpp leaves its uuid and its name out). */
+export function isTeardrop(sexpr: string): boolean {
+  if (!sexpr.includes("(teardrop")) return false;
+  const lists = (n: unknown): SNode[][] => (Array.isArray(n) ? (n.filter(Array.isArray) as SNode[][]) : []);
+  const is = (n: SNode[], head: string) => n[0] === head;
+  const forms = lists(parseSexpr(sexpr)).flatMap((f) => (is(f, "zone") ? [f] : lists(f).filter((c) => is(c, "zone"))));
+  return forms.length === 1 && lists(forms[0]).filter((c) => is(c, "attr")).some((c) => lists(c).some((x) => is(x, "teardrop")));
 }
 
 export interface SeedClock { now(): number; turn(): Promise<void>; stopped(): boolean }
@@ -63,6 +75,7 @@ export async function seedBoard(snapshot: string, layout: KicadDoc, clock: SeedC
   const entries = parseItemsWireDelta(snapshot).added;
   snapshot = "";
   const doc = new Y.Doc();
+  keptChildren(doc); // from the empty document on: it learns who is inside whom slice by slice, not all at once afterwards
   const view: Record<string, KicadItem> = {};
   const roots: Slot[] = [];
   const ORIGIN = "late-seed";
@@ -86,6 +99,9 @@ export async function seedBoard(snapshot: string, layout: KicadDoc, clock: SeedC
     try {
       flat = nodeToItems(unwrapWireNode(w.sexpr), w.parent);
     } catch (err) {
+      // A teardrop is no item of the document: KiCad writes it without a number, and each window's KiCad makes its own from
+      // the pads and tracks, as it is with the messages between windows, which leave it out as well.
+      if (isTeardrop(w.sexpr)) return false;
       // Never without it: another window would take the document as the whole board, delete the item from its own and save.
       cwarn("late seed: an item can't be read", err, w.sexpr.slice(0, 200));
       throw new Error(`an item of the board can't be read (${err instanceof Error ? err.message : String(err)}): ${w.sexpr.slice(0, 80)}`);

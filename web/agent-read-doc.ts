@@ -183,12 +183,33 @@ function refOf(items: DocItems, id: string): string {
   return ref;
 }
 /** The ids of the components with these references, in the order asked (a symbol's units each), and which aren't here. */
+/**
+ * "U40A" is unit 1 of U40: so KiCad shows a part drawn in several units, and so its engine names it, while the files and the document say "U40"
+ * and the unit beside it. Also with KiCad's other ways of writing it (".A", "-A", "_A", ".1", "-1", "_1"). Null: no such name.
+ */
+export function unitName(ref: string): { ref: string; unit: number } | null {
+  const m = /^(.*\d)(?:[._-]?([A-Z]{1,2})|[._-](\d{1,3}))$/.exec(ref);
+  if (!m) return null;
+  return { ref: m[1]!, unit: m[2] ? [...m[2]].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) : Number(m[3]) };
+}
+/** The part's own name for one that KiCad's engine gave with this unit. `known`: names there are, for a part can be called "R1A" itself. */
+export function partName(ref: string, unit: number, known: ReadonlySet<string>): string {
+  const u = known.has(ref) ? null : unitName(ref);
+  return u && u.unit === unit ? u.ref : ref;
+}
+
+/** The items of these references, in their order: every unit of "U40", the one unit of "U40A"; on a board its footprint for both. */
 export function idsOfRefs(items: DocItems, refs: string[]): { ids: string[]; missing: string[] } {
   const wanted = new Set(refs.filter((r) => r && !r.startsWith("#"))), known = new Map<string, string[]>();
+  const units = new Map<string, string[]>(); // the names with a unit that could be meant, by their part
+  for (const r of wanted) { const u = unitName(r); if (u) units.set(u.ref, [...(units.get(u.ref) ?? []), r]); }
+  const one = new Map<string, string[]>();
   if (wanted.size) for (const id of items.ids(["symbol", "footprint"])) {
     const ref = refOf(items, id);
     if (wanted.has(ref)) known.set(ref, [...(known.get(ref) ?? []), id]);
+    for (const r of units.get(ref) ?? []) if (items.type(id) === "footprint" || unitName(r)!.unit === (partOf(items, id)?.unit ?? 1)) one.set(r, [...(one.get(r) ?? []), id]);
   }
+  for (const [r, ids] of one) if (!known.has(r)) known.set(r, ids); // a part that is called so itself goes first
   return { ids: refs.flatMap((r) => known.get(r) ?? []), missing: refs.filter((r) => !known.has(r)) };
 }
 

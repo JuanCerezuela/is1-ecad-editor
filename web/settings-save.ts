@@ -8,8 +8,8 @@
 //   its memory, and two editors have it open (the board's and the schematic's): sent as it is, one would take the other's change back.
 // - The server compares revisions as for any file. A 409 is no dead end here: the newer file is read, the change put into it, and sent again.
 //   Where both changed the same setting, the one saved last stands, and the user is told. A setting the project didn't have before stays as the
-//   first one saved it: KiCad writes all its defaults with a new project's first save, and they are no choice of anybody's. Rules are text:
-//   where both changed the same lines, nothing is written over, and the user is told what to do.
+//   first one saved it: KiCad writes all its defaults with a new project's first save, and they are no choice of anybody's. Rules are
+//   put together one by one, by name (rules-merge.ts): where both changed the same one, nothing is written over, and the user is told which.
 // - KiCad says "saved" of these files with every save of a board or a sheet: without a change nothing is sent. Opening sends nothing.
 // - A change that came through the room is sent by this window, too, if the server doesn't have it: the window it was made in may have an
 //   editor from before this, or be closed by now. Until that is known this window counts as unsaved: "Save to PDM" waits for it.
@@ -24,6 +24,7 @@ import { memfsFilePath } from "@/wasm/constants";
 import type { SaveOutcome } from "@/wasm/save-flow";
 import { baseFileRevision, fetchFileBytes, observedFileRevision, rememberFileBaseRevision, uploadFileBytes } from "./api";
 import { hostSaveAborted, hostSaved, hostSaveFailed, hostSaveStarted, hostSettings, hostUpToDate, onHostSave } from "./host-bridge";
+import { mergeRules, plain, rulesOf } from "./is1-rules";
 import { statusIn } from "./is1-save-retry";
 
 export const isSettingsFile = (path: string): boolean => sidecarKind(path) !== null;
@@ -56,7 +57,7 @@ export function sameSettings(path: string, a: string, b: string): boolean {
 
 /**
  * `both`: the same setting was changed in both, and `text` has this window's. `kept`: both gave a setting that wasn't there before, and
- * `text` has theirs. null: lines changed in both, no text has both.
+ * `text` has theirs. null: a rule changed in both (`mergeRules` tells which), no text has both.
  */
 export type Merged = { text: string; both: boolean; kept: boolean } | null;
 
@@ -65,7 +66,10 @@ export function mergeSettings(path: string, base: string, mine: string, theirs: 
   const only = (text: string): Merged => ({ text, both: false, kept: false });
   if (sameSettings(path, theirs, base) || sameSettings(path, theirs, mine)) return only(mine);
   if (sameSettings(path, mine, base)) return only(theirs);
-  if (sidecarKind(path) !== "json") return mergeLines(base, mine, theirs);
+  if (sidecarKind(path) !== "json") {
+    const both = mergeRules(base, mine, theirs);
+    return both.clash.length ? null : only(both.text);
+  }
   const said: Said = { both: false, kept: false, yields };
   const text = stringifyKicadJson(mergeValue(read(base), read(mine), read(theirs), said) ?? {});
   return { text, both: said.both, kept: said.kept };
@@ -96,13 +100,16 @@ function bySelf(list: Val): Map<string, JVal> | null {
 type Said = { both: boolean; kept: boolean; yields: boolean };
 const words = (l: Val): l is JVal[] => Array.isArray(l) && l.every((x) => isObj(x) || typeof x === "string");
 /** Each entry whole: half of one and half of the other (an impedance profile's width and gap) is what nobody chose. */
-const inPlace = (base: JVal[], mine: JVal[], theirs: JVal[], said: Said): JVal[] =>
-  base.map((b, i) => {
+const inPlace = (base: JVal[], mine: JVal[], theirs: JVal[], said: Said): JVal[] => {
+  const out = base.map((b, i) => {
     if (same(mine[i], b)) return theirs[i]!;
     if (same(theirs[i], b) || same(theirs[i], mine[i])) return mine[i]!;
     said.both = true;
     return (said.yields ? theirs : mine)[i]!;
   });
+  // The same new entry at two places: once, unless one of them had something twice itself.
+  return bySelf(base) && bySelf(mine) && bySelf(theirs) ? out.filter((x, i) => out.findIndex((y) => same(x, y)) === i) : out;
+};
 function mergeValue(base: Val, mine: Val, theirs: Val, said: Said): Val {
   if (same(mine, base) || same(mine, theirs)) return theirs;
   if (same(theirs, base)) return mine;
@@ -145,7 +152,7 @@ function mergeValue(base: Val, mine: Val, theirs: Val, said: Said): Val {
  * What `now` does to a setting that `to` had changed: "old": it has the value of `from` again. "other": `from` had none, and `now` has not that of
  * `to`: KiCad's default, or a value set here; which of the two can't be told (a project file that KiCad never wrote in full).
  */
-function against(from: string, to: string, now: string): "old" | "other" | null {
+function against(path: string, from: string, to: string, now: string): "old" | "other" | null {
   type What = "old" | "other" | null;
   const worst = (all: What[]): What => (all.includes("old") ? "old" : all.includes("other") ? "other" : null);
   const look = (f: Val, t: Val, n: Val): What => {
@@ -155,44 +162,19 @@ function against(from: string, to: string, now: string): "old" | "other" | null 
     if (a && b && c) return worst([...new Set([...a.keys(), ...b.keys()])].map((k) => look(a.get(k), b.get(k), c.get(k))));
     return same(n, f) || (n === undefined && f === undefined) ? "old" : f === undefined ? "other" : null;
   };
+  if (sidecarKind(path) !== "json") {
+    const [f, t, n] = [rulesOf(from), rulesOf(to), rulesOf(now)];
+    if (!f || !t || !n) return null;
+    return worst([...new Set([...f.keys(), ...t.keys()])].map((k) => {
+      const [a, b, c] = [plain(f.get(k)), plain(t.get(k)), plain(n.get(k))];
+      return a !== b && c !== b && c === a ? "old" : null;
+    }));
+  }
   try {
     return look(read(from), read(to), read(now));
   } catch {
     return null;
   }
-}
-
-/** Two files made on their own: what they begin with alike is where both began (KiCad's "(version 1)"). */
-function beginning(a: string, b: string): string {
-  const A = a.split("\n"), B = b.split("\n");
-  let n = 0;
-  while (n < A.length && n < B.length && A[n] === B[n]) n++;
-  return [...A.slice(0, n), ""].join("\n");
-}
-/** Each side has changed one run of lines (from the first to the last line that differs). */
-function mergeLines(base: string, mine: string, theirs: string): Merged {
-  const B = base.split("\n");
-  const change = (text: string) => {
-    const T = text.split("\n");
-    let from = 0, end = 0;
-    while (from < B.length && from < T.length && B[from] === T[from]) from++;
-    while (end < B.length - from && end < T.length - from && B[B.length - 1 - end] === T[T.length - 1 - end]) end++;
-    return { from, to: B.length - end, lines: T.slice(from, T.length - end) };
-  };
-  const m = change(mine), t = change(theirs);
-  const put = (...changes: { from: number; to: number; lines: string[] }[]): Merged => {
-    const out = [...B];
-    for (const c of changes) out.splice(c.from, c.to - c.from, ...c.lines); // the later place first
-    return { text: out.join("\n"), both: false, kept: false };
-  };
-  if (m.from === t.from && m.to === t.to && m.from === m.to) {
-    // Both put rules in at one place: both stay, once.
-    const has = (all: string[], some: string[]) => `\n${all.join("\n")}\n`.includes(`\n${some.join("\n")}\n`);
-    return put({ ...m, lines: has(m.lines, t.lines) ? m.lines : has(t.lines, m.lines) ? t.lines : [...t.lines, ...m.lines] });
-  }
-  if (m.to <= t.from) return put(t, m);
-  if (t.to <= m.from) return put(m, t);
-  return null;
 }
 
 // ------------------------------------------------------------------------- the save
@@ -217,6 +199,8 @@ interface Known {
   server: string;
   revision: number;
   heard: Heard | null;
+  /** Rules: the file as Board Setup read it, for another window's change came while it was open. It writes its whole text with OK. */
+  dialog?: string;
 }
 /** What KiCad has the file as, and compares its next change with. */
 const had = (k: Known): string => k.heard?.text ?? k.mine;
@@ -237,6 +221,36 @@ export function settingsOpened(slug: string, path: string, bytes: Uint8Array): v
   owed.delete(path);
 }
 
+/** Board Setup is open (the engine's own word). An object: a test has several windows. */
+export const engine = { setupOpen: (): boolean => (globalThis as { Module?: { kicadCollabHeaderBlocked?(): boolean } }).Module?.kicadCollabHeaderBlocked?.() === true };
+/** Forgotten a while after Board Setup is closed without OK: what is written later is no text of its. */
+function dialogOver(key: string, closed = 0): void {
+  setTimeout(() => {
+    const k = known.get(key);
+    if (k?.dialog === undefined) return;
+    if (engine.setupOpen() || owed.has(partsOf(key)[1])) return dialogOver(key);
+    if (closed < 3) return dialogOver(key, closed + 1);
+    known.set(key, { ...k, dialog: undefined });
+  }, 500);
+}
+/** What KiCad's text `now` of the rules is a change of, when it isn't what it had last: Board Setup's text from before. */
+function staleBase(path: string, k: Known, now: string): string | null {
+  if (k.dialog === undefined || sidecarKind(path) === "json") return null;
+  const from = rulesOf(k.dialog), to = rulesOf(had(k)), is = rulesOf(now);
+  if (!from || !to || !is) return null;
+  // Its rules page was opened after the change came: the change is in its text.
+  const there = [...new Set([...from.keys(), ...to.keys()])].some((r) => r && plain(from.get(r)) !== plain(to.get(r)) && to.has(r) && plain(is.get(r)) === plain(to.get(r)));
+  return there ? null : k.dialog;
+}
+
+/** KiCad's last writes of a file, each with what it had before: a save can wait behind another one, and a change heard meanwhile isn't in it. */
+const writes = new Map<string, { text: string; had: string; mine: string }[]>();
+/** KiCad has just written the file (save-flow's `onSavedText`, before anything is sent). */
+export function settingsWritten(slug: string, path: string, text: string): void {
+  const key = keyOf(slug, path), k = known.get(key);
+  if (k && isSettingsFile(path)) writes.set(key, [...(writes.get(key) ?? []), { text, had: had(k), mine: k.mine }].slice(-3));
+}
+
 type Memory = { kicadCollab?: { onSave?(file: string): void }; FS?: { readFile(file: string, how: { encoding: "utf8" }): unknown } };
 const inMemory = (slug: string, path: string): string | null => {
   try {
@@ -253,11 +267,19 @@ const again = (slug: string, path: string) => (globalThis as Memory).kicadCollab
 const HEARD_MS = 2000;
 /** Files this window has heard a change of, and hasn't looked yet whether the server has it: the page was told "saving". */
 const looks = new Map<string, ReturnType<typeof setTimeout>>();
-/** The room brought another window's change into the editor. */
-export function settingsHeard(slug: string, path: string, text: string): void {
+/**
+ * The room brought another window's change into the editor. `there`: the server has all of it (rules, which go into the room after that). Not sent
+ * again then: the rule heard of may have been taken out since, and would be back.
+ */
+export function settingsHeard(slug: string, path: string, text: string, there = false): void {
   const key = keyOf(slug, path), k = known.get(key);
   if (k) {
     if (!k.heard && sameSettings(path, text, k.mine)) return;
+    if (sidecarKind(path) !== "json" && k.dialog === undefined && engine.setupOpen()) {
+      k.dialog = had(k);
+      dialogOver(key);
+    }
+    if (there && (!k.heard || k.heard.there)) return void known.set(key, { ...k, revision: -1, heard: { text, from: had(k), via: [], there } }); // (-1: asked for with the next save)
     const h = k.heard;
     k.heard = !h ? { text, from: k.mine, via: [], there: false } : h.there ? { text, from: h.text, via: [], there: false } : { text, from: h.from, via: [...h.via, h.text].slice(-20), there: false };
   }
@@ -310,6 +332,7 @@ function projectOf(slug: string, path: string): string | null {
 /** Said once for each such change. */
 const lonely = new Map<string, string>();
 
+const merge = mergeSettings;
 /** How often a file that changes on the server all the time is tried in one save. */
 const TRIES = 5;
 const noAnswer = (path: string): SaveOutcome => ({ kind: "not-committed", message: `Save failed (no answer): ${path}` });
@@ -342,7 +365,8 @@ function run(slug: string, path: string, text: string, bytes: Uint8Array, signal
     looks.delete(key);
     hostSaveAborted(path);
   }
-  const turn = (turns.get(key) ?? Promise.resolve()).then(() => save(slug, path, text, bytes, signal, looking, start));
+  const seen = looking ? undefined : ([...(writes.get(key) ?? [])].reverse().find((w) => w.text === text) ?? (before && { had: had(before), mine: before.mine }));
+  const turn = (turns.get(key) ?? Promise.resolve()).then(() => save(slug, path, text, bytes, signal, looking, start, seen));
   turns.set(key, turn.catch(() => undefined));
   return turn.then(
     (outcome) => {
@@ -366,7 +390,7 @@ function run(slug: string, path: string, text: string, bytes: Uint8Array, signal
   );
 }
 
-async function save(slug: string, path: string, text: string, bytes: Uint8Array, signal: AbortSignal | undefined, looking: boolean, start: () => void): Promise<SettingsOutcome> {
+async function save(slug: string, path: string, text: string, bytes: Uint8Array, signal: AbortSignal | undefined, looking: boolean, start: () => void, seen?: { had: string; mine: string }): Promise<SettingsOutcome> {
   const key = keyOf(slug, path);
   /** The server's file now; `text` null: it has none. Throws when it doesn't answer. */
   const ask = async (): Promise<{ text: string | null; revision: number }> => {
@@ -382,9 +406,10 @@ async function save(slug: string, path: string, text: string, bytes: Uint8Array,
   };
   const k = known.get(key), heard = k?.heard ?? null;
   // Nothing new in it: what KiCad had, or has taken over from the room.
-  const old = k ? had(k) : null;
+  // As KiCad had it when it wrote: a change heard since, while the save before this one was on its way, isn't in its text, and not taken back by it.
+  const old = !k ? null : looking || !seen ? had(k) : seen.mine === k.mine ? seen.had : k.mine, stale = k && !looking ? staleBase(path, k, text) : null;
   if (k && !looking && (!heard || heard.there) && sameSettings(path, text, old!)) {
-    known.set(key, { ...k, mine: text, heard: k.heard === heard ? null : k.heard });
+    known.set(key, { ...k, mine: text, heard: heard && heard.text !== old ? heard : null });
     return { kind: "committed", took: null };
   }
   let server: { text: string | null; revision: number };
@@ -401,16 +426,24 @@ async function save(slug: string, path: string, text: string, bytes: Uint8Array,
   const agreed = (now: string, revision: number, took: Uint8Array | null): SettingsOutcome => {
     const later = known.get(key)?.heard ?? null; // came while this was on its way
     const next: Heard | null = later !== heard ? later : heard && open ? { text, from: heard.from, via: [...heard.via, heard.text], there: false } : looking && heard ? { ...heard, there: true } : null;
-    known.set(key, { mine: looking && k ? k.mine : text, server: now, revision, heard: next });
+    known.set(key, { mine: looking && k ? k.mine : text, server: now, revision, heard: next, ...(looking && k?.dialog !== undefined ? { dialog: k.dialog } : {}) });
     if (open && next && !next.there) lookLater(key);
     return { kind: "committed", took };
   };
   /** The change from the room and the server's file disagree, and a save here doesn't decide it: that is looked at again (`lookLater`). */
   let open = false;
+  /** The rules changed in both. */
+  let clash: string[] = [];
   /** Both changes in the server's file: the one from the room, then KiCad's. */
   const together = (): Merged => {
+    clash = [];
+    const mergeSettings = (...x: [path: string, base: string, mine: string, theirs: string, yields?: boolean]): Merged => {
+      const both = merge(...x);
+      if (!both) clash = mergeRules(x[1], x[2], x[3]).clash;
+      return both;
+    };
     if (server.text === null) return { text, both: false, kept: false };
-    if (!k) return mergeSettings(path, beginning(text, server.text), text, server.text);
+    if (!k) return mergeSettings(path, "", text, server.text);
     let there = server.text;
     let brought: Merged = { text: there, both: false, kept: false };
     if (heard && !heard.there) {
@@ -421,7 +454,7 @@ async function save(slug: string, path: string, text: string, bytes: Uint8Array,
     }
     open = !brought || brought.both || brought.kept;
     if (looking) return brought;
-    return mergeSettings(path, old!, text, open ? there : brought!.text);
+    return mergeSettings(path, stale ?? old!, text, open ? there : brought!.text);
   };
 
   /** What was sent last, answered or not. */
@@ -441,17 +474,18 @@ async function save(slug: string, path: string, text: string, bytes: Uint8Array,
       return { kind: "committed", took: null };
     }
     if (looking) open = false;
+    if (!merged) hostSettings("same-rule", path, "", clash.filter(Boolean).join(", "));
     if (!merged) return { kind: "conflict", message: `Save conflict: ${path} - the same rules were changed in another window or on another computer` };
     const say = () => {
       if (merged.both) hostSettings("same-setting", path);
       if (merged.kept) hostSettings("first-kept", path);
-      const was = heard && !looking && sidecarKind(path) === "json" ? against(k!.mine, heard.text, text) : null;
+      const was = heard && heard.text === old && !looking && !stale ? against(path, k!.mine, heard.text, text) : null;
       if (was === "old") hostSettings("put-back", path);
       else if (was === "other" && !merged.both) hostSettings("same-setting", path);
     };
     if (server.text !== null && sameSettings(path, merged.text, server.text)) {
       say();
-      return agreed(server.text, server.revision, sent?.text === server.text ? sent.bytes : null);
+      return agreed(server.text, server.revision, sent?.text === server.text ? sent.bytes : sidecarKind(path) === "json" ? null : encode(server.text));
     }
     const send = merged.text === text ? bytes : encode(merged.text);
     sent = { text: merged.text, bytes: send };

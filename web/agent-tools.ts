@@ -41,7 +41,7 @@ import { markDeliberateNavigation } from "@/components/wasm-tool/quit-hook";
 import { documentNeeded } from "./host-bridge";
 import { ENGINE_TOOLS, engine as engineOp, checkAbilities, designChanged, docState, drcRuns, inBackground, lastDrc, lastErc, noSchematic, pendingDrc, runDrc, runErc, startDrc } from "./agent-engine-tools";
 import * as R from "./agent-reports";
-import { BoardFile, changeRefusal, idsOfRefs, netMembers, netPads, partOf, partsOf, pinsOf, readDocChooser, waitsForDocument, type DocItems, type Node, type Part, type Pin } from "./agent-read-doc";
+import { BoardFile, changeRefusal, idsOfRefs, netMembers, netPads, partName, partOf, partsOf, pinsOf, readDocChooser, unitName, waitsForDocument, type DocItems, type Node, type Part, type Pin } from "./agent-read-doc";
 import { checkArgs } from "./agent-args";
 import { comparison, changeDuringCheck, drcChoice, NOT_CHECKED, resultWithin, withoutSchematic } from "./agent-drc";
 import { memfsProjectDir } from "@/wasm/constants";
@@ -219,7 +219,8 @@ function itemNode(d: Design, id: string, keep = true): SNode[] | null {
   take(id);
   let node: SNode[] | null = null;
   if (items[id]) {
-    const forms = parseSexpr(renderItem({ items }, id));
+    // A name whose item is gone (edits that crossed) is left out, as the board shows it: is1-gone-items.test.ts.
+    const forms = parseSexpr(renderItem({ items }, id, { onMissingItem: (gone) => console.warn(`[agent] ${id} names an item that is gone: ${gone}`) }));
     node = forms.length === 1 && isList(forms[0]) ? forms[0] : null;
   }
   if (keep) cache.nodes.set(id, node);
@@ -284,10 +285,12 @@ const table = (d: Design): Map<string, string> => (editor() === "pcbnew" ? netTa
 
 function byRef(d: Design, ref: string): Component[] {
   const items = itemsOf(d), nets = table(d);
-  const found = idsOfRefs(items, [ref]).ids.map((id): Component => ({ ...partOf(items, id)!, pins: pinsOf(items, id, nets) }));
+  // A name with its unit ("U40A") means the part here: its fields and its footprint are those of all its units.
+  const whole = unitName(ref)?.ref, own = idsOfRefs(items, [ref]).ids, part = whole && own.length && partOf(items, own[0]!)!.ref === whole ? idsOfRefs(items, [whole]).ids : own;
+  const found = part.map((id): Component => ({ ...partOf(items, id)!, pins: pinsOf(items, id, nets) }));
   if (found.length) return found;
   if (editor() === "eeschema") {
-    const elsewhere = (hierarchyRefs() ?? []).find((r) => r.ref === ref);
+    const elsewhere = (hierarchyRefs() ?? []).find((r) => r.ref === ref || r.ref === whole);
     if (elsewhere) throw new Error(`${ref} is on another sheet (${elsewhere.file.split("/").pop()}): show it with ecad_zoom_to {"refs":["${ref}"]} first`);
   }
   throw new Error(`No component ${ref} in the open ${editor() === "pcbnew" ? "board" : "sheet"}; ecad_find_components lists them`);
@@ -896,12 +899,15 @@ async function reportSchematic(): Promise<ReportSchematic> {
   if (editor() === "eeschema") {
     const r = await engineOp("eeschema", "symbols", { pins: true });
     const files = fromFiles();
-    const flags = new Map(files.symbols.map((x) => [x.ref, x]));
+    // Each unit by itself (one can be on a marked sheet, the other not), else the part.
+    const flags = new Map(files.symbols.flatMap((x) => [[`${x.ref}\n${x.unit}`, x], [x.ref, x]] as const));
+    const known = new Set([...files.symbols.map((x) => x.ref), ...(hierarchyRefs() ?? []).map((x) => x.ref)]);
     const symbols: R.SchSymbol[] = ((r.symbols as Record<string, unknown>[] | undefined) ?? []).filter((x) => !String(x.ref).startsWith("#")).map((x) => {
-      const f = flags.get(String(x.ref));
+      // KiCad's engine says "U40A" for unit 1 of U40, the files say U40.
+      const unit = Number(x.unit ?? 1), ref = partName(String(x.ref), unit, known), f = flags.get(`${ref}\n${unit}`) ?? flags.get(ref);
       const at = (x.at ?? {}) as { x?: number; y?: number };
       return {
-        ref: String(x.ref), value: String(x.value ?? ""), lib_id: String(x.lib_id ?? ""), footprint: String(x.footprint ?? ""), unit: Number(x.unit ?? 1),
+        ref, value: String(x.value ?? ""), lib_id: String(x.lib_id ?? ""), footprint: String(x.footprint ?? ""), unit,
         fields: (x.fields ?? {}) as Record<string, string>, dnp: f?.dnp ?? false, in_bom: f?.in_bom ?? true, on_board: f?.on_board ?? true, exclude_from_sim: f?.exclude_from_sim ?? false,
         sheet: String(x.sheet ?? "/"), file: f?.file ?? "", x: Number(at.x ?? 0), y: Number(at.y ?? 0),
         pins: ((x.pins as { number: string; name: string; type: string; net?: string }[] | undefined) ?? []).map((p) => ({ number: p.number, name: p.name, type: p.type, unit: 0, ...(p.net ? { net: p.net } : {}) })),
@@ -1009,6 +1015,13 @@ async function netReports(a: Args) {
   return R.shrink({ count: reports.length, nets: reports.map((r) => R.shrink(r, Math.floor(MAX_REPORT_CHARS / reports.length) - 200)), ...extra }, MAX_REPORT_CHARS);
 }
 
+/** All units of the part of this name, "U40" or "U40A" (then U40, if it has that unit). */
+function unitsNamed(symbols: R.SchSymbol[], ref: string): { ref: string; units: R.SchSymbol[] } {
+  const own = symbols.filter((x) => x.ref === ref), u = own.length ? null : unitName(ref);
+  const part = u ? symbols.filter((x) => x.ref === u.ref) : [];
+  return u && part.some((x) => x.unit === u.unit) ? { ref: u.ref, units: part } : { ref, units: own };
+}
+
 async function componentReports(a: Args) {
   const one = typeof a.ref === "string" ? a.ref : "";
   const patterns = strList(a.refs);
@@ -1031,11 +1044,11 @@ async function componentReports(a: Args) {
     return R.shrink({ source, count: rows.length, parts: R.capList(rows, 200), note: "give ref for one part in full, or missing_fields to find parts without e.g. MPN" }, MAX_REPORT_CHARS);
   }
   if (!one) throw new Error('Give ref (e.g. "U3"), or refs patterns with missing_fields (e.g. {"refs":["*"], "missing_fields":["MPN"]})');
-  const units = sch?.sch.symbols.filter((x) => x.ref === one) ?? [];
-  const fp = board?.board.footprints.find((f) => f.ref === one) ?? null;
+  const { units, ref: name } = unitsNamed(sch?.sch.symbols ?? [], one);
+  const fp = board?.board.footprints.find((f) => f.ref === one) ?? board?.board.footprints.find((f) => f.ref === name || f.ref === unitName(one)?.ref) ?? null;
   const schNets = new Map<string, string>();
   for (const u of units) for (const p of u.pins as (R.SchPin & { net?: string })[]) if (p.net) schNets.set(p.number, p.net);
-  const out = R.componentReport({ ref: one, footprint: fp, symbols: units, boardSource: board?.source, schematicSource: sch ? sch.source : "none", schematicNets: schNets.size ? schNets : null });
+  const out = R.componentReport({ ref: fp?.ref ?? name, footprint: fp, symbols: units, boardSource: board?.source, schematicSource: sch ? sch.source : "none", schematicNets: schNets.size ? schNets : null });
   return R.shrink({ ...out, ...(notes.length ? { notes } : {}) }, MAX_REPORT_CHARS);
 }
 
@@ -1073,7 +1086,7 @@ async function schematicRead(a: Args) {
     }
   }
   if (ref) {
-    const units = s.sch.symbols.filter((x) => x.ref === ref);
+    const { units } = unitsNamed(s.sch.symbols, ref);
     if (!units.length) throw new Error(`No symbol ${ref} in the schematic`);
     out.symbol = R.shrink({ ...units[0], units: units.map((u) => ({ unit: u.unit, sheet: u.sheet, x_mm: u.x, y_mm: u.y })), pins: units.flatMap((u) => u.pins) }, 12_000);
   }

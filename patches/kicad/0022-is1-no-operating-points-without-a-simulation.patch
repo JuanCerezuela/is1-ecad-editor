@@ -1,0 +1,57 @@
+iS1: no simulation values are looked up when there are no results of a simulation
+
+OK in Schematic Setup and in Preferences, and showing another sheet, refresh the values of an
+operating point simulation on the sheet. Without results every lookup answers "--", which isn't
+shown; but the lookup made KiCad build its whole table of simulation models. Values still shown are
+taken away as before, and texts with ${OP} are refreshed as before.
+
+diff --git a/eeschema/schematic.h b/eeschema/schematic.h
+index 30c20cb..debcb3f 100644
+--- a/eeschema/schematic.h
++++ b/eeschema/schematic.h
+@@ -295,6 +295,9 @@ public:
+         m_operatingPoints.clear();
+     }
+ 
++    /// iS1: whether a .op simulation has left results (GetOperatingPoint has nothing to say without).
++    bool HasOperatingPoints() const { return !m_operatingPoints.empty(); }
++
+     /**
+      * Set operating points from a .op simulation.
+      *
+diff --git a/eeschema/sch_edit_frame.cpp b/eeschema/sch_edit_frame.cpp
+index 84e468e..3504c5e 100644
+--- a/eeschema/sch_edit_frame.cpp
++++ b/eeschema/sch_edit_frame.cpp
+@@ -1685,6 +1685,11 @@ void SCH_EDIT_FRAME::RefreshOperatingPointDisplay()
+                 return flags;
+             } );
+ 
++    // iS1: without results of a simulation what is still shown is taken away, and nothing is looked
++    // up: every lookup below would answer "--". It made KiCad build its whole table of simulation
++    // models with OK in Schematic Setup and Preferences, for nothing.
++    const bool hasResults = m_schematic->HasOperatingPoints();
++
+     // Update OP overlay items
+     //
+     for( SCH_ITEM* item : GetScreen()->Items() )
+@@ -1722,6 +1727,9 @@ void SCH_EDIT_FRAME::RefreshOperatingPointDisplay()
+                 pin->SetOperatingPoint( wxEmptyString );
+             }
+ 
++            if( !hasResults )
++                continue;
++
+             if( pins.size() == 2 )
+             {
+                 wxString op = m_schematic->GetOperatingPoint( ref, settings.m_OPO_IPrecision, settings.m_OPO_IRange );
+@@ -1768,6 +1776,9 @@ void SCH_EDIT_FRAME::RefreshOperatingPointDisplay()
+         }
+     }
+ 
++    if( !hasResults )
++        return;
++
+     for( const auto& [ key, subgraphList ] : m_schematic->m_connectionGraph->GetNetMap() )
+     {
+         wxString op = m_schematic->GetOperatingPoint( key.Name, settings.m_OPO_VPrecision, settings.m_OPO_VRange );

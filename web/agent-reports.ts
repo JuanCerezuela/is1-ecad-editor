@@ -615,7 +615,7 @@ function libPins(lib: SNode[][]): Map<string, SchPin[]> {
 
 /**
  * The schematic hierarchy from its .kicad_sch files: sheets, every placed symbol (reference per
- * sheet instance), its fields and flags and pins (from the file's own lib_symbols), labels.
+ * sheet instance), its fields, its flags (a sheet's marks hold for all on it and below it) and pins (from the file's own lib_symbols), labels.
  * `read` returns a file's text by project-relative path, or null when it is not there.
  */
 export function schematicFromFiles(read: (rel: string) => string | null, rootFile: string): Schematic {
@@ -631,8 +631,19 @@ export function schematicFromFiles(read: (rel: string) => string | null, rootFil
     }
     return parsed.get(file)!;
   };
-  const dir = rootFile.includes("/") ? rootFile.slice(0, rootFile.lastIndexOf("/") + 1) : "";
-  const visit = (file: string, uuidPath: string, namePath: string, page: string, depth: number): void => {
+  // A sheet's file is said from the folder of the sheet that uses it.
+  const childFile = (from: string, file: string): string => {
+    const parts = from.split("/").slice(0, -1);
+    for (const p of file.replace(/\\/g, "/").split("/")) {
+      if (p === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+      else if (p && p !== ".") parts.push(p);
+    }
+    return (from.startsWith("/") ? "/" : "") + parts.filter(Boolean).join("/");
+  };
+  const marksOf = (n: SNode[], above: { dnp: boolean; in_bom: boolean; on_board: boolean; exclude_from_sim: boolean }) => ({
+    dnp: above.dnp || flag(n, "dnp", false), in_bom: above.in_bom && flag(n, "in_bom", true), on_board: above.on_board && flag(n, "on_board", true), exclude_from_sim: above.exclude_from_sim || flag(n, "exclude_from_sim", false),
+  });
+  const visit = (file: string, uuidPath: string, namePath: string, page: string, depth: number, above = { dnp: false, in_bom: true, on_board: true, exclude_from_sim: false }): void => {
     const root = load(file);
     if (!root || depth > 12) return;
     const pins = libPins(children(child(root, "lib_symbols") ?? [], "symbol"));
@@ -653,7 +664,7 @@ export function schematicFromFiles(read: (rel: string) => string | null, rootFil
       const atN = child(s, "at") ?? [];
       out.symbols.push({
         ref, value: fields.Value ?? "", lib_id: unq(child(s, "lib_id")?.[1]), footprint: fields.Footprint ?? "", unit, fields,
-        dnp: flag(s, "dnp", false), in_bom: flag(s, "in_bom", true), on_board: flag(s, "on_board", true), exclude_from_sim: flag(s, "exclude_from_sim", false),
+        ...marksOf(s, above),
         sheet: namePath, file, x: num(atN[1]), y: num(atN[2]),
         pins: all.filter((p) => p.unit === 0 || p.unit === unit),
       });
@@ -673,7 +684,7 @@ export function schematicFromFiles(read: (rel: string) => string | null, rootFil
       let pg = "";
       const inst = child(sh, "instances");
       if (inst) for (const proj of children(inst, "project")) for (const p of children(proj, "path")) if (unq(p[1]) === uuidPath) pg = unq(child(p, "page")?.[1]);
-      if (f) visit(dir + f, sub, `${namePath}${name}/`, pg, depth + 1);
+      if (f) visit(childFile(file, f), sub, `${namePath}${name}/`, pg, depth + 1, marksOf(sh, above));
     }
   };
   const root = load(rootFile);
@@ -767,7 +778,11 @@ export function componentReport(i: ComponentInput): Json {
 export function partsMissing(symbols: { ref: string; value: string; footprint: string; fields: Record<string, string>; dnp?: boolean; in_bom?: boolean }[], wanted: string[], o: { includeDnp?: boolean; maxRefs?: number } = {}) {
   const max = o.maxRefs ?? 150;
   const refs = new Map<string, (typeof symbols)[number]>();
-  for (const s of symbols) if (!refs.has(s.ref)) refs.set(s.ref, s);
+  // A part of several units: not fitted or not in the BOM when one of them is marked so, as in the report on it.
+  for (const s of symbols) {
+    const p = refs.get(s.ref);
+    refs.set(s.ref, p ? { ...p, dnp: p.dnp || s.dnp, in_bom: p.in_bom !== false && s.in_bom !== false } : s);
+  }
   const parts = [...refs.values()].filter((s) => o.includeDnp || (!s.dnp && s.in_bom !== false));
   const result: Json[] = [];
   for (const field of wanted) {

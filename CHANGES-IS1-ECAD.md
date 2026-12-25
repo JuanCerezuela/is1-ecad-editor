@@ -585,7 +585,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     board or schematic named otherwise than the project: the page says where its settings would have to go.
     A save the server didn't take is said once, by the page; the editor's own red bar and status line ("local base …, server …") say
     nothing beside it, and without the page the same plain words (`saveFailureWords`, patch 0021).
-    For the next engine build: `patches/next-engine/is1-setup-severities-own-change.patch` (not applied, not compiled).
+    For the next engine build: `patches/kicad/0034-is1-setup-severities-own-change.patch`.
     A project file that KiCad never wrote in full (a new project): its default written over what another window had set is said, too (0022).
 72. **A board opens before its shared document is made** (2026-12-23; for the next build, web part;
     `patches/pcbjam/0019-is1-board-opens-before-its-document.patch`, `late-document.ts`, `late-board.ts`, `late-start.ts`). PCBJam
@@ -626,3 +626,126 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     context"). A context that is given another one's gets a copy of its own, read once and kept, for the window that made it can be closed. That goes
     for the first context, too: on a board it is the Design Blocks preview's, not the main drawing's. For the next engine
     build: `GetFullscreenQuad` and `g_fontTexture` per context. Tests: `gl-share.test.ts`, `e2e/ecad-window-moved.e2e.ts`.
+75. **Design rules are put together rule by rule** (2026-12-24; for the next build, web part; `rules-merge.ts`, patch 0024; tests in 0023). The rules'
+    room looked for the place of a change by the letters around it: a rule changed in two board windows at once put its value into another rule, and a
+    rule was there twice when another window changed one beside it. Now a rule is one thing, by its name. The room gets the rules once iS1 PDM
+    has them (`confirmed`), whole rules only. The same rule changed in two windows: nothing is written over, the room doesn't hear of it, and the user is
+    told which rule (`"same-rule"`). Board Setup writes its whole text with OK: when another window's rules came while it was open
+    (`kicadCollabHeaderBlocked`), its text counts as a change of the one it had read, so theirs stay. An engine that can't say so: `"put-back"`, as for the
+    project file. A save that waited for the one before it no longer takes back what was heard meanwhile (the project file too).
+76. **On a bad line the user's own save is never "a newer version on the server"** (2026-12-24; for the next build, web part; `save-retry.ts`). Every save
+    without an answer is remembered (its SHA-256), not only the last one. One of them found on the server: its revision is the base, and the
+    refused save goes over it at once. No answer to the question what the server has: "not saved", tried again, never a conflict.
+77. **What KiCad deletes in a project's library is deleted** (2026-12-24; for the next build, web part; `project-file-gone.ts`, `project-file-sync.ts`, patch
+    0025). A footprint taken out of a library was back when the project was opened again, and a renamed one was there under both names. A `DELETE` over the
+    revision this window has takes the file out of the user's draft; Save to PDM deletes it in the vault (to its deleted items), after everything else is
+    in; Discard brings it back. A newer version from another window or person stays, and that is said (`"not-deleted"`).
+78. **Design blocks of the project are saved** (2026-12-24; for the next build, web part; patch 0026). `design-block-lib-table` was refused by iS1 PDM Web, and the
+    files of a block (`Library.kicad_blocks/Block.kicad_block/`: sheet, board, `.json`) were never sent. They are no sheets of the schematic.
+79. **OK in Schematic Setup and Preferences needs no gigabytes** (2026-12-24; for the next engine build; `patches/kicad/0021`, `0022`,
+    `wasm-functions.py`). KiCad built its table of simulation models then, 17 parts merged into one function of 1.6 MB, for which the browser's
+    optimising compiler needed 3.8 GB for half a second. The parts stay functions of their own, and no simulation values are looked up when there are
+    no results. The build fails when a function of `kicad_editor.wasm` is over 1 MB.
+80. **A board is painted once when it opens** (2026-12-23; for the next engine build, not compiled yet;
+    `patches/kicad/0030-is1-board-painted-once-when-opened.patch`). KiCad painted a large board twice in full on the way, about a second
+    each. The canvas's painting is held from the moment the board's file is read until the board is complete, by an object, so that
+    an error or any other way out ends it and paints. Test: `engine-tests/paint-hold.test.ts`.
+81. **Files are read in blocks** (2026-12-23; for the next engine build, not compiled yet;
+    `patches/kicad/0031-is1-files-read-in-blocks.patch`). KiCad read a board's file twice, a call for every byte: to count its lines, then
+    to parse it. Lines are now searched in blocks of 64 KB, and counted without being made. A reader that was given an open file reads
+    as before. Test: `engine-tests/read-lines.test.ts`, against KiCad's own loop.
+82. **Only the clearances that are drawn are evaluated at opening** (2026-12-23; for the next engine build, not compiled yet;
+    `patches/kicad/0032-is1-clearances-of-what-is-drawn.patch`). KiCad evaluated the rules for every track, via and pad on every copper
+    layer before it showed a board; by default it draws the pads' clearances only. After a change of the preferences what is drawn then
+    is evaluated on the worker threads; before, KiCad did it item by item while painting. Any other one is evaluated when asked for.
+83. **The net inspector's list is built once when a board opens** (2026-12-23; for the next engine build, not compiled yet;
+    `patches/kicad/0033-is1-net-list-built-once.patch`): setting its filter text built it once more just before.
+84. **The fonts a file names are searched in its bytes** (2026-12-23; for the next build, web part;
+    `patches/pcbjam/0030-is1-fonts-searched-in-the-bytes.patch`). The page made a text of the whole file for it before every opening.
+    Tests: `local-fonts.test.ts` in the patch.
+85. **No text of a board is made for a 3D view that isn't open** (2026-12-23; for the next build, web part;
+    `patches/pcbjam/0031-is1-no-text-of-a-board-for-the-3d-view.patch`): the bytes are kept until it opens. Test:
+    `models-bridge.test.ts` in the patch.
+86. **One edit costs what it changes, not what the board has** (2026-12-23; for the next build, web part;
+    `patches/pcbjam/0032-is1-one-edit-costs-one-edit.patch`, `kept-children.ts`). For every edit the web part read the whole shared
+    document to find what is inside the one part that was moved: a list of all items, who is inside whom in the document and in what
+    KiCad last had, and a copy of the list; another window did so twice. In Node, 156,480 items: 340 to 530 ms per edit, now 2 to 7 ms
+    (medians). Now that is kept from edit to edit (`KeptChildren`, one per document), and items are read when they are asked for. The
+    rules of merging are the same. What is kept only says who may be inside whom; every answer is looked up in the document first, so
+    something deleted or moved elsewhere is never in it. What could be missing is noticed: it hears each transaction before all others
+    and knows the state it has heard up to; if the document is in another one, or in a transaction not told yet, everything is read
+    again. A board made in slices (72) tells it slice by slice: nothing to read at the end (about 14 MB for the Jetson board's 376,771).
+    Still read whole: at opening, when a library definition changes in another window (schematics), and the layout check of a window that
+    gets an item drawn or deleted elsewhere (`repairLayoutY`). Tests: `is1-kept-children.test.ts` in the patch: random edits in three
+    windows against a binding that reads everything (`OLD_BINDING`: against the file from before), and the number of items one edit looks
+    at, the same on 200 and on 4,000 items.
+    Open, in the engine: by its source KiCad doesn't report a track whose net alone changed because a pad with a net touched it. Then the
+    shared document keeps the old net until that track is changed itself. Not confirmed in a browser yet.
+87. **One item never costs a window the rest of a message** (2026-12-23; for the next build, web part;
+    `patches/pcbjam/0033-is1-one-item-never-loses-the-rest.patch`, `web/agent-tools.ts`). When edits cross, a part in the shared document
+    can name a pad that is gone. Showing it threw, and that window missed the whole message. The shortest way there (4 steps, every shorter
+    one tried): one window deletes a part, another hears of it, deletes it too before its KiCad has shown it, and undoes that. Three causes:
+    - What KiCad last had (`nativeView`) kept a deleted part's pads if the document had lost them already. An undo brought the part back, its
+      pads were taken for "deleted by another", and were gone for everyone. Now an item goes out of it with all that is inside.
+    - A removal waiting for KiCad was carried out though the item was back in the document by then. Now it isn't.
+    - Two windows can be right at once: one deletes a part and undoes it, the other deletes a pad of it. Then the name stays without its pad.
+    The last can't be cured, so it is shown without the pad. The document isn't cleaned: every window reads the same document by the same
+    rule, so all show the same without writing; a window that only looks couldn't clean; and a pad on its way back by an undo elsewhere
+    would lose its place in the part for good. Every item of a message is shown on its own: one that can't be is left out, the others go
+    through. Both are said in the console, once each, also with the collab log off. The agent reads such a part without the pad, too.
+    A window that opens with a file that still has the pad (or only looks, and gets the document later, 72) takes it off its board, too.
+    Tests: `is1-gone-items.test.ts` in the patch: every sequence of up to 4 steps in two windows, random edits in three; no error, and
+    all boards equal to the document. `is1-kept-children.test.ts` compares with the file from before (73): on boards where nothing crosses
+    document, messages and KiCad's board are the same, with no exception but the test's own undo of the document.
+    Not run in a browser. The strict readers (`docToFile`) still refuse a document with such a name.
+88. **Library names are searched in a file's bytes, too** (2026-12-24; web part; `patches/pcbjam/0034-is1-library-names-searched-in-the-bytes.patch`).
+    After opening, the page looks which libraries the file names. That made a text of the whole file, about 160 MB for a board of 85 MB, for a
+    moment. Now blocks of 64 KB are searched one after the other, as for the fonts (0030). Test: `kicad-runner.is1-nicknames.test.ts` in the patch.
+89. **A board with teardrops gets its shared document** (2026-12-24; web part; `web/late-board.ts`). KiCad writes teardrops without a number of
+    their own. Since a board opens before its document (72) the document wasn't made at the first of them: the agent's tools refused such a board, and
+    a read-only window didn't show what the other one changed. Now teardrops are left out of it, as they always were of the messages between
+    windows: each window's KiCad makes its own from the pads and tracks, and none takes another's off its board. Any other item without a number
+    still stops it. Tests: `is1-teardrops.test.ts` (patch 0035).
+90. **Nothing of a board is kept for a 3D view that isn't open** (2026-12-24; web part;
+    `patches/pcbjam/0036-is1-no-board-is-kept-for-the-3d-view.patch`). A board's whole text was held from its opening on, for the 3D view's search
+    for models: 160 MB for a board of 85 MB (since 0031 its bytes, 85 MB). Now the file is read again when the view opens first, so a model
+    that came with a later save is found, too.
+91. **A part of several units has its marks and its name in the agent's reports** (2026-12-24; web part; `web/agent-tools.ts`, `web/agent-read-doc.ts`).
+    With the schematic editor open KiCad names each unit ("U40A"), the files and the document name the part ("U40"): the report found no marks
+    for it ("in BOM" though not fitted) and no U40. Now the engine's name is put back to the part's, marks are looked up for each unit, and
+    "U40A" is understood wherever the agent names a part to read, select or change (all its units for its fields, that unit to select).
+92. **No unit test of the editor fails by habit any more** (2026-12-24; tests only; `patches/pcbjam/0037-is1-tests-say-what-this-editor-says.patch`). 41
+    of PCBJam's tests expected its name, its pages or the order of things before our changes. They say what this editor does now.
+93. **An engine that stopped is the page's to answer** (2026-12-24; for the next build, web part; `host-bridge.ts` `hostStopped`). PCBJam's memory watch
+    left for its airlock page at every abort; within the PDM's page the browser refused that page, and the editor came back without the last edits and
+    without a word. The page is told instead (once; whether memory was refused, the engine's size, a save on its way), loads the last draft and says
+    what is lost. An error of a script no longer loads the editor again. Tests: `host-bridge-stopped.test.ts`, `e2e/ecad-abort.e2e.ts`.
+94. **The drawing stays after Fallback Graphics was on** (2026-12-24; web part; `web/gl-share.ts`, B-064). Preferences › Fallback Graphics closes the
+    drawing area, switching back makes a new one. The rectangle and the font's texture that KiCad makes once (74) were gone with the closed one,
+    and nobody had asked for a copy: the drawing was black. Now what a drawing area made and never deleted is read when it is closed: only
+    small buffers and textures that were given a picture, never the drawing's own. Tests: `gl-share.test.ts`, `e2e/ecad-fallback-graphics.e2e.ts`.
+95. **KiCad's message on opening is in front at once** (2026-12-24; web part; `patches/pcbjam/0038-is1-message-on-opening-in-front.patch`, B-137). A board of
+    an old KiCad stops its opening on a message. The page went on, asked the engine for room for docked panels and waited 10 s for an answer that
+    can't come while KiCad waits for the user, with the loading cover over the message. Now the cover steps aside while a dialog of KiCad's is up,
+    in every window (a read-only one did so for its lock already). Tests: `open-flow.test.ts` in the patch, `e2e/ecad-old-board-message.e2e.ts`.
+96. **A window in front lies in front whole** (2026-12-24; web part; `web/gl-follow.ts`, B-065). wx.js gives every drawing area but the first the highest
+    layer number a browser has, and no window can be raised above that: a newer window's drawing (3D viewer) showed through an older one in front of
+    it (Footprint Editor). Now the windows get small numbers in their order, and each drawing area the one right above its own window's, below the
+    next window; the main window's lie below all. Which window an area is in, wx's registry says; as long as it can't be told for
+    one that is shown, no number is changed: a message with a small one would lie behind that drawing.
+    Tests: `gl-follow.test.ts` (windows raised in turn, a dialog and a dropdown above), `e2e/ecad-windows-raised.e2e.ts`.
+97. **A user's own editor settings are there again** (2026-12-24; web part and iS1 PDM Web's server; `web/user-settings.ts`,
+    `patches/pcbjam/0039-is1-own-settings-stay.patch`, `server/src/ecadUserSettings.ts`, B-116). KiCad's settings files were only in the page's memory.
+    Now a named list of settings (`KEEP`: panels, colours, grid, display, editing, mouse; not the window's place, last files or searches) is kept by
+    iS1 PDM for each user, put into the files before KiCad starts, and what KiCad writes is sent, only what changed. Nothing stays in the browser.
+    An editor still open after somebody else signed in saves nothing for them (409); a refused save goes with the next change. No answer in 4 s: KiCad's defaults, and that window saves nothing. A
+    broken file is dropped with a line in the log; after two starts that stopped on the way the next one goes without the settings.
+    KiCad writes these files with OK in Preferences. What is only switched at a toolbar (a panel shown or hidden) is written with it, not before:
+    KiCad does that when its window is closed, which never happens in a browser. For the next engine build: an entry that writes them.
+    Two windows: each sends what changed in it, the last one stands. Tests: `is1-user-settings.test.ts` in the patch,
+    `server/test/ecadUserSettings.test.ts`, `e2e/ecad-own-settings.e2e.ts`.
+98. **While a file's opening waits on KiCad's message, only the message is used** (2026-12-24; web part; `web/load-message.ts`, B-066). A message box holds
+    KiCad on a desktop; in the browser the rest of the editor went on, on a file read by half: with a schematic whose sheet is missing, Place Symbol
+    then ended the engine in older browsers. Presses and keys for the rest of KiCad go nowhere until the message is answered, as long as
+    a window of KiCad's is really shown on the page (one only in KiCad's list holds nothing back); the page's own panels
+    aren't touched. The cause within the engine isn't known. Tests: `load-message.test.ts`, `e2e/ecad-load-message.e2e.ts` (`E2E_CHROME`).

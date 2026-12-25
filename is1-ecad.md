@@ -293,6 +293,15 @@ Add Symbol (the merged footprint index); the library index of the choosers cover
 (the company's are parsed when opened, which is quick for a company library's size). New company
 libraries are made in the vault (a new `.pretty` or `.kicad_symdir` folder), not from the editor;
 project libraries stay as they are (the project's `sym-lib-table` / `fp-lib-table`, Save to PDM).
+**On the Libraries page** of iS1 PDM Web, "Company KiCad library" lists every symbol and footprint
+with who added it and when (its file's first version) and its last change. A part's zip of KiCad
+files dropped there (SnapMagic's "Download Symbol and Footprint", format KiCad) goes in in one step:
+the symbol into a symbol library, the footprint into a footprint library, the 3D model into
+`<Lib>.3dshapes/` next to it, the symbol's Footprint and the footprint's model set to point at them
+(`${IS1_COMPANY_MODELS}/<Lib>.3dshapes/<file>`). A new library (`SnapMagic` by default) needs write
+access to the company folder. The editor's 3D view doesn't resolve `${IS1_COMPANY_MODELS}` yet: the
+model is kept and counted as found by the library check, but the board shows no body for it until the
+editor maps the variable to the vault folder.
 The routes are in iS1 PDM Web's docs/api.md.
 
 **Agent tools.** `ecad_library search_library` searches KiCad's libraries and the company's
@@ -596,6 +605,16 @@ open in its own browser window, so an engineer can tile them: schematic on one m
 another, the DRC list beside it. `web/src/pages/ecadWindows.ts` (coordination, unit tested with fake
 locks and channels), `EcadWindows.tsx` (the windows' parts), `EcadEditor.tsx` (wiring).
 
+- **Open in new window** (for the user: schematic and board side by side): with the board editor
+  shown, the main page's header has a button "Open in new window" (icon and words; the tooltip says
+  what happens). It opens the PCB Editor in its own window (the Board step's window, Route's when
+  Route is the step) and this window goes on with the Schematic Editor; both stay editable, each
+  owning its own file (below). The button is a real link too (right-click › Open link in new window).
+  The words stay longest in the folding row ("New window" from fold 8, the icon alone only on a
+  phone). Pop-ups blocked: the toast says how to allow them (the blocked-window icon in the address bar ›
+  Always allow) and to press the button again; nothing changes in the page. Closing the board's
+  window: the main page shows the board again from the Board step (`newWindowStep`,
+  `popupBlockedText` in ecadWindows.ts).
 - **Opening**: the window icon beside a step (on hover or keyboard focus), the step's right-click menu,
   or a middle / Ctrl / Cmd / Shift click on the step. The icon is a real link,
   `/projects/:id/ecad?path=<KiCad project folder>&step=<step>&window=1`, so the browser's own "Open
@@ -671,12 +690,23 @@ locks and channels), `EcadWindows.tsx` (the windows' parts), `EcadEditor.tsx` (w
   every window's workflow bar and the ERC/DRC windows' lists ("Run DRC" in the DRC window runs it in
   the board's editing window, without a dialog there); clicking a violation in the DRC window zooms the
   board's window to it. Check-ins, exports, kept reports and releases refresh the others too.
-- **Cross-probing**: in the window the user is working in (focused), the editor's selection is read
-  every 0.9 s (`ecad_inspect selection`, only while a window of the other editor is open); new
-  references are selected and zoomed to in the other editor's window (`ecad_view select`, `zoom_to`).
-  Checked with rc13 from the board to the schematic. Limit: the schematic editor's selection as the
-  agent bindings read it did not reflect a selection made by `ecad_view select` in rc13, so
-  schematic → board is verified with the stand-in only.
+- **Cross-probing** (select a part in one editor, the other selects it and brings it into view; both
+  ways): KiCad's own. The engine's SendCommand calls the frame's `kicadCrossProbeSend(tool, cmd,
+  explicit)` with KiCad's cross-probe text (`$SELECT: 0,FR1,…`, `$NET: …`, `$CLEAR`) and runs a
+  received one with `Module.kicadCrossProbeExec(cmd, force)` (KiCad's Kiway selection mail, with its
+  own zoom/centre settings). The page hooks the send in its own frames (same origin, at each
+  editor's "ready"; `ecadProbe.ts`) instead of the editor page's own transport, which would open a raw
+  editor tab: the probe goes to this page's other frame when it is loaded (also hidden: the switch
+  then shows the part already selected), else over the windows' channel (`probe` message) to the
+  window with that editor, else it is kept (newest per editor, 120 s) until that editor is ready.
+  KiCad's explicit Select on PCB / Select on Schematic also brings the other editor up: a switch in
+  the main page, the other window to the front (its name; the opener for the main window; else a
+  note), or, from a step's window with nobody having that editor, that step's window opened. A send
+  from an editor within 400 ms of a probe run in it is taken as KiCad's echo. An engine without
+  those two functions keeps the earlier way: in the focused window the editor's selection is read
+  every 0.9 s (`ecad_inspect selection`, only while a window of the other editor is open) and
+  selected and zoomed to in the other window (`ecad_view select`, `zoom_to`); that polling is off for
+  an editor with native cross-probing.
 - **Update PCB from Schematic** with the schematic in another window: the board's wasm has the
   schematic it loaded with (PCBJam's sibling restage needs its collaboration server, which iS1 PDM
   doesn't run). When the schematic window saves, the board window says so and offers to load the new
@@ -928,6 +958,65 @@ now).
 - Saved in the project file: `board.design_settings.is1_signal_chains` (name, nets, parts,
   time_domain, min, max in mm or ps, group, group_tolerance). KiCad 10 keeps and ignores it.
 
+## MCAD co-design (proposals from iS1 MCAD)
+
+The specification is `docs/ecad-mcad-codesign.md` in is1-mcad (branch `ecad-codesign`). The
+mechanical engineer works on the same board in iS1 MCAD: moves a connector to the enclosure's
+opening, changes the outline, adds or moves mounting holes, draws keep-out and height-limit
+areas. iS1 MCAD sends these as a proposal, an IDX file (ProSTEP iViP ECAD/MCAD collaboration)
+next to the board in the vault: `<board>.mcad-proposal.idx`. Proposals from other MCAD tools
+that write IDX work the same way.
+
+**In the browser, end to end (iS1 MCAD inside iS1 PDM, `web/src/pages/McadCodesign.tsx`).** The
+mechanical engineer opens the enclosure with Edit in browser and clicks **Link board…** in the
+editor's bar: the project's KiCad boards in reach (the design's folder, below it, or below the
+folder above it: `SUT PCB › ECAD › ECAD Project` for a design in `SUT PCB › MCAD`) are listed, no
+file dialog. The page hands the board to iS1 MCAD, links it (Insert PCB), starts co-design and
+opens iS1 MCAD's Board Co-design window. While the enclosure is open the page looks at the vault
+every 8 s: a newly saved board ("Board changed": take or turn down each change in Board
+Co-design) and the ECAD side's answer go to iS1 MCAD at once, each with a notice under the bar.
+Send proposal in Board Co-design stores `<board>.mcad-proposal.idx` next to the board in the
+vault (a notice says which version). The board page in iS1 ECAD Editor notices a proposal newer
+than the last answer within 15 s ("MCAD proposal … Review in MCAD co-design…").
+
+**Help text (what the engineer reads).** Open the board, then ⋯ › MCAD co-design…. The dialog
+lists the proposal's changes, each checked against the board as it is now:
+
+- *Ready*: the change can be made.
+- *Already on the board*: nothing to do; accepting it only tells iS1 MCAD.
+- *Changed here since*: the item was moved in the editor after the proposal was made; accepting
+  puts it where iS1 MCAD wants it.
+- *Not on the board* / *Can't be applied*: the item is gone, or the change is of a kind this
+  editor doesn't take yet; it is answered as rejected.
+
+Tick the changes to accept, write a note for those you reject (iS1 MCAD shows it), and click
+Apply and answer. The accepted changes are made in the open board as one edit: Ctrl+Z takes
+them back, Save to PDM keeps them. The answer is stored next to the board as
+`<board>.ecad-response.idx`, where iS1 MCAD reads it; when the saved board reaches iS1 MCAD, the
+changes it proposed show there as made. Upload proposal… adds a proposal file from your
+computer; Export IDX baseline downloads the board (outline, components, mounting holes, areas)
+for MCAD tools that start from one, and keeps a copy next to the board.
+
+What a change does in the `.kicad_pcb`: a moved or rotated footprint (pads and texts turn with
+it); a new outline replaces the `Edge.Cuts` graphics outside footprints; a new mounting hole is
+a `MountingHole:MountingHole_<d>mm` footprint (non-plated pad, next free `H<n>`, excluded from
+BOM and position files); keep-outs are rule areas (component keep-out: no footprints; copper
+keep-out: no tracks, vias or copper pour; a height limit is a rule area named `iS1 MCAD height
+limit <h> mm`, since KiCad has no height rule).
+
+**How it is built.** `web/src/pages/codesign/` reads and writes the board (`sexpr.ts`,
+`model.ts`, `edit.ts`: the same s-expression applier as iS1 MCAD's `crates/io/src/codesign`, so
+both give byte-identical files), reads and writes IDX (`idx.ts`) and checks a proposal against
+the board (`review.ts`); `EcadCodesign.tsx` is the dialog. Applying asks the board editor to
+switch to the board and save, reads the board file from the editor's backend, plans whole-item
+upserts and removals and runs them through `ecad_board` › `edit_items` (`ecadOps.ts`
+`ECAD_OPS.editItems`): no engine patch. `server/src/ecadCodesign.ts` only lists, reads and
+stores the KiCad project's `.idx` files (GET/POST `/api/v1/projects/:id/ecad/codesign[/file]`,
+upload as a new vault version); the enclosure's editor page stores iS1 MCAD's proposals through
+the same POST. Tests: `web/src/pages/codesign/codesign.test.ts` (fixtures written by iS1 MCAD's
+tests), `web/src/pages/mcadCodesign.test.ts` (paths between the vault and iS1 MCAD, what is
+handed over, where a proposal goes, the ECAD notice), `server/test/ecadCodesign.test.ts`.
+
 ## The agent's engine operations
 
 The tools that need KiCad's engine (its checkers, connectivity, exchange, plotters) are our
@@ -1004,8 +1093,8 @@ its list). E = needs the engine patch (wasm step); W = web code only:
 
 | Tool | Effect | | |
 |---|---|---|---|
-| `ecad_drc` | read | E | DRC with schematic parity; summary {errors, warnings, excluded, pass} + kicad-cli JSON |
-| `ecad_erc` | read | E | ERC of every sheet; summary + kicad-cli JSON |
+| `ecad_drc` | read | E | DRC with schematic parity; summary {errors, warnings, excluded, pass} + kicad-cli JSON (capped at 24,000 characters for the agent; the PDM page's Verify passes `full: true`, not in the schema, for the whole report: `check-report-fit.ts`, cut only past 8 M characters, then `trimmed: {kept, total}`) |
+| `ecad_erc` | read | E | ERC of every sheet; summary + kicad-cli JSON (`full: true` as `ecad_drc`) |
 | `ecad_board_stats` | read | E | Board Statistics |
 | `ecad_net_lengths` | read | E | lengths per net and layer, diff pairs and skew |
 | `ecad_schematic_sheets`, `ecad_sheet_items`, `ecad_schematic_symbols`, `ecad_schematic_nets` | read | E | the whole hierarchy and its connectivity |

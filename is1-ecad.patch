@@ -9346,10 +9346,10 @@ index 0000000..a9f0c49
 +}
 diff --git a/web/standalone/src/lib/agent-engine-tools.ts b/web/standalone/src/lib/agent-engine-tools.ts
 new file mode 100644
-index 0000000..dec83a1
+index 0000000..7f5a2ef
 --- /dev/null
 +++ b/web/standalone/src/lib/agent-engine-tools.ts
-@@ -0,0 +1,1089 @@
+@@ -0,0 +1,1093 @@
 +// iS1 ECAD Editor: the agent tools that need KiCad's engine itself (DRC, ERC, connectivity,
 +// other sheets, flipping, footprint exchange, annotation, zone fills, board setup, library adds,
 +// outputs, simulation). Copied to web/standalone/src/lib/agent-engine-tools.ts by
@@ -9380,6 +9380,7 @@ index 0000000..dec83a1
 +import { memfsProjectDir } from "@/wasm/constants";
 +import { indexedItemNames } from "@/wasm/libs/is1-lazy-libs";
 +import { highSpeedTools } from "./agent-high-speed-tools";
++import { fitCheckReport } from "./check-report-fit";
 +
 +type Args = Record<string, unknown>;
 +type Json = Record<string, unknown>;
@@ -9944,7 +9945,10 @@ index 0000000..dec83a1
 +  return r;
 +}
 +
-+const check = (kind: string, r: Json, extra: Json, hint: string) => ({ report: report(kind, r, r.summary), ...extra, ...(r.report ? { details: capped(r.report, hint) } : {}) });
++/** An ERC / DRC answer. KiCad's report capped for the agent's context; `full` (iS1 PDM Web's Verify
++ *  dialog, never in the schema the model sees): the whole report, cut only past PAGE_RESULT_CHARS
++ *  (check-report-fit.ts). */
++const check = (kind: string, r: Json, extra: Json, hint: string, full?: boolean) => ({ report: report(kind, r, r.summary), ...extra, ...(r.report ? { details: full ? fitCheckReport(r.report) : capped(r.report, hint) } : {}) });
 +
 +/** The kinds of Import non-KiCad project (ecad_import_project). */
 +const IMPORT_KINDS = ["altium", "eagle", "cadstar", "easyeda", "easyedapro"] as const;
@@ -9959,17 +9963,17 @@ index 0000000..dec83a1
 +    run: async (a) => {
 +      need("pcbnew", "DRC");
 +      const r = await runDrc(bool(a.parity) ?? true, bool(a.all_track_errors));
-+      return check("drc", r, { counts: r.counts, parity_checked: r.parity_checked, ...(r.parity_problem ? { parity_problem: r.parity_problem } : {}) }, "fixing the first violations and running again");
++      return check("drc", r, { counts: r.counts, parity_checked: r.parity_checked, ...(r.parity_problem ? { parity_problem: r.parity_problem } : {}) }, "fixing the first violations and running again", a.full === true);
 +    },
 +  },
 +  {
 +    name: "ecad_erc", effect: "read",
 +    description: "Run KiCad's Electrical Rules Checker on the whole schematic (every sheet, unsaved changes included), as Inspect > ERC: annotation check, pin conflicts, unconnected pins, labels, power. Markers appear on the sheets. Returns summary {errors, warnings, excluded, pass} and KiCad's JSON report by sheet (violations: type, severity, description, items with uuid, description, position in mm).",
 +    input_schema: obj({}),
-+    run: async () => {
++    run: async (a) => {
 +      need("eeschema", "ERC");
 +      const r = await runErc();
-+      return check("erc", r, { violations: r.violations, unannotated_symbols: r.unannotated_symbols }, "fixing the first violations and running again");
++      return check("erc", r, { violations: r.violations, unannotated_symbols: r.unannotated_symbols }, "fixing the first violations and running again", a.full === true);
 +    },
 +  },
 +  {
@@ -13252,6 +13256,47 @@ index 0032dff..6499485 100644
        // Last in <head>: after the editor's own CSS, which Vite has injected by now.
        .replace("</head>", `  <link rel="stylesheet" href="${base}/app.css" />\n  </head>`)
    );
+diff --git a/web/standalone/src/lib/check-report-fit.ts b/web/standalone/src/lib/check-report-fit.ts
+new file mode 100644
+index 0000000..b5a812d
+--- /dev/null
++++ b/web/standalone/src/lib/check-report-fit.ts
+@@ -0,0 +1,35 @@
++// The page's own ERC / DRC call ({full: true}, iS1 PDM Web's Verify dialog): KiCad's whole report,
++// not the agent's 24,000-character answer. Only a report past `max` characters (tens of thousands of
++// violations) has its lists cut, from the end, proportionally, with `trimmed: {kept, total, note}`
++// beside them; the counts (summary, counts) are never cut. Pure; check-report-fit.test.ts.
++
++type Json = Record<string, unknown>;
++const isObj = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.isArray(v);
++
++/** Characters a page answer may carry (postMessage has no limit of its own; this keeps the page responsive). */
++export const PAGE_RESULT_CHARS = 8_000_000;
++
++/** KiCad's DRC / ERC report within `max` characters of JSON (as it is when it fits). */
++export function fitCheckReport(report: unknown, max = PAGE_RESULT_CHARS): unknown {
++  if (!isObj(report)) return report;
++  let text = JSON.stringify(report);
++  if (text.length <= max) return report;
++  const out: Json = { ...report };
++  const lists: { holder: Json; key: string }[] = [];
++  for (const k of ["violations", "unconnected_items", "schematic_parity"]) if (Array.isArray(out[k])) lists.push({ holder: out, key: k });
++  if (Array.isArray(out.sheets)) {
++    out.sheets = (out.sheets as unknown[]).map((s) => (isObj(s) ? { ...s } : s));
++    for (const s of out.sheets as unknown[]) if (isObj(s) && Array.isArray(s.violations)) lists.push({ holder: s, key: "violations" });
++  }
++  if (!lists.length) return { truncated: true, note: `result too large (${text.length} characters)`, preview: text.slice(0, 2000) };
++  const total = lists.reduce((n, l) => n + (l.holder[l.key] as unknown[]).length, 0);
++  for (const l of lists) l.holder[l.key] = [...(l.holder[l.key] as unknown[])];
++  for (let round = 0; round < 40 && text.length > max; round++) {
++    const ratio = Math.max(0.5, Math.min(0.95, max / text.length));
++    for (const l of lists) (l.holder[l.key] as unknown[]).length = Math.floor((l.holder[l.key] as unknown[]).length * ratio);
++    const kept = lists.reduce((n, l) => n + (l.holder[l.key] as unknown[]).length, 0);
++    out.trimmed = { kept, total, note: `the first ${kept} of ${total} violations; the counts are the whole` };
++    text = JSON.stringify(out);
++  }
++  return out;
++}
 diff --git a/web/standalone/src/lib/config.ts b/web/standalone/src/lib/config.ts
 index 4d92aee..530d6e2 100644
 --- a/web/standalone/src/lib/config.ts
@@ -34401,7 +34446,7 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..dd71768e
+index 00000000..4c6a3574
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,27 @@
@@ -34415,12 +34460,12 @@ index 00000000..dd71768e
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.33"
++#define IS1_ECAD_VERSION "0.4.5-is1.34"
 +#define IS1_ECAD_VENDOR "Solution.ONE GmbH"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// The source code: this version's tag in iS1 ECAD Editor's public repository
 +// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
-+#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.33"
++#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.34"
 +#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
 +// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
 +// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens

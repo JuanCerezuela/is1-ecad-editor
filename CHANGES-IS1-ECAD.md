@@ -504,3 +504,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     and `is1_copper_foil` (KiCad ignores them). Checked against published values
     (`engine-tests/copper_roughness_test.cpp`). `common/transline_calculations/copper_roughness.{h,cpp}`
     (new, GPL v3 or later, Solution.ONE GmbH), `patches/kicad/0018-is1-copper-roughness.patch`.
+61. **The whole ERC/DRC report for the Verify dialog** (2026-12-21; 0.4.5-is1.34). ecad_drc and
+    ecad_erc called by iS1 PDM Web's Verify dialog with `full: true` (not in the schema the agent
+    sees) return KiCad's whole report, cut only past 8 M characters and then marked trimmed
+    (`check-report-fit.ts`, new); the agent's answers stay capped for its context.

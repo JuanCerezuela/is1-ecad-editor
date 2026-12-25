@@ -28,6 +28,7 @@ import { hostSaved, hostSaveFailed } from "./host-bridge";
 import { memfsProjectDir } from "@/wasm/constants";
 import { indexedItemNames } from "@/wasm/libs/is1-lazy-libs";
 import { highSpeedTools } from "./agent-high-speed-tools";
+import { fitCheckReport } from "./check-report-fit";
 
 type Args = Record<string, unknown>;
 type Json = Record<string, unknown>;
@@ -592,7 +593,10 @@ export async function runErc(): Promise<Json> {
   return r;
 }
 
-const check = (kind: string, r: Json, extra: Json, hint: string) => ({ report: report(kind, r, r.summary), ...extra, ...(r.report ? { details: capped(r.report, hint) } : {}) });
+/** An ERC / DRC answer. KiCad's report capped for the agent's context; `full` (iS1 PDM Web's Verify
+ *  dialog, never in the schema the model sees): the whole report, cut only past PAGE_RESULT_CHARS
+ *  (check-report-fit.ts). */
+const check = (kind: string, r: Json, extra: Json, hint: string, full?: boolean) => ({ report: report(kind, r, r.summary), ...extra, ...(r.report ? { details: full ? fitCheckReport(r.report) : capped(r.report, hint) } : {}) });
 
 /** The kinds of Import non-KiCad project (ecad_import_project). */
 const IMPORT_KINDS = ["altium", "eagle", "cadstar", "easyeda", "easyedapro"] as const;
@@ -607,17 +611,17 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     run: async (a) => {
       need("pcbnew", "DRC");
       const r = await runDrc(bool(a.parity) ?? true, bool(a.all_track_errors));
-      return check("drc", r, { counts: r.counts, parity_checked: r.parity_checked, ...(r.parity_problem ? { parity_problem: r.parity_problem } : {}) }, "fixing the first violations and running again");
+      return check("drc", r, { counts: r.counts, parity_checked: r.parity_checked, ...(r.parity_problem ? { parity_problem: r.parity_problem } : {}) }, "fixing the first violations and running again", a.full === true);
     },
   },
   {
     name: "ecad_erc", effect: "read",
     description: "Run KiCad's Electrical Rules Checker on the whole schematic (every sheet, unsaved changes included), as Inspect > ERC: annotation check, pin conflicts, unconnected pins, labels, power. Markers appear on the sheets. Returns summary {errors, warnings, excluded, pass} and KiCad's JSON report by sheet (violations: type, severity, description, items with uuid, description, position in mm).",
     input_schema: obj({}),
-    run: async () => {
+    run: async (a) => {
       need("eeschema", "ERC");
       const r = await runErc();
-      return check("erc", r, { violations: r.violations, unannotated_symbols: r.unannotated_symbols }, "fixing the first violations and running again");
+      return check("erc", r, { violations: r.violations, unannotated_symbols: r.unannotated_symbols }, "fixing the first violations and running again", a.full === true);
     },
   },
   {

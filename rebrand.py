@@ -102,6 +102,7 @@ if need(f'{SA}/src/main.tsx'):
     # The tools on KiCad's engine (DRC, ERC, nets, outputs, ...: patches/pcbjam/), merged by agent-tools.ts.
     write(f'{SA}/src/lib/agent-engine-tools.ts', ours('agent-engine-tools.ts'), 'agent tools on the engine (new)')
     write(f'{SA}/src/lib/agent-high-speed-tools.ts', ours('agent-high-speed-tools.ts'), 'agent tools of high-speed design: impedance profiles, signal chains (new)')
+    write(f'{SA}/src/lib/check-report-fit.ts', ours('check-report-fit.ts'), "the page's whole ERC/DRC report, cut only past millions of characters (new)")
     # The report tools' computations (net, component, DRC/ERC summaries, the schematic from its files): plain functions.
     write(f'{SA}/src/lib/agent-reports.ts', ours('agent-reports.ts'), 'agent report computations (new)')
     write(f'{SA}/src/lib/agent-read-doc.ts', ours('agent-read-doc.ts'), 'which document the agent reads: the file in a read-only view (new)')

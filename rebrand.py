@@ -118,6 +118,10 @@ if need(f'{SA}/src/main.tsx'):
     write(f'{SA}/src/wasm/collab/is1-late-document.ts', ours('late-document.ts'), 'when a board gets its shared document, and which window makes it (new)')
     write(f'{SA}/src/wasm/collab/is1-late-board.ts', ours('late-board.ts'), "the document from KiCad's own state, in slices (new)")
     write(f'{SA}/src/wasm/collab/is1-late-start.ts', ours('late-start.ts'), 'a board opened without its document, or with that of another window (new)')
+    # The document of a large board goes when no other window is there and KiCad has all of it (patches/pcbjam/0058 has the calls).
+    write(f'{SA}/src/wasm/collab/is1-window-stand.ts', ours('window-stand.ts'), 'which windows of the browser are at a board, by a lock of each (new)')
+    write(f'{SA}/src/wasm/collab/is1-late-page.ts', ours('late-page.ts'), "what the page lets go of with a board's document (new)")
+    write(f'{SA}/src/wasm/collab/is1-late-release.ts', ours('late-release.ts'), "a large board's shared document goes again, never with something KiCad doesn't have (new)")
     # One edit costs what it changes, not what the board has (patches/pcbjam/0023 has the calls).
     write(f'{SA}/src/wasm/collab/is1-kept-children.ts', ours('kept-children.ts'), 'who is inside whom in a shared document, kept from edit to edit (new)')
     # The library editors' files (.kicad_sym, .kicad_mod, lib tables, .kicad_dru) go through the save hook too.
@@ -213,6 +217,7 @@ sub(f'{SA}/src/main.tsx', '\ninitAnalytics();\n', '\ninitAnalytics();\ninitHostB
 # glue scripts likewise; "The server is busy, retrying…", then "Couldn't load" with Try again.
 PDM_WEB = os.path.join(HERE, '..', '..', 'web')
 def pdm_web(name): return open(os.path.join(PDM_WEB, name), encoding='utf-8').read()
+write(f'{SA}/src/lib/is1-update-lines.ts', pdm_web('src/agentPlain/updateLines.ts'), "what Update PCB changes, sorted for the question about it, as in the PDM's panel (new)")
 write(f'{SA}/src/lib/is1-fetch-retry.ts', pdm_web('src/fetchRetry.ts'), 'requests retried while the server is busy (new)')
 write(f'{SA}/src/lib/is1-fetch-retry-install.ts',
       '// iS1: fetch retried while the server is busy (is1-fetch-retry.ts), before any other module runs.\n'
@@ -248,6 +253,8 @@ write(f'{SA}/src/lib/is1-menu-fixes.ts', ours('menu-fixes.ts'), 'KiCad menu entr
 # The user's own settings, there again after every load (web/user-settings.ts, CHANGES-IS1-ECAD.md 97); used through patches/pcbjam/0039.
 write(f'{SA}/src/lib/is1-user-settings.ts', ours('user-settings.ts'), "the user's own editor settings, kept by iS1 PDM (new)")
 # A window's drawing area moves with the window (web/gl-follow.ts, CHANGES-IS1-ECAD.md 73).
+write(f'{SA}/src/lib/is1-drc-boards.ts', ours('drc-boards.ts'), 'signal chains to another board are checked on the page, or said (new)')
+write(f'{SA}/src/lib/is1-easyeda-source.ts', ours('easyeda-source.ts'), 'an EasyEDA schematic that KiCad cannot read is not taken for none (new)')
 write(f'{SA}/src/lib/is1-gl-follow.ts', ours('gl-follow.ts'), "a moved window's drawing area moves with it (new)")
 # Every drawing area is painted, not only the first one (web/gl-share.ts, 74); before KiCad makes its first.
 write(f'{SA}/src/lib/is1-gl-share.ts', ours('gl-share.ts'), "what KiCad's drawing areas share by mistake, copied for each (new)")
@@ -268,6 +275,12 @@ sub(f'{SA}/src/wasm/boot.ts', '    ENV: {\n      ...(traceMask ? { KICAD_TRACE: 
 sub(f'{SA}/src/wasm/boot.ts', '          await icons.beforeStart(() => onStatus("Loading toolbar icons…"));\n',
     '          await icons.beforeStart(() => onStatus("Loading toolbar icons…"));\n          await is1LanguageReady();\n',
     'the start waits (a few seconds at most) for the UI language\'s catalog')
+# The "new" interface beside KiCad's own (web/new-look.ts, 116): its settings (written by user-settings.ts) before KiCad starts, its bars after.
+write(f'{SA}/src/lib/is1-new-look.ts', ours('new-look.ts'), 'the new interface, on with ?look=new (new)')
+write(f'{SA}/src/lib/is1-new-look-tools.ts', ours('new-look-tools.ts'), "the new interface's tools (new)")
+write(f'{SA}/src/lib/is1-key-set.ts', ours('key-set.ts'), 'the second key set, on with ?keys=second (new)')
+write(f'{SA}/src/lib/is1-new-look-more.ts', ours('new-look-more.ts'), "the new interface's menu of KiCad's side buttons (new)")
+sub(f'{SA}/src/lib/fork-offer.ts', '  engineLocked = locked;\n}\n', '  engineLocked = locked;\n}\n/** iS1: for the tool bar of the new interface (is1-new-look.ts). */\nexport const isEngineLocked = (): boolean => engineLocked;\n', 'the new interface: whether this window is locked')
 # The PCB Calculator's File › Close / Quit (CHANGES-IS1-ECAD.md 37): its tab closes itself. Going
 # to the address that closes it (the server's is1-close.js) made a second history entry first, and a
 # browser closes a tab opened with noopener only while it has one: the tab was left on the PDM's
@@ -291,9 +304,9 @@ sub(f'{SA}/src/components/wasm-tool/quit-hook.ts', '''    setTimeout(() => {
       win.location.assign(opts.exitUrl);
     }, 0);
 ''', "the calculator's Close closes its tab")
-sub(f'{SA}/src/main.tsx', '\ninitHostBridge();\n', '\ninitHostBridge();\ninitLoadMessage();\ninitMenuFixes();\ninitGlShare();\ninitGlFollow();\n', 'menu fixes and the drawing areas that move with their windows started')
+sub(f'{SA}/src/main.tsx', '\ninitHostBridge();\n', '\ninitHostBridge();\ninitLoadMessage();\ninitMenuFixes();\ninitGlShare();\ninitGlFollow();\ninitNewLook({ locked: isEngineLocked, modal: anyModalDialogOpen, calling: callRunning, usable: editorUsable, onSelection: subscribeLocalSelection, news: lookNews });\n', 'menu fixes and the drawing areas that move with their windows started')
 sub(f'{SA}/src/main.tsx', 'import { initHostBridge } from "./lib/host-bridge";\n',
-    'import { initHostBridge } from "./lib/host-bridge";\nimport { initLoadMessage } from "./lib/is1-load-message";\nimport { initMenuFixes } from "./lib/is1-menu-fixes";\nimport { initGlFollow } from "./lib/is1-gl-follow";\nimport { initGlShare } from "./lib/is1-gl-share";\n', 'menu fixes and drawing areas import')
+    'import { initHostBridge } from "./lib/host-bridge";\nimport { initLoadMessage } from "./lib/is1-load-message";\nimport { initMenuFixes } from "./lib/is1-menu-fixes";\nimport { initGlFollow } from "./lib/is1-gl-follow";\nimport { initGlShare } from "./lib/is1-gl-share";\nimport { initNewLook } from "./lib/is1-new-look";\nimport { isEngineLocked } from "./lib/fork-offer";\nimport { callRunning, editorUsable, lookNews } from "./lib/host-bridge";\nimport { anyModalDialogOpen } from "./overlay/editor-events";\nimport { subscribeLocalSelection } from "./wasm/collab/local-selection";\n', 'menu fixes and drawing areas import')
 sub(f'{SA}/src/pages/ToolPage.tsx', """      <div className="container py-10 text-destructive">
         {(error as Error)?.message ?? "project not found"}
       </div>""", """      <div
@@ -419,6 +432,8 @@ write(f'{SA}/src/lib/is1-engine-settled.ts', ours('engine-settled.ts'), '"settle
 # (then the next Ctrl+S / "Save again" works, against the same base), or blocked as before when
 # someone else's version is there.
 write(f'{SA}/src/lib/is1-save-retry.ts', ours('save-retry.ts'), 'a save without a clear answer settled by what the server has (new)')
+write(f'{SA}/src/wasm/collab/is1-stored-comments.ts', ours('stored-comments.ts'), 'comments kept in iS1 PDM, each action until the server has it (new)')
+write(f'{SA}/src/wasm/collab/is1-stored-comments-bind.ts', ours('stored-comments-bind.ts'), "those comments in the editor's page (new)")
 write(f'{SA}/src/lib/is1-rules.ts', ours('rules-merge.ts'), 'two changes of the design rules put together, rule by rule (new)')
 # The project's settings and rules reach the server too, not only the other windows (patches/pcbjam/0017 has the calls).
 write(f'{SA}/src/lib/is1-settings-save.ts', ours('settings-save.ts'), "the project's settings and rules saved to the server, two changes put together (new)")

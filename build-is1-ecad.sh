@@ -89,7 +89,7 @@
 # archives from, ":"-separated; earlier releases of the same PCBJam commit next to ECAD_OUT_ROOT and
 # the pool $BUILD_DIR/cache/dep-sources are always looked at). For tests of the cheap steps only: ECAD_SRC=<a PCBJam tree> with
 # ECAD_ALLOW_MISSING_SUBMODULES=1.
-# Needs git, docker (compose v2), python3, tar, gzip, curl, xgettext and msgfmt (gettext); brotli if there is one.
+# Needs git, docker (compose v2), python3, tar, gzip, curl, xgettext and msgfmt (gettext), node; brotli if there is one.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -99,7 +99,7 @@ PCBJAM_REPO=https://github.com/JuanCerezuela/pcbjam.git
 PCBJAM_COMMIT=ad61129194b6ab81250d13692797ca4657729373   # v0.4.5, 2026-12-10: its kicad is 10.0.7 + 168 PCBJam
 #   commits; patches/kicad/0000-kicad-10.0.9.patch moves it to KiCad 10.0.9 (below)
 PCBJAM_VERSION=0.4.5
-IS1_REVISION=42                                            # ours: bump with every change of the rebrand
+IS1_REVISION=43                                            # ours: bump with every change of the rebrand
 #   (28: ecad-menu-fixes alone, web-only; 29: production 2026-12-18 (rc4: file choosers no longer freeze); 30: with KiCad 10.0.9 engine and libraries, desktop menus, symbol relink; 31: the agent gets no file contents, error reports say less, the engine-settled signal; 32: the maker is Solution.ONE GmbH; 33: high-speed design: impedance profiles, signal chains through connectors, copper roughness, agent tools; 34: the whole ERC/DRC report for the Verify dialog; 35: the company library's 3D models in the 3D view and STEP export, web-only)
 # The submodule commits PCBJam's commit pins (its gitlinks): checked, never followed elsewhere.
 SUBMODULES=(
@@ -283,6 +283,7 @@ fi
 # -------------------------------------------------------------------------- rebrand
 if want rebrand; then
   say "rebrand"
+  python3 -I "$HERE/scripts/is1-ecad/check-parts.py" "$HERE/scripts/is1-ecad" || die "the engine and the page don't belong together"
   check_pins; check_clean
   python3 -I "$HERE/scripts/is1-ecad/rebrand.py" "$SRC" ${ECAD_ALLOW_MISSING_SUBMODULES:+--allow-missing} | tee "$BUILD_DIR/rebrand-$PCBJAM_COMMIT.log"
   # Our source changes to PCBJam, KiCad and wxWidgets (the agent's engine operations, the light
@@ -707,7 +708,11 @@ EOF
   # Precompressed copies the server may send (never of the archives or images).
   find "$OUT.tmp" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.json' -o -name '*.html' -o -name '*.css' -o -name '*.svg' -o -name '*.md' -o -name '*.txt' -o -name '*.mo' \) \
     -not -name '*.gz' -not -name '*.br' -size +1k -print0 |
-    xargs -0 -P 4 -I{} sh -c 'gzip -k -f -6 "{}"; if command -v brotli >/dev/null; then brotli -k -f -q 9 "{}"; fi'
+    HERE=$HERE xargs -0 -P 12 -I{} sh -ec 'gzip -k -f -6 "{}" & g=$!
+      if command -v brotli >/dev/null; then brotli -k -f -q 9 "{}"; else node "$HERE/scripts/brotli.mjs" 9 "{}"; fi
+      wait $g'
+  # A copy that is missing or wrong stops the build: the server would send the larger file and say nothing.
+  node "$HERE/scripts/check-packed.mjs" "$OUT.tmp" css mo
   rm -rf "$OUT" && mv "$OUT.tmp" "$OUT"
   echo "iS1 ECAD Editor $VERSION (PCBJam $PCBJAM_COMMIT): $OUT ($(du -sh "$OUT" | cut -f1))"
 fi

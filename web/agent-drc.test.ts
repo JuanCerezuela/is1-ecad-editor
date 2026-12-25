@@ -41,13 +41,15 @@ test("a change during a check is refused at once, but a lost check doesn't block
 });
 
 /** An engine with the check in the background: each look gives the next of `says`; the last one stays. */
-function engine(says: Record<string, unknown>[], o: { receipts?: Record<string, unknown>[]; cancelTakes?: number; dialog?: () => boolean } = {}) {
+function engine(says: Record<string, unknown>[], o: { receipts?: Record<string, unknown>[]; cancelTakes?: number; dialog?: () => boolean; here?: boolean } = {}) {
   let clock = 1000;
   let changed = 0;
   let cancelled = -1;
   const asked: Record<string, unknown>[] = [];
   const told: CheckEvent[] = [];
   const receipts = o.receipts ?? [];
+  const here: Record<string, unknown>[] = [];
+  let toldAtHere = -1;
   const runs = new BackgroundRuns({
     call: (r) => {
       asked.push(r);
@@ -61,10 +63,11 @@ function engine(says: Record<string, unknown>[], o: { receipts?: Record<string, 
     changedAt: () => changed,
     tell: (e) => told.push(e),
     ...(o.dialog ? { dialog: o.dialog } : {}),
+    ...(o.here ? { here: { declined: "OTHER_BOARDS", call: (r) => (here.push(r), (toldAtHere = told.length), { ok: true, operation: 8 }) }, finish: async (r) => ({ ...r, finished: true }) } : {}),
     now: () => clock,
     sleep: async (ms) => { clock += ms; await new Promise((r) => setImmediate(r)); },
   });
-  return { runs, asked, told, change: (at = clock) => { changed = at; }, clock: () => clock };
+  return { runs, asked, told, here, get toldAtHere() { return toldAtHere; }, change: (at = clock) => { changed = at; }, clock: () => clock };
 }
 const phase = (n: number, percent?: number) => ({ status: "running", run_id: 42, phase: `Phase ${n}`, phase_index: n, phase_count: 9, ...(percent !== undefined ? { percent } : {}), copied_at: 1100 });
 
@@ -169,4 +172,26 @@ test("compared with the schematic only when the answer says so", () => {
   assert.match(no.text, /^NOT compared with the schematic \(Expecting/);
   assert.match(comparison({ parity_checked: false }).text, /^without/);
   assert.equal(comparison({}).compared, false);
+});
+
+test("the worker declines a board whose signal chain goes on to another one: the check runs on the page, said before it begins, and is a result like any", async () => {
+  const e = engine([{ status: "queued" }, { status: "error", code: "FAILED", error: "OTHER_BOARDS: a signal chain" }, { status: "queued" }, { status: "done", outdated: false, summary: { errors: 0 } }], { here: true });
+  const run = e.runs.start({ parity: false });
+  const end = await run.end;
+  assert.deepEqual([end.status, (end as { r: { finished?: boolean } }).r.finished, e.here], ["done", true, [{ op: "drc", parity: false }]]);
+  const said = e.told.findIndex((x) => x.on_page === true);
+  assert.ok(said > 0 && e.toldAtHere === e.told.slice(0, said + 1).length, "told before it is asked for, while the page can still draw");
+  assert.equal(e.told.at(-1)!.state, "ended");
+  assert.ok((end as { from: number }).from > run.started, "it is of the board as it was when the check on the page began");
+});
+test("declined, and cancelled before the page's own check begins: none runs; without a page to do it, it failed; asked once only", async () => {
+  const says = () => [{ status: "error", code: "FAILED", error: "OTHER_BOARDS" }];
+  const e = engine(says(), { here: true });
+  const run = e.runs.start({ parity: false });
+  while (!e.told.some((x) => x.on_page)) await new Promise((r) => setImmediate(r));
+  e.runs.cancel(run.id);
+  assert.deepEqual([(await run.end).status, e.here], ["cancelled", []]);
+  assert.equal((await engine(says()).runs.start({ parity: false }).end).status, "failed");
+  const twice = engine(says(), { here: true });
+  assert.deepEqual([(await twice.runs.start({ parity: false }).end).status, twice.here.length], ["failed", 1]);
 });

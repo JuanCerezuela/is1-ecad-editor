@@ -19,7 +19,7 @@ export function docFingerprints<D extends YDoc>(Y: Snapshots<D>): (doc: D | null
   let known: string | null = null;
   const watched = new WeakSet<object>();
   return (doc) => {
-    if (!doc) return null;
+    if (!doc) return (of = known = null); // (not held once it is gone)
     if (!watched.has(doc)) {
       watched.add(doc);
       doc.on("update", () => { if (of === doc) known = null; });

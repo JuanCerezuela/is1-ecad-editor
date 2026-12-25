@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { agentWords, BYTES_LEFT_OUT, withoutFileBytes } from "./agent-safety.ts";
+import { agentWords, agreedList, agreedOf, BYTES_LEFT_OUT, coveredBy, saidYes, setAgreed, withoutFileBytes } from "./agent-safety.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -52,4 +52,34 @@ test("the editor's tools use them: no base64 to the model, the label quoted as t
   assert.match(tools, /result: withoutFileBytes\(value\) \}/);
   const engine = readFileSync(path.join(here, "agent-engine-tools.ts"), "utf8");
   for (const c of engine.match(/window\.confirm\([^;]*/g) ?? []) assert.ok(!/\$\{(?!num\(|a\.delete_items \? ")/.test(c), `only numbers and our own words in: ${c}`);
+});
+
+test("a yes in the page's panel: for the call as it is, or for exactly the changes shown; nothing else counts", () => {
+  for (const v of [undefined, null, false, "true", 1, {}, [], ["a", 1]]) assert.equal(agreedOf(v), undefined, JSON.stringify(v));
+  assert.equal(coveredBy(agreedOf(true)), true);
+  // Update PCB: the list the user saw, in any order; one more, one less or another one asks again.
+  const list = ["Remove R1", "Rewire U1 pad 3"];
+  assert.equal(coveredBy(agreedOf([...list].reverse()), list), true);
+  for (const other of [[...list, "Remove C7"], ["Remove R1"], ["Remove R1", "Remove R1"], ["Remove R2", "Rewire U1 pad 3"]]) assert.equal(coveredBy(agreedOf(list), other), false, other.join());
+  // A yes without a list never covers one, and a list isn't a yes to another kind of call.
+  assert.equal(coveredBy(true, list), false);
+  assert.equal(coveredBy(list), false);
+  // Thousands of changes: no wait the user would notice.
+  const many = Array.from({ length: 20_000 }, (_, i) => `Remove R${i}`), from = performance.now();
+  assert.equal(coveredBy([...many].reverse(), many), true);
+  assert.ok(performance.now() - from < 1000);
+  setAgreed(true);
+  assert.equal(saidYes(), true);
+  assert.deepEqual(agreedList(), [], "a yes without a list");
+  setAgreed(["a"]);
+  assert.deepEqual(agreedList(), ["a"]);
+  setAgreed(undefined);
+  assert.deepEqual([saidYes(), agreedList()], [false, []]);
+});
+test("the yes comes from the page's message only, holds for one changing call, and ends with it", () => {
+  const tools = readFileSync(path.join(here, "agent-tools.ts"), "utf8"), bridge = readFileSync(path.join(here, "host-bridge.ts"), "utf8");
+  assert.match(bridge, /tools\.callTool\(tool, data\.args, agreedOf\(data\.agreed\), data\.own === true\)/);
+  assert.match(tools, /setAgreed\(tool\.effect === "change" \? agreed : undefined\); return await tool\.run\(a\); \} finally \{ setAgreed\(undefined\);/);
+  // Every box of the editor asks for it first.
+  for (const f of ["agent-tools.ts", "agent-engine-tools.ts"]) for (const l of readFileSync(path.join(here, f), "utf8").split("\n")) if (/window\.confirm\(/.test(l)) assert.match(l, /saidYes\((changes)?\)/, l.slice(0, 120));
 });

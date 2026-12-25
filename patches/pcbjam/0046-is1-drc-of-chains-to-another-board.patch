@@ -1,0 +1,206 @@
+iS1: the rule check of a board whose signal chain goes on to another board
+
+The check's worker has a copy of the open board only. The part of a chain on
+another board counted 0 mm there, and a chain that is too long passed without
+a word. Now the worker declines such a board, and the check runs on the page,
+where the project's boards are, fetched anew first: their saved state counts,
+not the one this window opened with. A chain that can't be measured there
+either is said (lib/is1-drc-boards.ts).
+
+diff --git a/web/standalone/src/wasm/is1-drc-worker.ts b/web/standalone/src/wasm/is1-drc-worker.ts
+--- a/web/standalone/src/wasm/is1-drc-worker.ts
++++ b/web/standalone/src/wasm/is1-drc-worker.ts
+@@ -1,4 +1,10 @@
++import { fetchFileBytes } from "@/lib/api";
++import { currentRoute } from "@/lib/error-reporting";
++import { hostNotice } from "@/lib/host-bridge";
++import { boardsNeeded, type Chain, chainsOfProject, freshBoards, netsOfBoard, notFetched, type OtherBoard, OTHER_BOARDS, ownNets, uncheckedChains, withoutOwnName } from "@/lib/is1-drc-boards";
+ import { warmEditorFiles } from "@/lib/is1-fetch-retry";
++import { memfsProjectDir } from "./constants";
++import { readStagedFile } from "./kicad-runner";
+ import { occWorkerBlobParts } from "./occ-service";
+ import { resolveWasmBase } from "./wasm-assets";
+ 
+@@ -24,6 +30,39 @@
+ 
+ const outOfMemory = (text: string) => /memory|allocation|OOM/i.test(text);
+ 
++/** The open board's folder in the project, and its own file name. */
++function whereIs(): { slug: string | undefined; own: string; dir: string } {
++  const { project, file } = currentRoute();
++  const own = (file ?? "").split("/").pop() ?? "";
++  return { slug: project, own, dir: (file ?? "").slice(0, (file ?? "").length - own.length) };
++}
++const memfs = () => (window as unknown as { FS?: { writeFile(p: string, b: Uint8Array): void; unlink(p: string): void; utime(p: string, a: number, m: number): void; stat(p: string): { mtime: Date } } }).FS;
++
++/** The other boards of `chains`, as they are saved now: into this window's copy of the project, for a check on the page. */
++export async function fetchOtherBoards(chains: Chain[]): Promise<void> {
++  const { slug, own, dir } = whereIs(), FS = memfs();
++  if (!slug || !FS) return;
++  const path = (file: string) => `${memfsProjectDir(slug)}/${dir}${file}`;
++  await freshBoards(boardsNeeded(chains, own), {
++    fetch: (file) => fetchFileBytes(slug, `${dir}${file}`, undefined, { adoptAsBase: false }),
++    has: (file) => readStagedFile(window as unknown as ToolWindow, slug, `${dir}${file}`),
++    write: (file, bytes) => {
++      let was = 0;
++      try { was = FS.stat(path(file)).mtime.getTime(); } catch { /* a new one */ }
++      FS.writeFile(path(file), bytes);
++      // The engine tells a new file by its size and its time in whole seconds (signal_chains.cpp projectBoard).
++      if (Math.floor(Date.now() / 1000) <= Math.floor(was / 1000)) FS.utime(path(file), was + 1000, was + 1000);
++    },
++    remove: (file) => { try { FS.unlink(path(file)); } catch { /* it wasn't here either */ } },
++  });
++}
++/** Another board as a check on the page has it. */
++export function otherBoard(file: string): OtherBoard {
++  const { slug, dir } = whereIs();
++  if (notFetched.has(file)) return "not-fetched";
++  return slug ? readStagedFile(window as unknown as ToolWindow, slug, `${dir}${file}`) : null;
++}
++
+ export function installDrcWorker(log: (msg: string) => void): void {
+   if (globalThis.is1DrcWorker) return;
+   let current: { run: number; end(): void } | undefined;
+@@ -31,6 +70,33 @@
+   globalThis.is1DrcWorker = {
+     start(run, board, options, onEvent) {
+       current?.end();
++      const { project, rules } = options as { project?: unknown; rules?: unknown };
++      const { own } = whereIs(), named = chainsOfProject(String(project ?? ""), String(rules ?? ""));
++      // (`files`: an engine from is1.43 on, which also counts a net with this board's own name before it.)
++      const chains = "files" in options ? withoutOwnName(named, own) : named;
++      const mine = ownNets(chains, own), here = mine.length ? netsOfBoard(board, mine).nets : null;
++      // KiCad's own window can't say which chains aren't checked, so the page does; Verify and the agent list them with their reason.
++      const tell = () => {
++        const lost = uncheckedChains(chains, own, otherBoard, here ? (net) => here.has(net) : undefined);
++        if (lost.length) hostNotice("chain-unchecked", { one: lost.map((u) => u.chain).join(", ") });
++      };
++      // A signal chain goes on to another board, which this worker's copy doesn't have: its part there would count 0, and a chain that is too long would
++      // pass. So the check runs on the page (KiCad's own window by itself, the page's by agent-drc.ts), once the boards' saved state is here.
++      if (boardsNeeded(chains, own).length) {
++        let over = false;
++        const end = () => {
++          over = true;
++          if (current?.run === run) current = undefined;
++        };
++        current = { run, end };
++        return void fetchOtherBoards(chains).then(() => {
++          if (over) return;
++          end();
++          tell();
++          onEvent({ ok: false, code: "FAILED", report: OTHER_BOARDS });
++        });
++      }
++      tell();
+       let worker: Worker | undefined;
+       let url: string | undefined;
+       let over = false;
+diff --git a/web/standalone/src/wasm/is1-drc-worker.test.ts b/web/standalone/src/wasm/is1-drc-worker.test.ts
+new file mode 100644
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-drc-worker.test.ts
+@@ -0,0 +1,104 @@
++// The design rules check's worker declines a board whose signal chain goes on to another board of the project (lib/is1-drc-boards.ts), once that
++// board's saved state is in this window.
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++
++const notices: unknown[] = [], workers: string[] = [], asked: string[] = [];
++let files: Record<string, { text: string; at: number }>, server: Record<string, string | number>, held: Promise<void> | null;
++vi.mock("@/lib/error-reporting", () => ({ currentRoute: () => ({ app: "pcbnew", project: "s", file: "sub/main.kicad_pcb" }) }));
++vi.mock("@/lib/host-bridge", () => ({ hostNotice: (why: string, of: unknown) => void notices.push([why, of]) }));
++vi.mock("@/lib/is1-fetch-retry", () => ({ warmEditorFiles: async () => undefined }));
++vi.mock("@/lib/api", () => ({
++  fetchFileBytes: async (_: string, p: string, __: unknown, o: { adoptAsBase?: boolean }) => {
++    asked.push(`${p} ${o.adoptAsBase}`);
++    await held;
++    const now = server[p] ?? 404;
++    if (typeof now === "number") throw new Error(`download failed (${now}): ${p}`);
++    return new TextEncoder().encode(now);
++  },
++}));
++vi.mock("./kicad-runner", () => ({ readStagedFile: (_: unknown, __: string, p: string) => (files[p] ? new TextEncoder().encode(files[p]!.text) : null) }));
++vi.mock("./occ-service", () => ({ occWorkerBlobParts: () => ["x"] }));
++vi.mock("./wasm-assets", () => ({ resolveWasmBase: async () => "/wasm" }));
++
++const at = (p: string) => p.split("/projects/s/")[1]!;
++const D = "sub/daughter.kicad_pcb";
++const pcb = (net: string, end = 20) => `(kicad_pcb (net 1 "${net}")\n (segment (start 0 0) (end ${end} 0) (net 1)))`;
++const OWN = '(kicad_pcb (net 1 "TX_A") (net 2 "TX_B"))';
++const project = (nets: string[], limit: object = { max: 60 }) => JSON.stringify({ board: { design_settings: { is1_signal_chains: [{ name: "TX", nets, ...limit }] } } });
++beforeEach(async () => {
++  notices.length = workers.length = asked.length = 0; files = {}; server = {}; held = null;
++  vi.stubGlobal("window", { location: { href: "https://pdm/" }, FS: {
++    writeFile: (p: string, b: Uint8Array) => void (files[at(p)] = { text: new TextDecoder().decode(b), at: Date.now() }),
++    unlink: (p: string) => void delete files[at(p)],
++    utime: (p: string, _: number, m: number) => void (files[at(p)]!.at = m),
++    stat: (p: string) => { if (!files[at(p)]) throw new Error("ENOENT"); return { mtime: new Date(files[at(p)]!.at) }; },
++  } });
++  vi.stubGlobal("Worker", class { constructor(u: string) { workers.push(u); } terminate() {} postMessage() {} });
++  vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => undefined }));
++  globalThis.is1DrcWorker = undefined;
++  (await import("@/lib/is1-drc-boards")).notFetched.clear();
++  (await import("./is1-drc-worker")).installDrcWorker(() => undefined);
++});
++afterEach(() => { globalThis.is1DrcWorker = undefined; vi.unstubAllGlobals(); });
++const start = async (nets: string[], limit?: object) => {
++  const events: unknown[] = [];
++  globalThis.is1DrcWorker!.start(1, new TextEncoder().encode(OWN), { project: project(nets, limit), rules: "" }, (e) => events.push(e));
++  const atOnce = events.length;
++  await new Promise((r) => setTimeout(r, 20));
++  return { events, atOnce };
++};
++const DECLINED = { events: [{ ok: false, code: "FAILED", report: "OTHER_BOARDS" }], atOnce: 0 };
++const FAR = ["TX_A", "daughter.kicad_pcb:RX"];
++
++it("a chain within the board, or one without a limit: the worker checks it, nothing is fetched", async () => {
++  expect([await start(["TX_A", "TX_B"]), workers.length]).toEqual([{ events: [], atOnce: 0 }, 1]);
++  expect([await start(FAR, {}), workers.length, notices, asked]).toEqual([{ events: [], atOnce: 0 }, 2, [], []]);
++});
++it("a chain that goes on to another board: declined, not within the engine's own call; the board is there, so nothing is said", async () => {
++  server[D] = pcb("RX");
++  expect([await start(FAR), workers.length, notices]).toEqual([DECLINED, 0, []]);
++});
++it("the other board was saved since this window opened: its new state is here before the check on the page begins, and the engine sees that it is new", async () => {
++  const old = Date.now() + 500;
++  files[D] = { text: pcb("RX", 20), at: old };
++  server[D] = pcb("RX", 90);
++  let go = () => {};
++  held = new Promise((r) => (go = r));
++  const run = start(FAR);
++  await new Promise((r) => setTimeout(r, 5));
++  go();
++  expect(await run).toEqual(DECLINED);
++  expect(files[D]!.text).toBe(pcb("RX", 90));
++  expect(Math.floor(files[D]!.at / 1000)).toBeGreaterThan(Math.floor(old / 1000)); // the same size, within the same second
++  expect(asked).toEqual([`${D} false`]); // a look: what this window saves over stays as it was
++});
++it("cancelled while the other board is on its way: nothing more comes", async () => {
++  server[D] = pcb("RX");
++  held = new Promise((r) => setTimeout(r, 10));
++  const events: unknown[] = [];
++  globalThis.is1DrcWorker!.start(7, new Uint8Array(1), { project: project(FAR), rules: "" }, (e) => events.push(e));
++  globalThis.is1DrcWorker!.cancel(7);
++  await new Promise((r) => setTimeout(r, 30));
++  expect([events, notices]).toEqual([[], []]);
++});
++it.each<[string, () => void]>([
++  ["isn't in the project any more", () => { files[D] = { text: pcb("RX"), at: 0 }; files["daughter.kicad_pcb"] = { text: pcb("RX"), at: 0 }; }],
++  ["couldn't be fetched: the old copy doesn't count", () => { files[D] = { text: pcb("RX"), at: 0 }; server[D] = 503; }],
++  ["lost the net", () => { files[D] = { text: pcb("RX"), at: 0 }; server[D] = pcb("RX2"); }],
++  ["is damaged", () => { server[D] = pcb("RX").slice(0, -1); }],
++])("the other board %s: declined, and the page says which chain can't be checked", async (_, set) => {
++  set();
++  expect(await start(FAR)).toEqual(DECLINED);
++  expect(notices).toEqual([["chain-unchecked", { one: "TX" }]]);
++});
++it("a net of the open board is gone: said, also where the worker does the check", async () => {
++  await start(["TX_A", "TX_GONE"]);
++  expect([notices, workers.length]).toEqual([[["chain-unchecked", { one: "TX" }]], 1]);
++});
++it("this board's own name before a net: counted by an engine that hands `files` over; an older one doesn't find the net", async () => {
++  const options = { project: project(["main.kicad_pcb:TX_A", "TX_B"]), rules: "" }, run = (o: object) => globalThis.is1DrcWorker!.start(1, new TextEncoder().encode(OWN), o, () => undefined);
++  run({ ...options, files: {} });
++  expect(notices).toEqual([]);
++  run(options);
++  expect(notices).toEqual([["chain-unchecked", { one: "TX" }]]);
++});

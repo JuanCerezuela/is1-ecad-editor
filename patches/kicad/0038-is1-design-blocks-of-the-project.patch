@@ -1,0 +1,243 @@
+iS1: the design blocks of the project are in the schematic editor's panel, also when it is shown later (B-183)
+
+The panel is filled when the window is made, before the project is there. "Libraries are loaded" filled it again only while it was showing, and
+showing it doesn't: after a reload the project's libraries were missing. It is filled now also while it is hidden, as the board editor's is.
+A preload of the design blocks asked for while another one runs was dropped, so a project opened at that moment could stay without its libraries,
+in both editors. The running one starts again for it now.
+
+diff --git a/common/pgm_base.cpp b/common/pgm_base.cpp
+index b55856e..122796d 100644
+--- a/common/pgm_base.cpp
++++ b/common/pgm_base.cpp
+@@ -889,178 +889,201 @@ void PGM_BASE::HandleException( std::exception_ptr aPtr, bool aUnhandled )
+ 
+ 
+ void PGM_BASE::HandleAssert( const wxString& aFile, int aLine, const wxString& aFunc,
+                              const wxString& aCond, const wxString& aMsg )
+ {
+     wxString assertStr;
+ 
+     // Log the assertion details to standard log
+     if( !aMsg.empty() )
+     {
+         assertStr = wxString::Format( "Assertion failed at %s:%d in %s: %s - %s", aFile, aLine,
+                                       aFunc, aCond, aMsg );
+     }
+     else
+     {
+         assertStr = wxString::Format( "Assertion failed at %s:%d in %s: %s", aFile, aLine, aFunc,
+                                       aCond );
+     }
+ 
+ #ifndef NDEBUG
+     wxLogError( assertStr );
+ #endif
+ 
+ #ifdef KICAD_USE_SENTRY
+     APP_MONITOR::ASSERT_CACHE_KEY key = { aFile, aLine, aFunc, aCond };
+     APP_MONITOR::SENTRY::Instance()->LogAssert( key, assertStr );
+ #endif
+ }
+ 
+ 
+ const wxString& PGM_BASE::GetExecutablePath() const
+ {
+     return PATHS::GetExecutablePath();
+ }
+ 
+ 
+ void PGM_BASE::ReadPdfBrowserInfos()
+ {
+     SetPdfBrowserName( GetCommonSettings()->m_System.pdf_viewer_name );
+     m_use_system_pdf_browser = GetCommonSettings()->m_System.use_system_pdf_viewer;
+ }
+ 
+ 
+ void PGM_BASE::WritePdfBrowserInfos()
+ {
+     GetCommonSettings()->m_System.pdf_viewer_name = GetPdfBrowserName();
+     GetCommonSettings()->m_System.use_system_pdf_viewer = m_use_system_pdf_browser;
+ }
+ 
+ 
++// iS1: a call while a preload runs is for another project or another library table: it isn't dropped, the
++// running one starts again for it. (Both variables, and the change of m_libraryPreloadInProgress, under the mutex.)
++static std::mutex s_designBlockPreloadMutex;
++static bool       s_designBlockPreloadAgain = false;
++
++
+ void PGM_BASE::PreloadDesignBlockLibraries( KIWAY* aKiway )
+ {
+     // TODO(JE) much of this code can be shared across the 3 preloads
+     constexpr static int interval = 150;
+     constexpr static int timeLimit = 120000;
+ 
+-    if( m_libraryPreloadInProgress.load() )
+-        return;
++    {
++        std::lock_guard<std::mutex> lock( s_designBlockPreloadMutex );
++
++        if( m_libraryPreloadInProgress.load() )
++        {
++            s_designBlockPreloadAgain = true;
++            return;
++        }
++
++        m_libraryPreloadInProgress.store( true );
++        s_designBlockPreloadAgain = false;
++    }
+ 
+     m_libraryPreloadBackgroundJob =
+             Pgm().GetBackgroundJobMonitor().Create( _( "Loading Design Block Libraries" ) );
+ 
+     auto preload =
+-        [this, aKiway]() -> void
++        [this, aKiway, job = m_libraryPreloadBackgroundJob]() -> void
+         {
+-            std::shared_ptr<BACKGROUND_JOB_REPORTER> reporter =
+-                    m_libraryPreloadBackgroundJob->m_reporter;
++            std::shared_ptr<BACKGROUND_JOB_REPORTER> reporter = job->m_reporter;
+ 
++            for( bool again = true; again; )
++            {
+             DESIGN_BLOCK_LIBRARY_ADAPTER* adapter = aKiway->Prj().DesignBlockLibs();
+ 
+             int elapsed = 0;
+             bool aborted = false;
+ 
+             reporter->Report( _( "Loading Design Block Libraries" ) );
+             adapter->AsyncLoad();
+ 
+             while( true )
+             {
+                 if( m_libraryPreloadAbort.load() )
+                 {
+                     m_libraryPreloadAbort.store( false );
+                     aborted = true;
+                     break;
+                 }
+ 
+                 std::this_thread::sleep_for( std::chrono::milliseconds( interval ) );
+ 
+                 if( std::optional<float> loadStatus = adapter->AsyncLoadProgress() )
+                 {
+                     float progress = *loadStatus;
+                     reporter->SetCurrentProgress( progress );
+ 
+                     if( progress >= 1 )
+                         break;
+                 }
+                 else
+                 {
+                     reporter->SetCurrentProgress( 1 );
+                     break;
+                 }
+ 
+                 elapsed += interval;
+ 
+                 if( elapsed > timeLimit )
+                     break;
+             }
+ 
+             // AbortAsyncLoad() sets the adapter's worker abort flag and then blocks,
+             // so workers exit at their next checkpoint. BlockUntilLoaded() alone just
+             // waits for each future to complete naturally, which can hang indefinitely
+             // if a worker is stuck on a stalled network or filesystem operation.
+             if( aborted )
+                 adapter->AbortAsyncLoad();
+             else
+                 adapter->BlockUntilLoaded();
+ 
+-            Pgm().GetBackgroundJobMonitor().Remove( m_libraryPreloadBackgroundJob );
+-            m_libraryPreloadBackgroundJob.reset();
+-            m_libraryPreloadInProgress.store( false );
++            std::lock_guard<std::mutex> lock( s_designBlockPreloadMutex );
++            again = s_designBlockPreloadAgain && !aborted;
++            s_designBlockPreloadAgain = false;
++
++            // From here on a new call starts a preload of its own, with its own job.
++            if( !again )
++                m_libraryPreloadInProgress.store( false );
++            }
++
++            Pgm().GetBackgroundJobMonitor().Remove( job );
+ 
+             std::string payload = "";
+             aKiway->ExpressMail( FRAME_SCH, MAIL_RELOAD_LIB, payload, nullptr, true );
+             aKiway->ExpressMail( FRAME_PCB_EDITOR, MAIL_RELOAD_LIB, payload, nullptr, true );
+         };
+ 
+     // The coordinator blocks on futures that AsyncLoad() submits to the shared pool, so
+     // running it in that pool deadlocks whenever no worker is left free to start them.
+-    m_libraryPreloadInProgress.store( true );
+     m_libraryPreloadReturn = std::async( std::launch::async, preload );
+ }
+ 
+ 
+ void PGM_BASE::CancelDesignBlockPreload()
+ {
+     m_libraryPreloadAbort.store( true );
+ 
+     if( m_libraryPreloadReturn.valid() )
+         m_libraryPreloadReturn.wait();
+ }
+ 
+ 
+ void PGM_BASE::RegisterLibraryLoadStatusBar( KISTATUSBAR* aStatusBar )
+ {
+     std::lock_guard<std::mutex> lock( m_libraryLoadStatusBarsMutex );
+ 
+     wxLogTrace( traceLibraries, "RegisterLibraryLoadStatusBar: statusBar=%p", aStatusBar );
+ 
+     if( std::find( m_libraryLoadStatusBars.begin(), m_libraryLoadStatusBars.end(), aStatusBar )
+         == m_libraryLoadStatusBars.end() )
+     {
+         m_libraryLoadStatusBars.push_back( aStatusBar );
+         wxLogTrace( traceLibraries, "  -> registered, total count=%zu",
+                     m_libraryLoadStatusBars.size() );
+     }
+     else
+     {
+         wxLogTrace( traceLibraries, "  -> already registered" );
+     }
+ }
+ 
+ 
+ void PGM_BASE::UnregisterLibraryLoadStatusBar( KISTATUSBAR* aStatusBar )
+ {
+     std::lock_guard<std::mutex> lock( m_libraryLoadStatusBarsMutex );
+ 
+     wxLogTrace( traceLibraries, "UnregisterLibraryLoadStatusBar: statusBar=%p", aStatusBar );
+ 
+     m_libraryLoadStatusBars.erase(
+             std::remove( m_libraryLoadStatusBars.begin(), m_libraryLoadStatusBars.end(),
+                          aStatusBar ),
+             m_libraryLoadStatusBars.end() );
+ 
+     wxLogTrace( traceLibraries, "  -> remaining count=%zu", m_libraryLoadStatusBars.size() );
+ }
+ 
+ 
+ void PGM_BASE::AddLibraryLoadMessages( const std::vector<LOAD_MESSAGE>& aMessages )
+ {
+diff --git a/eeschema/cross-probing.cpp b/eeschema/cross-probing.cpp
+index 1581fe2..bbec1d5 100644
+--- a/eeschema/cross-probing.cpp
++++ b/eeschema/cross-probing.cpp
+@@ -1143,10 +1143,14 @@ void SCH_EDIT_FRAME::KiwayMailIn( KIWAY_MAIL_EVENT& mail )
+ 
+     case MAIL_RELOAD_LIB:
+     {
+-        if( m_designBlocksPane && m_designBlocksPane->IsShown() )
++        // iS1: also while the panel is hidden, as the board editor does. It was filled when this window was
++        // made, before the project was there, and nothing fills it again when it is shown.
++        if( m_designBlocksPane )
+         {
+             m_designBlocksPane->RefreshLibs();
+-            SyncView();
++
++            if( m_designBlocksPane->IsShown() )
++                SyncView();
+         }
+ 
+         // Show any symbol library load errors in the status bar

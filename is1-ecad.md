@@ -284,6 +284,21 @@ br gets it decompressed by the server). The publish scripts' `_uploads.json` and
 there is: each tag with its library and item counts, the tag the installed editor reads, the
 licence and attribution, and the company libraries.
 
+**The new interface.** Beside KiCad's own interface there is a second one: a tool bar over the drawing, the board's layers or the schematic's
+sheets as tabs below it, Properties at the right (the editor's CHANGES, 116). Each user switches with the button in the editor's header or
+More › Interface; what isn't saved is saved first, and the editor loads again. The choice is kept on the server, so it goes along to other computers;
+KiCad's own stays the default. Panels are kept apart for each interface, all other settings belong to both (`web/user-settings.ts`). What is switched outside
+Preferences (a panel, its width, the grid) and a user's own keys are kept with an engine that has `patches/pcbjam/0056`; KiCad's first write after
+opening is only the starting point; it is taken within half a second, and not at all when the user has switched something before. An
+administrator forbids it for everybody in Administration › Editors; `ECAD_NEW_INTERFACE=off` does for the installation. A choice made before has no
+effect then and is there again when it's allowed (`server/src/ecadLook.ts`).
+
+**The second key set.** Beside KiCad's own keys there is a second set for people who know other editors, with a switch of its own beside the
+interface's (`scripts/is1-ecad/web/key-set.ts`; `PUT /api/v1/ecad/keys`). KiCad's keys stay the default. Keys a user
+changes in Preferences with KiCad's set go along into the second one; those changed in the second one are kept apart and stay in it, so that they never
+put two commands of KiCad's set on one key. While something is drawn on the board, Space changes how lines run or does nothing. With each new KiCad, `scripts/is1-ecad/kicad-actions.py` and `kicad-reach.py` make their lists anew, and the tests
+`key-set.test.ts` and `new-look-reach.test.ts` say what no longer fits.
+
 **The company ECAD library.** A vault folder, `Libraries/ECAD` by default (`ECAD_COMPANY_LIBRARY`;
 `off`: none), made like any library folder; its folder permissions in iS1 PDM decide who reads and
 who writes. Below it (subfolders allowed, e.g. `Symbols/`, `Footprints/`):
@@ -488,6 +503,19 @@ the seconds after a change (the e2e tests).
   status says so.
 - Tests: `ecadAutosave.test.ts`, `ecadPause.test.ts`, `e2e/ecad-autosave.e2e.ts` (real editor; prints "[autosave-perf]").
 
+## A picture of the board while the editor loads
+
+`EcadStandIn.tsx`, `ecadStandIn.ts` (F-039; on: `PICTURE`; a browser's localStorage `is1-ecad-picture` "1" or "0" says otherwise). KiCad needs seconds for a large board, and holds the page meanwhile.
+A board of 5 MB or more that this browser has opened before is seen at once: a drawing by our own viewer, by a worker (`ecadview/standIn.worker.ts`), over the editor's frame.
+
+- **Which drawing:** made after an opening or a save, once the editor is at rest, from the bytes it has; kept in this browser under the bytes' SHA-256, the user and the reader's version. The file list says which bytes
+  the server has (`hash`), and whether they are a draft's (`draft`). Another hash, or a draft: no picture. None for demo projects and for who sees iS1 IDs in place of part numbers.
+- **It can be moved and zoomed**, nothing else: the frame is `inert`, no click or key is kept for later, Ctrl+S says that there is nothing to save yet, and a line says that editing starts in a moment.
+- **It goes** once the editor is ready AND KiCad has drawn, at the same place; and at once when the editor stops or its page doesn't load, when KiCad hasn't opened the file or asks something, or when the server has other bytes by then.
+  Its worker ends then, and gives its graphics connection back.
+- **Memory:** only where the browser says 8 GB or more (Chrome and Edge; Firefox doesn't say).
+- Tests: `ecadview/standIn.test.ts`, `e2e/ecad-picture.e2e.ts`, `e2e/ecad-picture-big.e2e.ts` (84.8 MB, in turns with and without).
+
 ## When the editor stops
 
 KiCad's engine can abort (memory full, a fault). Nothing in it can be saved any more. PCBJam's own watch (`recovery/oom-watch.ts`) would leave for the
@@ -502,8 +530,23 @@ was refused memory, its size, a save still on its way). `EcadEditor.tsx` `engine
 - the server's log gets `ecad-abort` (editor, build, engine's memory, KiCad's last command, no names of the design). `ecad-freeze` comes when the
   watchdog finds KiCad stuck, and when it computed for 10 s or more without a break (long tasks: Chrome and Edge only). A freeze that never ends isn't reported.
 
+Schematic and board are two engines, and one can stop alone. The Agent's turn goes on in the other (`ecadStops.ts`):
+
+- only the calls sent to the stopped editor end, at once: which editor it was, that changes since the last save may be missing, that it is loaded again. The other editor's
+  calls go on; when it has to make room for want of memory, it is saved and unloaded after they have ended;
+- nothing is sent to a stopped editor: a change is refused at once, a look waits until it is loaded again;
+- what may be missing is told to every open task of the Agent that has used that editor's design, once each, with its own next call that uses it or that switches editors, also when
+  the editor is back by then; a task that never used it isn't held up. A change made by the Agent counts as saved
+  only when the page knows it, so it can be told of one that is there;
+- only an answer that reaches the Agent counts as told: not a look at a running check, the names read for a question, the selection before a message, or a call of a message the user stopped;
+- Update PCB, a DRC with the schematic comparison and reading the schematic from the board are refused until the schematic is loaded again: the board's memory can still hold what was
+  lost, as it had it live (PCBJam's sibling restage). When the schematic is ready again, the page copies its files over those;
+- files for the PDM (`ecad_pdm_outputs` make) are refused while either editor is stopped, and once for every task that hasn't heard that changes may be missing;
+- a hidden editor is unloaded for want of memory only once KiCad is at rest in it and has been asked what is unsaved; without rest or an answer it is saved as if something were, and
+  stays when that fails.
+
 An older build of the editor still goes through the airlock; framed, that page is answered isolated (`ecadIsolated`), or the browser refuses it.
-Tests: `ecadAbort.test.ts`, `host-bridge-stopped.test.ts`, `e2e/ecad-abort.e2e.ts`.
+Tests: `ecadAbort.test.ts`, `ecadStops.test.ts`, `host-bridge-stopped.test.ts`, `e2e/ecad-abort.e2e.ts`, `e2e/ecad-one-stops.e2e.ts`.
 
 ## Demo visitors: the demo jail
 
@@ -552,12 +595,13 @@ Editor to page, all with `source: "is1-ecad"`:
 | Message | When |
 |---|---|
 | `{type: "ready", app}` | the editor can be used (load trace `ui:ready`) |
-| `{type: "document", state, error?}` | the board's shared document, which comes after `ready`: `"none"` (a file above 10 MB: made when something needs it), `"building"`, `"ready"`, `"failed"` (drawing and saving go on; `error` says why) |
-| `{type: "dirty", dirty, app, file?}` | the modified state changes, and in answer to `query` |
+| `{type: "document", state, error?}` | the board's shared document, which comes after `ready`: `"none"` (a file above 10 MB: made when something needs it, and gone again a minute after the last other window when only that needed it), `"building"`, `"ready"`, `"failed"` (drawing and saving go on; `error` says why) |
+| `{type: "dirty", dirty, app, file?, working?}` | the modified state changes, and in answer to `query`; `working`: `"command"` (a command of KiCad's or an agent's call runs), `"check"` (only a rules check) or `"input"` (used in the last 5 s): KiCad marks what comes of it as changed only when it is done, so the page asks for `settle` before it closes |
 | `{type: "settings", why, file, project, rule?}` | what became of the project's settings where the user must know: `"same-setting"`, `"first-kept"`, `"put-back"`, `"own-project"`, `"same-rule"` (with `rule`: its name) (`ecadSettingsSaid.ts`) |
 | `{type: "notice", why, uuid?, one?, other?}` | what else the user must know, said by the page in their language (`noticeSaid`): `"preparing"`, `"apart"`, `"old-state"`, `"save-board"`, `"same-number"`, `"mixed-up"`, `"not-shared"`, `"not-deleted"` (`one`: the file) |
 | `{type: "sheet", file, ok}` | in answer to `{type: "show-sheet", file}`: the sheet is shown; `ok: false`: the open schematic has none in that file |
-| `{type: "saved", files: [paths], at, dirty}` | the PDM committed the PUT of these files (a save), sent as soon as the last upload of that save is confirmed; until then the document counts as unsaved (`dirty`) |
+| `{type: "not-opened", app, file}` | KiCad hasn't opened the file: its question was answered with Cancel, or it can't read it. It shows an empty board or sheet then; nothing of that is saved, sent or shared, and every tool call is refused. The page covers this editor and offers to load it again |
+| `{type: "saved", app, files: [paths], at, dirty}` | (`app`: the editor that says it; a hidden one speaks for itself. Each `save` the page asks for ends with one, `files: []` when KiCad had nothing to write, or with `save-failed`; never with the project file's answer alone, nor before KiCad has run the save. When it can't save now, or doesn't come to it within 110 s, there is no such word.) the PDM committed the PUT of these files (a save), sent as soon as the last upload of that save is confirmed; until then the document counts as unsaved (`dirty`) |
 | `{type: "error", message}` | the wasm instance died (a terminal error); also if `save` cannot run |
 | `{type: "stalled", seconds, on, dirty}` | KiCad has been stuck 20 s: a handler parked with no dialog open, no loop turning (the paste-move's sleeps) and no wait resolving; the page shows "The editor stopped responding" with Save and reload; a save that can't get through (KiCad's save runs on its own loop) is said, with Reload without saving |
 | `{type: "stall-over"}` | it moves again (the page drops the notice unless a save and reload is under way) |
@@ -586,7 +630,7 @@ own models):
   (`"read"|"view"|"change"`), and `effect` is that effect when all actions share it, else
   `"mixed"`. The page asks for approval per action (`actions[args.action]`), not per group.
   Each description lists its actions, one line each, and points to `ecad_help`.
-- `{target: "is1-ecad", type: "call", id, tool, args}` → `{source: "is1-ecad", type: "result", id,
+- `{target: "is1-ecad", type: "call", id, tool, args, agreed?}` → `{source: "is1-ecad", type: "result", id,
   ok, result?, error?, files?}`. For a group: `tool: "ecad_board", args: {action:
   "move_footprint", args: {ref: "U1", x: 20, y: 30}}`; the action runs the operation listed
   below under its flat name, unchanged. `ecad_help {action: "describe", args: {tool, action}}`
@@ -601,6 +645,8 @@ own models):
   ("U7 is on another sheet (power.kicad_sch): show it with ecad_zoom_to ... first"). Results are
   compact JSON; above about 24 000 characters a list is cut with `{items, truncated: true, total,
   note: "truncated to N of M; narrow with ..."}`.
+  `agreed`: the user's yes in the panel to this very call (`true`), or to the changes of an Update PCB they were shown (their
+  texts); the editor then doesn't ask for it again. It never comes from the agent's arguments, and another list of changes asks again.
 
 Report tools, published on their own beside the groups (all read; `scripts/is1-ecad/web/agent-reports.ts`
 computes, `agent-tools.ts` gathers the inputs): each answers a typical question in one call, with
@@ -828,11 +874,22 @@ locks and channels), `EcadWindows.tsx` (the windows' parts), `EcadEditor.tsx` (w
   every 0.9 s (`ecad_inspect selection`, only while a window of the other editor is open) and
   selected and zoomed to in the other window (`ecad_view select`, `zoom_to`); that polling is off for
   an editor with native cross-probing.
+- **A board above 10 MB in a second window** (B-059): each window with KiCad's Jetson board takes several GB, so a window that is about to load a
+  board another one has asks first (`asksForSecond`, `whoHas` in ecadWindows.ts; `SecondWindowAsk`): "Show that window" (its tab is marked with ▶,
+  for a browser lets a page raise only windows it opened) or "Open it here, too". Until then its role stays "pending": no frame, no lock asked for.
+  It opens by itself when the other window has been gone for 5 s (not when that one is only reloaded). The Agent and checks hear that the user is asked. Not asked with `?take=1`. The size comes from the page's status (`files[].size`).
 - **Update PCB from Schematic** with the schematic in another window: the board's wasm has the
-  schematic it loaded with (PCBJam's sibling restage needs its collaboration server, which iS1 PDM
-  doesn't run). When the schematic window saves, the board window says so and offers to load the new
+  schematic it loaded with, and over it what the sheet shown in the other window has now, saved or not
+  (PCBJam's sibling restage, over a BroadcastChannel; also for a large board without its shared document,
+  `patches/pcbjam/0049`). It gets it only while both windows started from the same saved contents of that
+  sheet. A save made while another sheet is shown counts, too: it is told to the project's other windows (`web/room-files.ts`). When the schematic window saves, the board window says so and offers to load the new
   one (it saves the board, then reloads the editor); Update PCB run from the page or the agent does
   that first by itself. KiCad's own menu entry inside the editor can't be intercepted: use the banner.
+- **Comments** pinned in the editor (session menu, Comments) are the design's review comments: `server/src/ecadComments.ts` stores them in
+  `review_comments` with a pin of their own kind (`kind: "editor"`, places in mm, the KiCad item the pin follows), and `ecad_comment_keys`
+  remembers the browsers' numbers, so that nothing is stored twice. The editor keeps each action in the browser's storage until the server
+  has it (`scripts/is1-ecad/web/stored-comments.ts`), asks every 30 s while the window is looked at, and needs no shared document. A release
+  before 0.75.0 lists them under Review with their place in words, without a pin.
 - **With instant switching** (one frame per editor, above): a step's own window keeps one editor
   (no second one kept after a switch, no pre-warm there: that is what the windows are for). The main
   page keeps no hidden instance of an editor another window has open (shown or edited there,
@@ -1188,7 +1245,7 @@ STEP job for the page's OpenCASCADE worker).
 
 High-speed design (`patches/pcbjam/0012-is1-agent-high-speed.patch`: `wasm/bindings/is1_agent_pcb3.h`,
 engine version 6): `impedance_profiles` {name, results}, `impedance_profile_set` {name, new_name,
-type, target, loss_frequency_ghz, roughness_model, rows, calculate, net_classes},
+type, target, loss_frequency_ghz, roughness_model, rows, calculate, net_classes, time_domain_tuning},
 `impedance_profile_delete` {name}, `signal_chains`, `signal_chain_create` {net},
 `signal_chain_set` {name, new_name, limit, min, max, group, tolerance}, `signal_chain_delete`
 {name}. They solve rows with the same code as the Impedance Profiles page
@@ -1225,7 +1282,7 @@ its list). E = needs the engine patch (wasm step); W = web code only:
 | `ecad_flip_footprint`, `ecad_change_footprint`, `ecad_add_footprint`, `ecad_fill_zones` | change | E | one undo step each |
 | `ecad_board_setup_change` | change | E | no undo (as Board Setup); the user confirms |
 | `ecad_impedance_profiles` | read | E | the impedance profiles with the field solver's result per row (impedance, effective Dk, total/conductor/dielectric loss, roughness factor) and their net classes (patch 0012, engine version 6) |
-| `ecad_impedance_profile_set` | change | E | create or change a profile: type, target, loss frequency, roughness model, rows (layer, references, width, gap, coplanar gap, copper foil), `calculate` (Calculate All), `net_classes`, `new_name` (net classes follow); no undo, the user confirms |
+| `ecad_impedance_profile_set` | change | E | create or change a profile: type, target, loss frequency, roughness model, rows (layer, references, width, gap, coplanar gap, copper foil), `calculate` (Calculate All), `net_classes`, `time_domain_tuning` (off: the profile gives no delay; from is1.43), `new_name` (net classes follow); no undo, the user confirms |
 | `ecad_impedance_profile_delete` | change | E | net classes lose it; no undo, the user confirms |
 | `ecad_signal_chains` | read | E | the chains: nets (other boards' as `file.kicad_pcb:NET`), series parts, limits, routed length (with other boards': `other_boards_length_mm`) and delay |
 | `ecad_signal_chain_create` | change | E | the chain(s) of a net as Route › Create Signal Chain (a chain sharing a net is replaced; `notes` where it stopped at a connector); no undo, the user confirms |
@@ -1291,7 +1348,8 @@ the originals are only read; the user edits the KiCad copy.
   (properties `project_file`, `sch0..schN`, its libraries added as `MAIL_ADD_LOCAL_LIB` adds
   them); EAGLE/CADSTAR the schematic and board of the source's name (either may be missing: noted
   in the report); EasyEDA both halves from the one file (a half the file lacks is `absent`, not an
-  error); EasyEDA Pro one board/schematic pair (`EasyEDAProProjectHandler`: the caller's
+  error; a schematic that is there and that KiCad can't read is told apart on the page, `schematic_unread` with
+  `schematic_result.status` "error", and the report says so); EasyEDA Pro one board/schematic pair (`EasyEDAProProjectHandler`: the caller's
   `sch_id`/`pcb_id`, else the first, the others named in the report, where the desktop asks).
   Then the new project made the active one, the schematic plugin + `SCH_FOOTPRINT_FIELD_RECONCILER`
   and the save of every sheet, the board plugin with its default layer mapping +

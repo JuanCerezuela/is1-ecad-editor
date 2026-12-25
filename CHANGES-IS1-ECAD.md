@@ -431,6 +431,8 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     parked, no wait resolved, the main thread idle, the design's shared document there and
     unchanged, no save uploading and no tool call running, for half a second (after boot one and
     a half). `web/engine-settled.ts`, `web/host-bridge.ts`.
+    After is1.42: `dirty` says `working`, when a command runs or the editor was used in the last 5 s. Close asks for "settled" then: KiCad marks
+    the board as changed only when the zones are filled (2.2 s on a large board), and closing meanwhile lost the fill without a word.
 53. **Import non-KiCad project starts at once** (2026-12-19; 0.4.5-is1.31). Every import (Altium,
     EAGLE, CADSTAR, EasyEDA) began with 30 s of nothing: the tool waited for the editor's shared
     document, which an editor opened without a file (the import's) never gets. The import tools no
@@ -489,6 +491,36 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     length counts in the chain's length and in DRC. Without a known mate (or with an unconnected
     mating pin) the chain stops there and Board Setup › Signal Chains says where and why. Supply
     nets and branches still stop a chain. `patches/kicad/0016-is1-signal-chains-through-connectors.patch`.
+    After is1.42: from is1.36 on DRC runs in a worker, whose copy has no other board: the part there counted 0 mm, and a chain that is too long passed
+    without a word. A board with a limited chain to another one is checked on the page now (the worker declines; `web/drc-boards.ts`,
+    `patches/pcbjam/0046`), which stands still meanwhile and says so. The other boards are fetched anew before: their saved state counts, not the one this
+    window opened with. What would count 0 mm without being so is an error of the check ("could not be checked", with its reason), never a pass: a board
+    that is gone, damaged or couldn't be fetched, a net that is gone (also one of the open board) or has no tracks there, a limit by delay (never measured
+    on the other board). A chain without a limit has nothing to check, nor has a match group without a tolerance or of one chain, as in KiCad. KiCad's own
+    window can't list such a chain, so the page says it (notice `chain-unchecked`).
+    In the engine from is1.43 on (B-180; the page goes on declining such boards for now, and names what it can't check itself, so there the engine
+    doesn't; `check-parts.py` stops a build of this engine without that page; a net that is gone on the open board is named by the engine in its worker,
+    and the page says it only when the engine hasn't; `patches/kicad/0035-is1-signal-chains-that-cannot-be-measured.patch`,
+    `patches/pcbjam/0040-is1-drc-worker-has-the-other-boards.patch`): from is1.36 on DRC runs in a worker that had only the open board. It now works
+    in a folder of its own under the editor's own paths, removed however the check ends, with the boards the chains go on to and their projects:
+    lengths there count, delays too where that board's net class has an impedance profile with a delay for the layer. A net on another board that
+    can't be measured makes the chain an error with its reason. Texts with `${FILENAME}`, `${FILEPATH}` and `${PROJECTNAME}` get their real length,
+    and a variable in the drawing sheet that nothing resolves is reported. The request to the worker has the key `files` with such an engine.
+    Tests: `engine-tests/drc-folder.test.ts`, `e2e/ecad-drc-worker-boards.e2e.ts` (needs the build).
+    A chain limited by delay (`patches/kicad/0036-is1-signal-chains-without-a-delay.patch`): KiCad itself counts 0 ps for a net whose class has no
+    impedance profile with a delay for the layer, so a maximum was kept with nothing measured. One warning for each chain says which net, class and
+    layer. It goes with a profile that has a delay for that layer (Board Setup › Impedance Profiles, Calculate All) and "Enable time domain
+    tuning" switched on, chosen for the class (Net Classes, column Tuning Profile), or with a limit by length.
+    It has KiCad's type "Missing tuning profile": a project that ignores that type doesn't see it, and the chain passes there. A warning on
+    purpose: boards that had no finding would fail.
+    Each chain is measured and judged whole (`patches/kicad/0037-is1-signal-chains-measured-whole.patch`). Its limit was a rule on its nets, and KiCad
+    takes one rule for an item: a net of two chains, one that a custom rule had taken, one that is gone, or one with this board's own file name before
+    it counted 0 without a word; a chain on other boards only had no rule. A net that can't be added up is an error with its reason now. A custom rule
+    still replaces a chain's own limit when it has all of the chain's nets on this board; one that has only some of them is for these nets, each on
+    its own, not for their sum. A net that branches into two chains counts whole, all its branches, in both. By delay, a chain with a net whose delay isn't known is
+    neither compared in its match group nor called too short; the warning says why.
+    Known limit: vias. A profile's delay for vias ("Via Propagation", Global unit delay) is a plain number, 0 until somebody sets it. "Not set" and
+    a deliberate 0 are the same in the dialog and in the file, so vias that count 0 ps are not warned about.
 59. **The agent's high-speed tools** (2026-12-21). The editor's design agent lists, reads, creates,
     calculates (Calculate All), assigns to net classes, renames and deletes impedance profiles, and
     lists, creates from a net, limits and deletes signal chains (group `ecad_high_speed`; each change
@@ -497,6 +529,9 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     (`patches/kicad/0017-is1-impedance-rows-shared.patch`); the engine operations are
     `wasm/bindings/is1_agent_pcb3.h` (`patches/pcbjam/0012-is1-agent-high-speed.patch`, operations
     version 6); the tools `agent-high-speed-tools.ts` (new).
+    From is1.43 on `impedance_profile_set` takes `time_domain_tuning` (`patches/pcbjam/0041-is1-agent-time-domain-tuning.patch`): KiCad uses a
+    profile's delays only with "Enable time domain tuning" on. Left out, a new profile has it off and another one keeps its setting; each profile in
+    an answer says which, and what it means when it is off. An older engine doesn't know the word and leaves it as it is.
 60. **Copper roughness in the conductor loss** (2026-12-21). Impedance profiles get a roughness model
     (Smooth, Hammerstad-Jensen, Huray cannonball) and each row a copper foil (Smooth, Standard ED,
     RTF, VLP, HVLP, with typical Rq/Rz); the conductor loss is multiplied by the model's factor at
@@ -587,11 +622,14 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     nothing beside it, and without the page the same plain words (`saveFailureWords`, patch 0021).
     For the next engine build: `patches/kicad/0034-is1-setup-severities-own-change.patch`.
     A project file that KiCad never wrote in full (a new project): its default written over what another window had set is said, too (0022).
+    Not said (after is1.42, B-164, test: patch 0045): the board's editor writes such a file with an empty title block revision (`board.ipc2581.sch_revision`)
+    and with top sheets without ids, and the schematic's fills them in. The page's own two editors were taken for two windows that disagree. The
+    filled in value is kept; from another computer the empty one stayed until now. Any other difference in them is said as before.
 72. **A board opens before its shared document is made** (2026-12-23; for the next build, web part;
     `patches/pcbjam/0019-is1-board-opens-before-its-document.patch`, `late-document.ts`, `late-board.ts`, `late-start.ts`). PCBJam
     held the page for the whole of it: for KiCad's Jetson demo board (84.8 MB, 376,771 items) 26 of the 38 s to "ready". Now "ready"
     comes when KiCad is. The document follows right after it, in slices; for a board file above 10 MB only when something needs it
-    (the agent, a check, a second window, the schematic beside it). It is made from KiCad's snapshot at that moment, written once
+    (the agent, a check, a second window; the schematic beside it no longer, 110). It is made from KiCad's snapshot at that moment, written once
     (before: the file's items, then KiCad's over them), with KiCad's own header over the file's; changes reported meanwhile wait and
     are applied after it. An item that can't be read: no document (another window would delete it from its board). Two different
     top-level items of one kind by one number: the document has the last of them, as before, and is for this window and its agent alone.
@@ -734,6 +772,8 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     next window; the main window's lie below all. Which window an area is in, wx's registry says; as long as it can't be told for
     one that is shown, no number is changed: a message with a small one would lie behind that drawing.
     Tests: `gl-follow.test.ts` (windows raised in turn, a dialog and a dropdown above), `e2e/ecad-windows-raised.e2e.ts`.
+    Two windows at exactly the same place and size (Footprint Editor and 3D viewer open so) are told apart by the order they were made in, which the page
+    and wx's registry share: wx has no titles of its frames, and the one raised stayed behind the other (2026-12-24, after is1.42).
 97. **A user's own editor settings are there again** (2026-12-24; web part and iS1 PDM Web's server; `web/user-settings.ts`,
     `patches/pcbjam/0039-is1-own-settings-stay.patch`, `server/src/ecadUserSettings.ts`, B-116). KiCad's settings files were only in the page's memory.
     Now a named list of settings (`KEEP`: panels, colours, grid, display, editing, mouse; not the window's place, last files or searches) is kept by
@@ -749,3 +789,117 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     then ended the engine in older browsers. Presses and keys for the rest of KiCad go nowhere until the message is answered, as long as
     a window of KiCad's is really shown on the page (one only in KiCad's list holds nothing back); the page's own panels
     aren't touched. The cause within the engine isn't known. Tests: `load-message.test.ts`, `e2e/ecad-load-message.e2e.ts` (`E2E_CHROME`).
+99. **A file that KiCad hasn't opened is nobody's** (2026-12-24; web part; `patches/pcbjam/0047-is1-a-file-kicad-did-not-open.patch`, `web/host-bridge.ts`,
+    `web/late-document.ts`, `web/late-start.ts`). KiCad's question while it opens a file ("Undefined Layers Warning") answered with Cancel, or a file it
+    can't read, leaves an empty board without a name. KiCad says so, and nobody listened: the editor was "ready", the empty board could become the
+    file's shared document and empty it in another window, and Ctrl+S asked for a file's name. Now nothing KiCad writes from there on is sent, what is
+    shared is let go, tool calls are refused, and the page covers the editor: "The board wasn't opened." with "Load it again" (`not-opened`).
+    Whoever waits for that editor (moving to KiCad 10, an agent's call) is told at once, not after three minutes.
+    Tests: `open-flow.test.ts`, `save-flow.test.ts`, `is1-late-start.test.ts` in the patch, `late-document.test.ts`, `host-bridge-settled.test.ts`.
+100. **A schematic KiCad can't read isn't "none"** (2026-12-24; web part; `web/easyeda-source.ts`, B-186). KiCad's EasyEDA importer answers "no schematic" both
+    for a file without one and for one it can't read (`SCH_IO_EASYEDA::CanReadSchematicFile` drops every error), and the import's report said "No schematic in
+    the project." When KiCad finds none, the page looks into the file itself (.json, .zip, a .zip in a .zip): is there one, the report, the dialog and the
+    agent's answer say that KiCad can't read it. Reading it is for KiCad's importer. Test: `easyeda-source.test.ts`, `e2e/ecad-altium-real.e2e.ts`.
+101. **The project's design blocks are in the schematic editor's panel after a reload** (2026-12-24; for is1.43; `patches/kicad/0038-is1-design-blocks-of-the-project.patch`,
+    B-183). KiCad fills the panel when the window is made, before the project is there, and later only while it is showing. It is filled now whenever
+    the libraries are loaded, as in the board editor. A preload asked for while another one runs is made after it, not dropped: a project
+    opened at that moment stayed without its libraries, in both editors. Tests: `engine-tests/design-block-preload.test.ts`; the browser case is
+    in `e2e/`.
+102. **Enter answers KiCad's message boxes** (2026-12-24; web part; `web/load-message.ts`, B-176). A board of KiCad 5 opens on a message whose OK has the keyboard:
+    Space and Escape answered it, Enter did nothing. The engine cancels the browser's own Enter on a button (`src/wasm/app.cpp` KeyCallback), and its
+    buttons only listen for clicks (`src/wasm/button.cpp`). The page presses the focused button of a message box now; one press answers one message, a
+    key held down no second one. Other dialogs are as they were ("Set Hotkey" takes Enter as a key): for the engine. Tests: `load-message.test.ts`,
+    `e2e/ecad-old-board-message.e2e.ts`.
+    2026-12-25: the message is found by its place and size, not its title: KiCad's list of windows has no titles, so Enter still did nothing in the real
+    editor. A question with more than one answer takes Enter only after the user went to one with Tab or an arrow.
+103. **An EasyEDA Standard backup brings its schematic** (2026-12-24; for is1.43; `patches/kicad/0039-is1-easyeda-schematics-in-a-zip.patch`, B-196). KiCad's
+    schematic importer reads a .zip, but named only .json as its files: of a backup (.zip) only the board came. Test: `e2e/ecad-altium-real.e2e.ts`.
+104. **The file to open is fetched while the engine starts** (2026-12-24; web part; `patches/pcbjam/0048-is1-board-fetched-before-the-engine-is-up.patch`, F-043). It was
+    asked for only when the engine was up. The bytes fetched and the version they belong to stay together: a file somebody saves in between opens as it was
+    fetched, and the next save meets the newer version as ever. Fails the early fetch, it is asked for again as before. Test: `wasm/is1-read-ahead.test.ts`.
+105. **The end of an opening is heard at once** (2026-12-24; web part; `patches/pcbjam/0050-is1-the-end-of-an-opening-is-heard-at-once.patch`, F-043). The page looked by the clock
+    whether KiCad was done. It is woken by the end of the opening now, and looks for the engine's file system and the editor's window more often. What counts as
+    done is unchanged. Test: `wasm/open-flow.test.ts`.
+106. **No search for the libraries a design uses where nothing listens to them** (2026-12-24; web part; `web/company-libs.ts`, F-043). After opening, the whole board was searched for
+    its libraries' names, for live updates of libraries that only PCBJam's own library server sends. Our libraries have none. Test: `web/company-libs.test.ts`.
+107. **Another window is asked for the board's document while KiCad opens the board** (2026-12-25; web part; `web/late-start.ts` `askAhead`, `web/room-files.ts` `holdContents`,
+    `patches/pcbjam/0051-is1-another-window-is-asked-while-the-board-opens.patch`, F-043). It was asked after the opening, with 0.3 s of waiting each time. Only the question goes
+    out early: the board's seat is taken once it is open, as before, and an answer about other contents, or for a board KiCad didn't open, is dropped. Until the answer is
+    settled, a save in another window doesn't change this one's contents: a document that followed the save is used, and with it the contents are the saved ones; without one the
+    board is shown as opened and the user is told that it is an old state. Test: `wasm/collab/is1-late-start.test.ts`, every case with both ways of asking.
+108. **A large copper area's layers are made ready for drawing at the same time** (2026-12-24; for the next engine build;
+    `patches/kicad/0050-is1-copper-areas-drawn-layer-by-layer.patch`, F-043). KiCad gave one worker a whole zone with all its layers when a board
+    opens and whenever its connections are built anew. Not compiled or measured yet; to be proven: the triangles of every layer as before, on all demo boards.
+109. **The shadow of a locked text is drawn without making the outline of its letters** (2026-12-25; for the next engine build;
+    `patches/kicad/0051-is1-shadow-of-locked-texts-without-outlines.patch`, F-043). It is only a rectangle around the text; KiCad united and widened
+    the outlines of all letters for it, a third of the first painting of a large board with locked parts. Knockout texts as before. Compiled, not yet run in a browser.
+110. **A large board doesn't stand still right after opening** (2026-12-25; web part; F-043). The document of a board above 10 MB was made at
+    once although nobody needed it, 2.5 s in one piece for KiCad's Jetson demo board: for the page's guide, which asks for the stackup of a board
+    with a USB pair (`web/agent-read-doc.ts` `waitsForDocument`, the mark `own` of a call; the Agent's question waits for the document as before,
+    another window can hold an unsaved change), and for the schematic open beside it (`patches/pcbjam/0049-is1-the-schematic-needs-no-document-of-the-board.patch`).
+    What is selected in one editor is selected in the other without it, by KiCad's cross-probe messages, and what is changed in the schematic,
+    saved or not, comes into the board window's files as before, for Update PCB; missing on such a board until something
+    has the document made, now also with the schematic open: the outline that shows the other editor's selection as well (in both editors). Tests: `agent-read-doc.test.ts`, `ecadCalls.test.ts`, `e2e/ecad-large-both.e2e.ts`.
+111. **The notice for a browser that is too old names the browsers iS1 supports** (2026-12-25; web part; `patches/pcbjam/0052-is1-browsers-named-in-the-notice.patch`, B-170): Chrome,
+    Edge and Firefox, no longer Safari. Test: `preflight/capabilities.test.ts`.
+112. **A worker finds what the opening has to know of a large board's file** (2026-12-25; web part; `patches/pcbjam/0053-is1-what-the-opening-needs-of-a-large-file-by-a-worker.patch`,
+    `web/room-files.ts`, F-043): its SHA-256 and the fonts it names, on the bytes fetched early (104). They go to the worker and back without a copy; other bytes are looked
+    through anew, and lost ones fetched again. Files below 8 MB as before. Test: `wasm/is1-about-file.test.ts`.
+113. **Opening a large board: items are sorted into the view once, and the drawing memory grows with one copy** (2026-12-25; for the next
+    engine build; `patches/kicad/0052-is1-search-trees-rebuilt-only-when-items-moved.patch` and `0053-is1-drawing-memory-grows-with-one-copy.patch`,
+    F-043). Compiled, not yet run in a browser; to be measured: up to 0.15 s and part of 0.09 s on the Jetson board.
+114. **Comments pinned in the editor are kept in iS1 PDM** (2026-12-25; web part and server; B-204; `patches/pcbjam/0055-is1-comments-are-kept-in-the-pdm.patch`,
+    `web/stored-comments.ts`, `web/stored-comments-bind.ts`, `server/src/ecadComments.ts`). PCBJam keeps them in a shared document on its server, which
+    iS1 PDM doesn't have: they were gone with the last window of the browser. Now they are the design's review comments: everybody who may read the
+    project sees and writes them, they are listed under Review, exported and deleted with the project, and kept read-only with a release. What isn't
+    stored yet lies in the browser, says "not saved yet" and is sent again; what the server refuses stays with the reason. Boards above 10 MB and
+    read-only views have them without the shared document. Gone: emoji reactions and "report", which nothing would keep. Tests: `stored-comments.test.ts`,
+    `server/test/ecadComments.test.ts`, `e2e/ecad-comments.e2e.ts`.
+115. **Update PCB asked again: what is new first, then the parts that go** (2026-12-25; web part; `web/agent-tools.ts`, `web/agent-safety.ts`, `lib/is1-update-lines.ts`). When the list is another one
+    than the user allowed in iS1 PDM's panel, the editor's own box says what is new, counts, and names every removed part; KiCad lists those last. The page sorts with the
+    same file (`web/src/agentPlain/updateLines.ts`). Test: `web/src/agentPlain/updateLines.test.ts`.
+116. **A new interface beside KiCad's own** (2026-12-24; trial, web part; `new-look.ts`, `new-look-tools.ts`). On with `?look=new`, which the PDM page
+    adds when the user chose it; KiCad's own interface stays the default and is untouched without it. KiCad's settings files are written before it
+    starts (they live in memory only): one short toolbar with track width and via size, no bars at the sides, Properties at the right. A tool bar
+    over the drawing (groups: hold, right click, arrow down) and, below it, the board's layers or the schematic's sheets run KiCad's actions by
+    name; the room below is KiCad's second toolbar, empty. A read-only window has only what shows something; phones and tablets keep their layout.
+    They let everything through under KiCad's windows, during a drag and while a dialog or a tool call runs. A build without what they need, or
+    whose bars aren't there after 8 s: the page is told and loads KiCad's own interface.
+    Each user's choice is on the server, and an administrator can forbid it (`server/src/ecadLook.ts`, 2026-12-25). The panels of the two interfaces
+    are kept apart, all other settings belong to both (`user-settings.ts` `apart`, `together`; 97).
+    What KiCad's own interface has only as buttons at the sides (grid, units, crosshairs, line and router modes, grouping, locking …) opens from the
+    button at the right end of the tool bar (`new-look-more.ts`); the variant and "Override locks" are in the toolbar. `new-look-reach.test.ts` proves
+    that every command of KiCad's menus, toolbars and lists (`kicad-reach.json`, made from the source by `kicad-reach.py` with each new KiCad) is there.
+    For the next engine build: an action by name with an answer, the running tool and what is possible now, layer changes made by key. Tests:
+    `new-look.test.ts`, `user-settings-looks.test.ts`, `e2e/ecad-new-look.e2e.ts`.
+117. **What is switched outside Preferences can be written, and KiCad's own keys are known** (2026-12-25; for the next engine build, not compiled yet;
+    `patches/pcbjam/0056-is1-own-settings-written-and-own-keys-known.patch`, `patches/kicad/0055-is1-settings-of-a-living-window.patch`, B-116). `Module.is1WriteUserSettings()`: KiCad writes the panels shown,
+    their sizes and the grid when its window is closed, which never happens in a browser. `Module.is1DefaultHotkeys()`: the keys KiCad gives every
+    command, so that only a user's own are kept (its hotkey file has all of them). The page asks whether they are there; an engine without them works as before.
+    To prove with the built engine: a panel shown, the grid off and a panel made wider are there after a reload, in both interfaces; nothing is
+    written while a board is only looked at; one key changed in Preferences is kept, and only that one; a menu open for 20 s is still open and its
+    entry runs (KiCad made its menu bar anew whenever a living window's settings were written: kicad/0055).
+118. **A sheet saved while another one is shown still reaches the open board** (2026-12-25; web part; B-203; `web/room-files.ts`, `web/room-windows.ts`,
+    test in `patches/pcbjam/0057`). The board's window follows the sheet somebody shows, and lets go of it 30 s after nobody does. Saved after that, the sheet
+    had other contents than the board knew, windows on other contents never share, and nothing of that sheet reached Update PCB any more until the board was loaded
+    again. Now each save of a sheet is told to the project's other windows ("from these contents to those"), and a board goes on from there. Only a board, which never
+    changes a sheet; a window that edits one still goes by what it opened itself.
+119. **Every schematic of an EasyEDA archive is imported** (2026-12-25; for the next engine build; `patches/kicad/0054-is1-easyeda-every-schematic-of-a-zip.patch`,
+    `web/agent-engine-tools.ts`; B-197). KiCad's importer took the first schematic document of a .zip and left the others out without a word. Now the
+    sheets of those that lie side by side are one design below one root. A .zip in the .zip is another project (EasyEDA's backup): the first one with a
+    schematic is taken, the report names the others. No sheet gets a file name that the root, another sheet or another design in the folder has. A board
+    with something odd in it no longer stops the schematic; a schematic without sheets has a message instead of a crash. Not compiled yet.
+120. **A second key set beside KiCad's own** (2026-12-25; web part; `key-set.ts`). On with `?keys=second`, which the PDM page adds when the user chose
+    it; KiCad's keys stay the default. For people who know other editors: Space turns, L changes the side, Q the units, G the grid, Shift+S one layer
+    alone, 2 a via while routing. KiCad's `user.hotkeys` is written before it starts, only with what differs; a command keeps KiCad's own key as its
+    second one wherever nobody else needs it. The user's own keys (97) go over it, and the set gives up a key they gave to something else; keys
+    changed while it is on are kept apart ("second-keys.user.hotkeys.json") and never reach KiCad's own set. While something is drawn on the board Space
+    changes how lines run (KiCad's Shift+Space) or does nothing: KiCad would turn the part under the pointer. "Reset to Defaults" gives KiCad's keys
+    until the next load, and says so. On a Mac the four keys with Option are left out. An editor from before it shows no switch (`is1KeySet`). The
+    choice is on the server (`server/src/ecadLook.ts`), apart from the interface's. Tests: `key-set.test.ts`, `e2e/ecad-key-set.e2e.ts`.
+121. **A large board's shared document goes again when no other window is there** (2026-12-25; web part; `web/late-release.ts`, `web/window-stand.ts`,
+    `patches/pcbjam/0058-is1-the-document-goes-with-the-other-window.patch`, B-208). The document of a board above 10 MB, made for a second window, stayed in
+    memory until the first one was closed. Now it goes a minute after the last other window: each holds a Web Lock of its own (one that sleeps keeps it),
+    KiCad has nothing left to do, and every item that ever came from outside is read back from KiCad (`kicadCollabTestItemBlob`) and compared, for
+    KiCad leaves out what it can't read. In doubt it stays: also beside an editor from before this, and where the Agent or a check asked for it.
+    A window that comes afterwards has a new one made from KiCad's own state. Tests: `wasm/collab/is1-late-release.test.ts`, `e2e/ecad-document-goes.e2e.ts`.

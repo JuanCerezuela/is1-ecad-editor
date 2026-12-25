@@ -1,0 +1,106 @@
+iS1: the shadow of a locked text is drawn without making the outline of its letters
+
+What it changes: around each text of a locked footprint KiCad draws a turned rectangle as the locked shadow. To get it,
+PCB_TEXT::TransformShapeToPolygon() made the polygon of every stroke of every letter, united and widened them, and kept
+only the rectangle around the result. On a large board with locked parts that is a third of the first painting. The
+painter now takes the rectangle around the letters' points, half the pen and the same error margin.
+
+The picture: the same rectangle, to within about 0.006 mm (compared over 4,000 random texts), under a shadow line of 0.4 mm and more.
+A text of spaces only had a rectangle at the board's origin; it has none now.
+
+When it is KiCad's own way: knockout texts, text boxes, dimensions, and every other user of the function (exports, the
+design rule check, picking).
+
+Compiled on 2026-12-25; not yet run in a browser.
+
+diff --git a/pcbnew/pcb_painter.cpp b/pcbnew/pcb_painter.cpp
+index e6281b9..a5167e0 100644
+--- a/pcbnew/pcb_painter.cpp
++++ b/pcbnew/pcb_painter.cpp
+@@ -2530,6 +2530,72 @@ void PCB_PAINTER::draw( const PCB_FIELD* aField, int aLayer )
+ }
+ 
+ 
++/**
++ * iS1: the rectangle around a text, turned with it: what PCB_TEXT::TransformShapeToPolygon() gives, without the outline
++ * of every letter being made, united and widened first. The locked shadow of each text of a locked footprint needs no more.
++ */
++static bool textHull( const PCB_TEXT* aText, const wxString& aShownText, int aMaxError, SHAPE_POLY_SET& aHull )
++{
++    KIGFX::GAL_DISPLAY_OPTIONS empty_opts;
++    KIFONT::FONT*              font = aText->GetDrawFont( nullptr );
++    TEXT_ATTRIBUTES            attrs = aText->GetAttributes();
++    const EDA_ANGLE            angle = aText->GetDrawRotation();
++    const VECTOR2I             center = aText->GetDrawPos();
++    const int                  halfPen = aText->GetEffectiveTextPenWidth() / 2;
++    bool                       any = false;
++    VECTOR2I                   low, high;
++
++    attrs.m_Angle = angle;
++
++    auto add = [&]( VECTOR2I aPoint, int aMargin )
++    {
++        RotatePoint( aPoint, center, -angle );
++
++        const VECTOR2I margin( aMargin + aMaxError, aMargin + aMaxError );
++        const VECTOR2I from = aPoint - margin;
++        const VECTOR2I to = aPoint + margin;
++
++        low = any ? VECTOR2I( std::min( low.x, from.x ), std::min( low.y, from.y ) ) : from;
++        high = any ? VECTOR2I( std::max( high.x, to.x ), std::max( high.y, to.y ) ) : to;
++        any = true;
++    };
++
++    CALLBACK_GAL callback_gal(
++            empty_opts,
++            // Stroke callback
++            [&]( const VECTOR2I& aPt1, const VECTOR2I& aPt2 )
++            {
++                add( aPt1, halfPen );
++                add( aPt2, halfPen );
++            },
++            // Triangulation callback
++            [&]( const VECTOR2I& aPt1, const VECTOR2I& aPt2, const VECTOR2I& aPt3 )
++            {
++                add( aPt1, 0 );
++                add( aPt2, 0 );
++                add( aPt3, 0 );
++            } );
++
++    if( auto* cache = aText->GetRenderCache( font, aShownText ) )
++        callback_gal.DrawGlyphs( *cache );
++    else
++        font->Draw( &callback_gal, aShownText, aText->GetTextPos(), attrs, aText->GetFontMetrics() );
++
++    if( !any )
++        return false;
++
++    aHull.NewOutline();
++
++    for( VECTOR2I corner : { low, VECTOR2I( high.x, low.y ), high, VECTOR2I( low.x, high.y ) } )
++    {
++        RotatePoint( corner, center, angle );
++        aHull.Append( corner.x, corner.y );
++    }
++
++    return true;
++}
++
++
+ void PCB_PAINTER::draw( const PCB_TEXT* aText, int aLayer )
+ {
+     wxString resolvedText( aText->GetShownText( true ) );
+@@ -2548,7 +2614,12 @@ void PCB_PAINTER::draw( const PCB_TEXT* aText, int aLayer )
+         m_gal->SetLineWidth( m_lockedShadowMargin );
+ 
+         SHAPE_POLY_SET poly;
+-        aText->TransformShapeToPolygon( poly, aText->GetLayer(), 0, m_maxError, ERROR_OUTSIDE );
++
++        if( aText->IsKnockout() )
++            aText->TransformShapeToPolygon( poly, aText->GetLayer(), 0, m_maxError, ERROR_OUTSIDE );
++        else if( !textHull( aText, resolvedText, m_maxError, poly ) )
++            return;
++
+         m_gal->DrawPolygon( poly );
+ 
+         return;

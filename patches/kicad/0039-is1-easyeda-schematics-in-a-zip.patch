@@ -1,0 +1,17 @@
+iS1: an EasyEDA Standard backup (.zip) brings its schematic, too (B-196)
+
+KiCad's schematic importer looks into a .zip (FindSchFileInStream), but named only .json as its files, so such a file was refused before it was
+opened. The board importer names both: of a backup only the board was imported.
+
+diff --git a/eeschema/sch_io/easyeda/sch_io_easyeda.h b/eeschema/sch_io/easyeda/sch_io_easyeda.h
+--- a/eeschema/sch_io/easyeda/sch_io_easyeda.h
++++ b/eeschema/sch_io/easyeda/sch_io_easyeda.h
+@@ -47,7 +47,7 @@
+ 
+     const IO_BASE::IO_FILE_DESC GetSchematicFileDesc() const override
+     {
+-        return IO_BASE::IO_FILE_DESC( _HKI( "EasyEDA (JLCEDA) Std files" ), { "json" } );
++        return IO_BASE::IO_FILE_DESC( _HKI( "EasyEDA (JLCEDA) Std files" ), { "json", "zip" } );
+     }
+ 
+     const IO_BASE::IO_FILE_DESC GetLibraryDesc() const override { return GetSchematicFileDesc(); }

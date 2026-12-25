@@ -1,0 +1,445 @@
+iS1: what the opening has to know of a large board's file is found by a worker
+
+The SHA-256 of the board (which version is open) and the search for its
+fonts held the page for 0.2 s with KiCad's 85 MB demo board, right before
+KiCad opened it (F-043). A worker does both on the bytes that 0048 fetches
+early. The bytes go there and back, they are not copied for it.
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index b4221bc..0dc43aa 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -38,6 +38,7 @@ import { bootKicadTool } from "@/wasm/boot";
+ import { waitForEditorFrame, is1InputDialogUp, is1WatchInputDialog } from "@/wasm/open-flow";
+ import { mergeSettings } from "@/lib/is1-settings-save";
+ import { readAhead } from "@/wasm/is1-read-ahead";
++import { lookedThrough } from "@/wasm/is1-about-file";
+ import { saveFailureWords } from "@/lib/host-bridge";
+ import {
+   autoDownloadEnabled,
+@@ -1425,7 +1426,7 @@ export function WasmTool({
+         // the /api/me shape — seeding it makes this a resolved no-op flight.
+         if (boot?.me) seedSessionIdentity(boot.me);
+         // iS1: the board needs nothing of the engine to be fetched (is1-read-ahead.ts). Not where a room gives its contents.
+-        const readFile = readAhead(docSource === "ydoc" || FILELESS_TOOLS.has(tool) ? undefined : targetPath, fetchBytes);
++        const readFile = readAhead(docSource === "ydoc" || FILELESS_TOOLS.has(tool) ? undefined : targetPath, fetchBytes, lookedThrough);
+         // No backend (the demo): nobody to ask, the session stays anonymous.
+         const identityReady = HAS_BACKEND ? loadSessionIdentity(API_BASE_URL) : Promise.resolve(null);
+         // Resolve the per-tool asset base at runtime (CDN manifest → versioned
+diff --git a/web/standalone/src/lib/is1-sha256.ts b/web/standalone/src/lib/is1-sha256.ts
+new file mode 100644
+index 0000000..8435c02
+--- /dev/null
++++ b/web/standalone/src/lib/is1-sha256.ts
+@@ -0,0 +1,3 @@
++/** iS1: SHA-256 in hex. `digest` has its own copy before it returns: the caller may use the bytes again at once. */
++export const sha256Hex = (bytes: Uint8Array): Promise<string> =>
++  crypto.subtle.digest("SHA-256", bytes as Uint8Array<ArrayBuffer>).then((sum) => Array.from(new Uint8Array(sum), (b) => b.toString(16).padStart(2, "0")).join(""));
+diff --git a/web/standalone/src/lib/project-file-cache.ts b/web/standalone/src/lib/project-file-cache.ts
+index bd5a55f..32c5ed2 100644
+--- a/web/standalone/src/lib/project-file-cache.ts
++++ b/web/standalone/src/lib/project-file-cache.ts
+@@ -136,6 +136,10 @@ export async function readCachedFileBytes(
+   }
+ }
+ 
++/** iS1: bytes on their way into the store, until it has its own copy: they may not go to a worker before (wasm/is1-about-file.ts). */
++const storing = new WeakMap<Uint8Array, Promise<void>>();
++export const storedCopy = (bytes: Uint8Array): Promise<void> => storing.get(bytes) ?? Promise.resolve();
++
+ /** Best-effort store; failures (quota, private mode) are swallowed. */
+ export async function writeCachedFileBytes(
+   projectId: string,
+@@ -144,14 +148,19 @@ export async function writeCachedFileBytes(
+   bytes: Uint8Array,
+ ): Promise<void> {
+   if (!hasIdb()) return;
++  let copied: () => void = () => undefined;
++  storing.set(bytes, new Promise((r) => (copied = r)));
+   try {
+     const db = await openDb();
+     const tx = db.transaction(FILES, "readwrite");
+     const rec: CacheRecord = { validator, bytes, cachedAt: new Date().toISOString() };
+     tx.objectStore(FILES).put(rec, key(projectId, path));
++    copied(); // `put` copies before it returns
+     await txDone(tx);
+   } catch {
+     // best-effort
++  } finally {
++    copied();
+   }
+ }
+ 
+diff --git a/web/standalone/src/wasm/is1-about-file.test.ts b/web/standalone/src/wasm/is1-about-file.test.ts
+new file mode 100644
+index 0000000..325f8c7
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-about-file.test.ts
+@@ -0,0 +1,92 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { createHash } from "node:crypto";
++import { readFileSync } from "node:fs";
++import { aboutFile, facesWritten, fileOpens, fileWritten, lookedThrough, WORTH_IT, type Look } from "./is1-about-file";
++import { openRoomFiles, roomFile, roomFileOpened } from "./collab/is1-room-files";
++import { faceForms } from "./is1-face-forms";
++import { sha256Hex } from "@/lib/is1-sha256";
++import { documentFaces } from "./local-fonts";
++
++const ROOM = "local:p:b.kicad_pcb";
++const board = (font: string) => {
++  const b = new Uint8Array(WORTH_IT + 10).fill(32);
++  b.set(new TextEncoder().encode(`(kicad_pcb\n(gr_text "x" (effects (font (face "${font}"))))\n`));
++  return b;
++};
++const node = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
++/** What the worker does, with the bytes really going away and coming back. */
++const worker: Look = async (given) => {
++  const bytes = structuredClone(given, { transfer: [given.buffer] });
++  return { bytes, sum: await sha256Hex(bytes), faces: faceForms(bytes) };
++};
++afterEach(() => {
++  vi.restoreAllMocks();
++  vi.unstubAllGlobals();
++  vi.resetModules();
++});
++
++describe("what the opening needs to know of a large board, found by a worker", () => {
++  it("the bytes come back uncopied; hash and fonts are theirs, and neither is worked out again", async () => {
++    const mine = board("Zapfino"), sum = node(mine), back = await lookedThrough(mine, worker);
++    expect([mine.length, back.length]).toEqual([0, WORTH_IT + 10]); // moved, not copied
++    expect(aboutFile(back)).toEqual({ sum, faces: '(face "Zapfino")' });
++    const digest = vi.spyOn(crypto.subtle, "digest"), read = vi.fn(() => back);
++    openRoomFiles(["b.kicad_pcb"]);
++    roomFileOpened("b.kicad_pcb", back);
++    fileWritten("/p/b.kicad_pcb", back);
++    expect(await roomFile(ROOM)?.contents()).toBe(sum);
++    expect(documentFaces({ readFile: read } as never, "/p/b.kicad_pcb")).toEqual(['(face "Zapfino")']);
++    expect([digest.mock.calls.length, read.mock.calls.length]).toEqual([0, 0]);
++  });
++
++  it("other bytes than those, even equal ones: looked through themselves", async () => {
++    const back = await lookedThrough(board("Zapfino"), worker), other = board("Lobster");
++    openRoomFiles(["b.kicad_pcb"]);
++    roomFileOpened("b.kicad_pcb", back);
++    roomFileOpened("b.kicad_pcb", other); // fetched again: somebody saved
++    expect(await roomFile(ROOM)?.contents()).toBe(node(other));
++    fileWritten("/p/b.kicad_pcb", back);
++    fileWritten("/p/b.kicad_pcb", other);
++    expect(documentFaces({ readFile: () => other } as never, "/p/b.kicad_pcb")).toEqual(['(face "Lobster")']);
++    expect(aboutFile(back.slice())).toBeUndefined();
++  });
++
++  it("once KiCad has opened the file it writes it itself: read from then on", async () => {
++    const back = await lookedThrough(board("Zapfino"), worker);
++    fileWritten("/p/b.kicad_pcb", back);
++    fileOpens("/p/b.kicad_pcb");
++    expect(facesWritten("/p/b.kicad_pcb")).toBeUndefined();
++    const src = readFileSync(new URL("./open-flow.ts", import.meta.url), "utf8");
++    expect(src).toMatch(/await prefetchLibFonts\(win, absPath, opts\);\s*fileOpens\(absPath\);/);
++  });
++
++  it("small files stay here, and so does a part of a larger memory", async () => {
++    const look = vi.fn(worker), small = new Uint8Array(WORTH_IT - 1), part = new Uint8Array(new ArrayBuffer(WORTH_IT + 100), 50, WORTH_IT + 1);
++    expect(await lookedThrough(small, look)).toBe(small);
++    expect(await lookedThrough(part, look)).toBe(part);
++    expect(look).not.toHaveBeenCalled();
++  });
++
++  it("no worker to be had: the same bytes, as before; lost with it, or not whole: said, so that they are fetched again", async () => {
++    const mine = board("Zapfino");
++    expect(await lookedThrough(mine, () => Promise.reject(new Error("no worker")))).toBe(mine);
++    expect(aboutFile(mine)).toBeUndefined();
++    await expect(lookedThrough(mine, async (b) => { await worker(b); throw new Error("died"); })).rejects.toThrow("died");
++    await expect(lookedThrough(board("Zapfino"), async (b) => ({ ...(await worker(b)), bytes: new Uint8Array(3) }))).rejects.toThrow("whole");
++  });
++
++  it("just downloaded: the browser's store has its copy before the bytes go", async () => {
++    let opened!: () => void;
++    const put: number[] = [];
++    const tx = { objectStore: () => ({ put: (r: { bytes: Uint8Array }) => void put.push(r.bytes.length) }), set oncomplete(f: () => void) { setTimeout(f, 30); } };
++    vi.stubGlobal("indexedDB", { open: () => { const r = { result: { transaction: () => tx }, onsuccess: () => undefined as void }; opened = () => r.onsuccess(); return r; } });
++    const { writeCachedFileBytes } = await import("@/lib/project-file-cache"), { lookedThrough: look } = await import("./is1-about-file");
++    const mine = board("Zapfino"), stored = writeCachedFileBytes("p", "b.kicad_pcb", "7:x", mine), back = look(mine, worker);
++    await new Promise((r) => setTimeout(r, 20));
++    expect([mine.length, put]).toEqual([WORTH_IT + 10, []]); // still here, for the store isn't open yet
++    opened();
++    expect((await back).length).toBe(WORTH_IT + 10);
++    expect(put).toEqual([WORTH_IT + 10]);
++    await stored;
++  });
++});
+diff --git a/web/standalone/src/wasm/is1-about-file.ts b/web/standalone/src/wasm/is1-about-file.ts
+new file mode 100644
+index 0000000..d9fba8e
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-about-file.ts
+@@ -0,0 +1,71 @@
++/**
++ * iS1: what the opening of a board has to know about its file, found by a worker while the engine still loads (F-043): the SHA-256 of its bytes (which
++ * version this window works on, collab/is1-room-files.ts) and the fonts it names (open-flow.ts). KiCad's own demo board has 85 MB; both together held the
++ * page for 0.2 s right when the board was to be opened.
++ *
++ * The bytes themselves go to the worker and come back; nothing is copied for it. What was found belongs to the very array that came back: any other bytes,
++ * fetched again or changed, are looked through as before.
++ */
++import { storedCopy } from "@/lib/project-file-cache";
++
++export interface AboutFile {
++  /** SHA-256, hex. */
++  sum: string;
++  /** local-fonts.ts `faceForms`. */
++  faces: string;
++}
++/** Below this, looking is faster than asking a worker. */
++export const WORTH_IT = 8 * 1024 * 1024;
++/** A worker that says nothing has the bytes: they are fetched again then. */
++const PATIENCE_MS = 10_000;
++
++const about = new WeakMap<Uint8Array, AboutFile>();
++export const aboutFile = (bytes: Uint8Array): AboutFile | undefined => about.get(bytes);
++
++export type Look = (bytes: Uint8Array<ArrayBuffer>) => Promise<{ bytes: Uint8Array } & AboutFile>;
++/** Gives the bytes back once they were looked through. Rejects when they are lost: fetch them again. */
++export async function lookedThrough(bytes: Uint8Array, look: Look = inWorker): Promise<Uint8Array> {
++  const whole = bytes.buffer instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
++  if (!whole || bytes.length < WORTH_IT) return bytes;
++  await storedCopy(bytes); // the browser's store takes them too, after a download
++  const size = bytes.length;
++  try {
++    const { bytes: back, sum, faces } = await look(bytes as Uint8Array<ArrayBuffer>);
++    if (back.length !== size) throw new Error("the file didn't come back whole");
++    about.set(back, { sum, faces });
++    return back;
++  } catch (e) {
++    if (bytes.length === size) return bytes; // they never went
++    throw e;
++  }
++}
++
++async function inWorker(bytes: Uint8Array<ArrayBuffer>): Promise<{ bytes: Uint8Array } & AboutFile> {
++  // Inline (a blob URL), like the library index's worker.
++  const { default: AboutWorker } = await import("./is1-about-file.worker?worker&inline");
++  const worker = new AboutWorker();
++  let late: ReturnType<typeof setTimeout> | undefined;
++  try {
++    return await new Promise((done, failed) => {
++      late = setTimeout(() => failed(new Error("no answer about the file")), PATIENCE_MS);
++      worker.onerror = () => failed(new Error("the worker for the file failed"));
++      worker.onmessage = (e: MessageEvent<({ bytes: Uint8Array } & AboutFile) | { error: string }>) => ("error" in e.data ? failed(new Error(e.data.error)) : done(e.data));
++      worker.postMessage(bytes, [bytes.buffer]);
++    });
++  } finally {
++    clearTimeout(late);
++    worker.terminate();
++  }
++}
++
++/** The fonts of a file as it stands in the engine's memory, until it is opened. */
++const written = new Map<string, string>();
++/** The page wrote these bytes to `path` in the engine's memory. */
++export function fileWritten(path: string, bytes: Uint8Array): void {
++  const of = about.get(bytes);
++  if (of) written.set(path, of.faces);
++  else written.delete(path);
++}
++export const facesWritten = (path: string): string | undefined => written.get(path);
++/** KiCad opens it: from now on it writes the file itself. */
++export const fileOpens = (path: string): void => void written.delete(path);
+diff --git a/web/standalone/src/wasm/is1-about-file.worker.ts b/web/standalone/src/wasm/is1-about-file.worker.ts
+new file mode 100644
+index 0000000..3fc2771
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-about-file.worker.ts
+@@ -0,0 +1,17 @@
++/// <reference lib="webworker" />
++/** iS1: is1-about-file.ts, off the page's main thread. */
++import { sha256Hex } from "@/lib/is1-sha256";
++import { faceForms } from "./is1-face-forms";
++
++declare const self: DedicatedWorkerGlobalScope;
++
++self.onmessage = async (e: MessageEvent<Uint8Array<ArrayBuffer>>) => {
++  const bytes = e.data;
++  try {
++    const sum = sha256Hex(bytes); // the browser does this one beside the search
++    const faces = faceForms(bytes);
++    self.postMessage({ bytes, sum: await sum, faces }, [bytes.buffer]);
++  } catch (error) {
++    self.postMessage({ error: String(error) });
++  }
++};
+diff --git a/web/standalone/src/wasm/is1-face-forms.ts b/web/standalone/src/wasm/is1-face-forms.ts
+new file mode 100644
+index 0000000..199ce70
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-face-forms.ts
+@@ -0,0 +1,33 @@
++// iS1: no imports: a worker uses it (is1-about-file.worker.ts).
++
++/** How much of a file {@link fileBlocks} makes a text of at a time. */
++const BLOCK_BYTES = 64 * 1024;
++
++/**
++ * iS1: a KiCad file's text in blocks that end at a line's end, for a search that needs no text of
++ * the whole file (KiCad's own demo board has 85 MB, and twice that as a text).
++ */
++export function* fileBlocks(bytes: Uint8Array, blockBytes = BLOCK_BYTES): Generator<string> {
++  const decoder = new TextDecoder();
++  for (let from = 0; from < bytes.length; ) {
++    let to = Math.min(from + blockBytes, bytes.length);
++    if (to < bytes.length) {
++      const newline = bytes.indexOf(10, to - 1);
++      to = newline < 0 ? bytes.length : newline + 1;
++    }
++    yield decoder.decode(bytes.subarray(from, to));
++    from = to;
++  }
++}
++
++/**
++ * iS1: the `(face "Name")` forms of a KiCad file, as they stand in it, searched in
++ * {@link fileBlocks}. A form is never broken by them: KiCad writes a quoted name on one line, and
++ * reads it only so.
++ */
++export function faceForms(bytes: Uint8Array, blockBytes?: number): string {
++  const found = new Set<string>();
++  for (const text of fileBlocks(bytes, blockBytes))
++    if (text.includes('(face "')) for (const m of text.matchAll(/\(face "(?:[^"\\]|\\.)*"\)/g)) found.add(m[0]);
++  return [...found].join("\n");
++}
+diff --git a/web/standalone/src/wasm/is1-read-ahead.test.ts b/web/standalone/src/wasm/is1-read-ahead.test.ts
+index 785b6db..0f421c7 100644
+--- a/web/standalone/src/wasm/is1-read-ahead.test.ts
++++ b/web/standalone/src/wasm/is1-read-ahead.test.ts
+@@ -32,6 +32,12 @@ describe("the board is fetched before the engine asks for it", () => {
+     await expect(never("b")).rejects.toThrow("gone");
+   });
+ 
++  it("lost while they were looked through: fetched again", async () => {
++    let n = 0;
++    const read = readAhead("b", async () => bytes(++n), () => Promise.reject(new Error("the worker is gone")));
++    expect([await read("b"), n]).toEqual([bytes(2), 2]);
++  });
++
+   it("no file of its own: nothing is fetched ahead", () => {
+     let n = 0;
+     readAhead(undefined, async () => bytes(++n));
+diff --git a/web/standalone/src/wasm/is1-read-ahead.ts b/web/standalone/src/wasm/is1-read-ahead.ts
+index 46b50ab..5791dc3 100644
+--- a/web/standalone/src/wasm/is1-read-ahead.ts
++++ b/web/standalone/src/wasm/is1-read-ahead.ts
+@@ -3,9 +3,10 @@
+  * the engine is needed for them: a large board arrived after the engine was up, and the engine waited for it.
+  * `fetch` is the editor's own way to the file: the revision it notes is that of these bytes, so what somebody else saves after it is a newer version,
+  * found as ever when this window saves. A fetch that failed is made again when the file is really wanted.
++ * `look`: what is done with the bytes at once (is1-about-file.ts); it gives them back.
+  */
+-export function readAhead(path: string | undefined, fetch: (relPath: string) => Promise<Uint8Array>): (relPath: string) => Promise<Uint8Array> {
+-  let ahead = path === undefined ? null : fetch(path);
++export function readAhead(path: string | undefined, fetch: (relPath: string) => Promise<Uint8Array>, look: (bytes: Uint8Array) => Promise<Uint8Array> = async (b) => b): (relPath: string) => Promise<Uint8Array> {
++  let ahead = path === undefined ? null : fetch(path).then(look);
+   ahead?.catch(() => undefined); // told to whoever wants the file
+   return (relPath) => {
+     if (!ahead || relPath !== path) return fetch(relPath);
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index 247850c..500afe4 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -11,6 +11,7 @@ import { deferBoardModelPrescan, prescanBoardModels } from "./libs/models-bridge
+ import { openFileInTool } from "./open-flow";
+ import { isLocalSettingsPath, viewerLocalSettings } from "@/lib/viewer-local-settings";
+ import { roomFileOpened } from "./collab/is1-room-files";
++import { fileWritten } from "./is1-about-file";
+ import { settingsOpened } from "@/lib/is1-settings-save";
+ import { installLazyDirs, type LazyDirs, type LazyFs } from "./lazy-dirs";
+ import {
+@@ -151,6 +152,7 @@ export function restageFile(
+   const dest = memfsFilePath(slug, relPath);
+   fs.mkdirTree(dest.slice(0, dest.lastIndexOf("/")));
+   fs.writeFile(dest, bytes);
++  fileWritten(dest, bytes); // iS1
+   log(`[memfs] wrote ${dest} (${bytes.length} bytes)`);
+ }
+ 
+diff --git a/web/standalone/src/wasm/local-fonts.ts b/web/standalone/src/wasm/local-fonts.ts
+index aaea47c..3cbcf1f 100644
+--- a/web/standalone/src/wasm/local-fonts.ts
++++ b/web/standalone/src/wasm/local-fonts.ts
+@@ -17,6 +17,9 @@
+  * {@link editorFontList}: installed faces first, so an installed font wins over the same
+  * library font (no download), and `load(id)` hands library ids to their source.
+  */
++import { facesWritten } from "./is1-about-file";
++import { faceForms } from "./is1-face-forms";
++export { faceForms, fileBlocks } from "./is1-face-forms";
+ 
+ /** Permission and support, as the session menu shows it. */
+ export type LocalFontsState = "unsupported" | "prompt" | "granted" | "denied";
+@@ -73,38 +76,6 @@ export function facesIn(texts: string[]): string[] {
+   return [...names];
+ }
+ 
+-/** How much of a file {@link fileBlocks} makes a text of at a time. */
+-const BLOCK_BYTES = 64 * 1024;
+-
+-/**
+- * iS1: a KiCad file's text in blocks that end at a line's end, for a search that needs no text of
+- * the whole file (KiCad's own demo board has 85 MB, and twice that as a text).
+- */
+-export function* fileBlocks(bytes: Uint8Array, blockBytes = BLOCK_BYTES): Generator<string> {
+-  const decoder = new TextDecoder();
+-  for (let from = 0; from < bytes.length; ) {
+-    let to = Math.min(from + blockBytes, bytes.length);
+-    if (to < bytes.length) {
+-      const newline = bytes.indexOf(10, to - 1);
+-      to = newline < 0 ? bytes.length : newline + 1;
+-    }
+-    yield decoder.decode(bytes.subarray(from, to));
+-    from = to;
+-  }
+-}
+-
+-/**
+- * iS1: the `(face "Name")` forms of a KiCad file, as they stand in it, searched in
+- * {@link fileBlocks}. A form is never broken by them: KiCad writes a quoted name on one line, and
+- * reads it only so.
+- */
+-export function faceForms(bytes: Uint8Array, blockBytes?: number): string {
+-  const found = new Set<string>();
+-  for (const text of fileBlocks(bytes, blockBytes))
+-    if (text.includes('(face "')) for (const m of text.matchAll(/\(face "(?:[^"\\]|\\.)*"\)/g)) found.add(m[0]);
+-  return [...found].join("\n");
+-}
+-
+ /**
+  * The fonts named in the KiCad files an open of `absPath` reads, as {@link faceForms} gives
+  * them, a text per file: of the file, plus for a schematic of its sibling sheets (a hierarchy
+@@ -113,6 +84,8 @@ export function faceForms(bytes: Uint8Array, blockBytes?: number): string {
+ export function documentFaces(FS: EmscriptenFS, absPath: string): string[] {
+   const read = (p: string): string | null => {
+     try {
++      const known = facesWritten(p); // iS1: found while the engine loaded
++      if (known !== undefined) return known;
+       const data = FS.readFile(p);
+       return data instanceof Uint8Array ? faceForms(data) : (data as string);
+     } catch {
+diff --git a/web/standalone/src/wasm/open-flow.ts b/web/standalone/src/wasm/open-flow.ts
+index fc0a8e1..f4a1adb 100644
+--- a/web/standalone/src/wasm/open-flow.ts
++++ b/web/standalone/src/wasm/open-flow.ts
+@@ -14,6 +14,7 @@
+ 
+ import { ICONS_WAIT_MS } from "./constants";
+ import { documentFaces } from "./local-fonts";
++import { fileOpens } from "./is1-about-file";
+ 
+ export interface OpenFlowOptions {
+   log: (msg: string) => void;
+@@ -324,6 +325,7 @@ export async function openFileInTool(
+   if (opts.open || hasProgrammaticHook(win)) {
+     await prefetchLocalFonts(win, absPath, log);
+     await prefetchLibFonts(win, absPath, opts);
++    fileOpens(absPath); // iS1
+     const ret = opts.open ? opts.open() : invokeProgrammaticOpen(win, absPath, log);
+     // JSPI: contain the load Promise's rejection — a failed open clears the
+     // busy gate (RAII) and reports through the settle path like it always

@@ -1,0 +1,192 @@
+iS1: DRC warns about a signal chain limited by delay whose nets have no delay
+
+KiCad counts 0 ps for a track whose net class has no impedance profile (tuning profile) with a delay for its layer. The code is KiCad's own
+(tuning_profile_parameters_user_defined.cpp, the same in KiCad's branch 10.0). A signal chain limited by delay then keeps its maximum although
+nothing was measured. Now each such chain gets one warning with its nets, their net class and what is missing. It has the type of KiCad's own
+"Missing tuning profile", so its severity is set there. What was measured and is too much already stays an error, without this warning.
+Needs 0035; can be left out.
+
+diff --git a/pcbnew/drc/drc_test_provider_matched_length.cpp b/pcbnew/drc/drc_test_provider_matched_length.cpp
+index a9cdbf8..71d2270 100644
+--- a/pcbnew/drc/drc_test_provider_matched_length.cpp
++++ b/pcbnew/drc/drc_test_provider_matched_length.cpp
+@@ -64,6 +64,7 @@ private:
+                      const std::vector<CONNECTION>& aMatchedConnections );
+     void mergeSignalChains( std::vector<CONNECTION>& aConnections, DRC_RULE* aRule );
+     void reportUnmeasuredChains();
++    void reportChainsWithoutDelay();
+ 
+     void checkViaCounts( const DRC_CONSTRAINT& aConstraint,
+                          const std::vector<CONNECTION>& aMatchedConnections );
+@@ -77,6 +78,8 @@ private:
+     {
+         std::vector<wxString> problems;
+         BOARD_CONNECTED_ITEM* item = nullptr;   ///< one of its items on this board
++        std::vector<wxString> noDelay;          ///< its nets here that count 0 ps, for a rule by delay
++        bool                  tooLong = false;  ///< by delay, already without those
+     };
+ 
+     std::map<size_t, CHAIN_LOOKED_AT> m_chains;
+@@ -121,6 +124,12 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::checkLengths( const DRC_CONSTRAINT& aCons
+             }
+             else if( aConstraint.GetValue().HasMax() && ent.totalDelay > aConstraint.GetValue().Max() )
+             {
++                for( auto& [index, looked] : m_chains )
++                {
++                    if( looked.item && ent.items.count( looked.item ) )
++                        looked.tooLong = true;
++                }
++
+                 maxViolation = true;
+                 maxLen = aConstraint.GetValue().Max();
+             }
+@@ -447,6 +456,9 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION
+         if( !sum.items.empty() )
+             looked.item = *sum.items.begin();
+ 
++        if( delay )
++            looked.noDelay = SIGNAL_CHAINS::WithoutDelay( m_board, chains[chainIndex].m_Nets );
++
+         if( !remote.Problems.empty() )
+         {
+             looked.problems = remote.Problems;
+@@ -530,6 +542,35 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::reportUnmeasuredChains()
+ }
+ 
+ 
++/// iS1 ECAD Editor: KiCad counts 0 ps for a track whose net class has no profile with a delay for its layer.
++/// A maximum is then kept without anything having been measured. A warning for each chain; none where what was
++/// measured is too much already, which is an error.
++void DRC_TEST_PROVIDER_MATCHED_LENGTH::reportChainsWithoutDelay()
++{
++    const std::vector<SIGNAL_CHAIN>& chains = m_board->GetDesignSettings().m_SignalChains;
++
++    for( const auto& [index, looked] : m_chains )
++    {
++        if( looked.noDelay.empty() || looked.tooLong || !looked.item )
++            continue;
++
++        if( m_drcEngine->IsErrorLimitExceeded( DRCE_MISSING_TUNING_PROFILE ) )
++            return;
++
++        wxString why;
++
++        for( const wxString& net : looked.noDelay )
++            why << ( why.IsEmpty() ? wxS( "" ) : wxS( "; " ) ) << net;
++
++        std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_MISSING_TUNING_PROFILE );
++        drcItem->SetErrorMessage( wxString::Format( _( "The delay of signal chain %s could not be checked: %s" ),
++                                                    chains[index].m_Name, why ) );
++        drcItem->SetItems( looked.item );
++        reportViolation( drcItem, looked.item->GetPosition(), looked.item->GetLayer() );
++    }
++}
++
++
+ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+ {
+     m_board = m_drcEngine->GetBoard();
+@@ -727,6 +768,7 @@ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+         }
+ 
+         reportUnmeasuredChains();
++        reportChainsWithoutDelay();
+     }
+ 
+     return !m_drcEngine->IsCancelled();
+diff --git a/pcbnew/signal_chains.cpp b/pcbnew/signal_chains.cpp
+index f03857b..a3f5af5 100644
+--- a/pcbnew/signal_chains.cpp
++++ b/pcbnew/signal_chains.cpp
+@@ -30,11 +30,14 @@
+ #include <board_design_settings.h>
+ #include <footprint.h>
+ #include <ki_exception.h>
++#include <netclass.h>
+ #include <netinfo.h>
+ #include <pad.h>
+ #include <pcb_field.h>
+ #include <pgm_base.h>
+ #include <project.h>
++#include <project/project_file.h>
++#include <project/tuning_profiles.h>
+ #include <settings/settings_manager.h>
+ #include <pcb_track.h>
+ #include <zone.h>
+@@ -481,6 +484,59 @@ SIGNAL_CHAINS::REMOTE_PART SIGNAL_CHAINS::MeasureRemoteChecked( BOARD* aBoard, c
+ }
+ 
+ 
++std::vector<wxString> SIGNAL_CHAINS::WithoutDelay( BOARD* aBoard, const std::vector<wxString>& aNets )
++{
++    std::vector<wxString> found;
++
++    for( const wxString& name : aNets )
++    {
++        NETINFO_ITEM* net = aBoard ? aBoard->FindNet( name ) : nullptr;
++
++        if( !net || net->GetNetCode() <= 0 )
++            continue;
++
++        const PCB_LAYER_ID layer = layerWithoutDelay( aBoard, net->GetNetCode() );
++
++        if( layer == UNDEFINED_LAYER )
++            continue;
++
++        const NETCLASS* netclass = net->GetNetClass();
++        const wxString  className = netclass ? netclass->GetHumanReadableName() : wxString( wxS( "Default" ) );
++        const wxString  profile = netclass ? netclass->GetTuningProfile() : wxString();
++
++        // The profile may have its delays, and KiCad counts them only with this switched on.
++        bool off = false;
++
++        if( const PROJECT* project = aBoard->GetProject(); project && !profile.IsEmpty() )
++        {
++            for( const TUNING_PROFILE& p : project->GetProjectFile().TuningProfileParameters()->GetTuningProfiles() )
++                off |= p.m_ProfileName == profile && !p.m_EnableTimeDomainTuning;
++        }
++
++        if( off )
++        {
++            found.push_back( wxString::Format( _( "net %s: \"Enable time domain tuning\" is off in the impedance "
++                                                  "profile %s of its net class %s, so there is no delay for layer %s" ),
++                                               name, profile, className, aBoard->GetLayerName( layer ) ) );
++        }
++        else if( profile.IsEmpty() )
++        {
++            found.push_back( wxString::Format( _( "net %s: its net class %s has no impedance profile, so there is no "
++                                                  "delay for layer %s" ),
++                                               name, className, aBoard->GetLayerName( layer ) ) );
++        }
++        else
++        {
++            found.push_back( wxString::Format( _( "net %s: the impedance profile %s of its net class %s gives no delay "
++                                                  "for layer %s" ),
++                                               name, profile, className, aBoard->GetLayerName( layer ) ) );
++        }
++    }
++
++    return found;
++}
++
++
+ void SIGNAL_CHAINS::MeasureRemoteDelays( bool aMeasure )
+ {
+     s_remoteDelays = aMeasure;
+diff --git a/pcbnew/signal_chains.h b/pcbnew/signal_chains.h
+index d7ed06d..431aea7 100644
+--- a/pcbnew/signal_chains.h
++++ b/pcbnew/signal_chains.h
+@@ -64,6 +64,12 @@ struct REMOTE_PART
+  */
+ REMOTE_PART MeasureRemoteChecked( BOARD* aBoard, const std::vector<wxString>& aNets, bool aDelay );
+ 
++/**
++ * The nets of this board whose delay isn't known: their tracks count 0 ps. A sentence for each, with its
++ * net class, what is missing there and the layer. (A net without tracks is no matter of this.)
++ */
++std::vector<wxString> WithoutDelay( BOARD* aBoard, const std::vector<wxString>& aNets );
++
+ /**
+  * Whether the delay on another board is measured. It needs that board's own project (its net classes
+  * and tuning profiles), which has to be loaded beside the open one. Only the check's worker, whose files

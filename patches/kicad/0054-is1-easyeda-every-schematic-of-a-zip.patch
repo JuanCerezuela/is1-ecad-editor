@@ -1,0 +1,348 @@
+iS1: every schematic of an EasyEDA archive is imported, not the first one alone (B-197)
+
+What was wrong: EasyEDA's .zip of a project holds one .json for each schematic document. KiCad's importer took the first it met and never
+looked at the others: their sheets were missing without a word.
+
+What it changes:
+- The sheets of all schematic documents that lie side by side in an archive go into one list, which the importer already knows (a document with
+  several sheets): each becomes a sheet of its own below the root. An archive in the archive is another project (EasyEDA's backup) and never
+  joined: the first one with a schematic is taken, as before, and the report names the others. A file that can't be read is named, too.
+- A sheet never gets a file name that is there already: another sheet's of the same title ("Sheet_1"), the root's (named like the project),
+  another design's in the folder. The names are compared as the files have them, upper and lower case alike.
+- A document's type is read first, so a board or footprint with something odd in it doesn't stop the schematic.
+- A schematic without a list of sheets has a message, a sheet without a drawing a line in the report: both crashed.
+
+When it is KiCad's own way: a .json, and an archive with one schematic, with names that are free. Not compiled yet.
+
+diff --git a/eeschema/sch_io/easyeda/sch_io_easyeda.cpp b/eeschema/sch_io/easyeda/sch_io_easyeda.cpp
+--- a/eeschema/sch_io/easyeda/sch_io_easyeda.cpp
++++ b/eeschema/sch_io/easyeda/sch_io_easyeda.cpp
+@@ -34,6 +34,8 @@
+ #include <string_utils.h>
+ #include <reporter.h>
+ #include <wildcards_and_files_ext.h>
++#include <set>
++#include <wx/dir.h>
+ #include <wx/log.h>
+ #include <wx/stdstream.h>
+ #include <wx/zipstrm.h>
+@@ -43,9 +45,60 @@
+ #include <wx/wfstream.h>
+ 
+ 
++/** iS1: a document's type without the rest of it, so that a board or footprint with something odd in it stops nothing here. */
++static EASYEDA::DOC_TYPE docTypeOf( const nlohmann::json& aJs )
++{
++    if( !aJs.is_object() )
++        return EASYEDA::DOC_TYPE::UNKNOWN;
++
++    auto type = aJs.find( "docType" );
++
++    if( type == aJs.end() || type->is_null() )
++    {
++        auto head = aJs.find( "head" );
++
++        if( head == aJs.end() || !head->is_object() )
++            return EASYEDA::DOC_TYPE::UNKNOWN;
++
++        type = head->find( "docType" );
++
++        if( type == head->end() )
++            return EASYEDA::DOC_TYPE::UNKNOWN;
++    }
++
++    EASYEDA::DOC_TYPE out = EASYEDA::DOC_TYPE::UNKNOWN;
++    EASYEDA::from_json( *type, out );
++    return out;
++}
++
++
++/** iS1: the document of a sheet of a schematic; none: it has no drawing (said in the report). */
++static std::optional<EASYEDA::DOCUMENT> sheetDrawing( const EASYEDA::DOCUMENT& aSheet )
++{
++    if( !aSheet.dataStr || aSheet.dataStr->is_null() )
++        return std::nullopt;
++
++    return aSheet.dataStr->get<EASYEDA::DOCUMENT>();
++}
++
++
++/** iS1: the sheets; a document without a list of them has a message instead of a crash. */
++static const std::vector<EASYEDA::DOCUMENT>& sheetsOf( const EASYEDA::DOCUMENT_SCHEMATICS& aDoc )
++{
++    if( !aDoc.schematics )
++        THROW_IO_ERROR( _( "The EasyEDA schematic has no list of sheets." ) );
++
++    return *aDoc.schematics;
++}
++
++
++/**
++ * iS1: aNotes gets what the user has to know: what of the archive was joined, left out or couldn't be read (B-197).
++ */
+ static bool FindSchFileInStream( const wxString& aName, wxInputStream& aStream,
+                                  nlohmann::json& aOut, EASYEDA::DOCUMENT& aDoc,
+-                                 EASYEDA::DOC_TYPE& aDocType )
++                                 EASYEDA::DOC_TYPE& aDocType, std::vector<wxString>* aNotes = nullptr,
++                                 int aDepth = 0 )
+ {
+     if( aName.Lower().EndsWith( wxS( ".json" ) ) )
+     {
+@@ -53,26 +106,25 @@
+         nlohmann::json   js = nlohmann::json::parse( sin, nullptr, false );
+ 
+         if( js.is_discarded() )
+-            return false;
++        {
++            if( aNotes )
++                aNotes->push_back( wxString::Format( wxS( "%s can't be read and was left out." ), aName ) );
+ 
+-        EASYEDA::DOCUMENT doc = js.get<EASYEDA::DOCUMENT>();
+-        EASYEDA::DOC_TYPE type;
++            return false;
++        }
+ 
+-        if( doc.docType )
+-            type = *doc.docType;
+-        else
+-            type = doc.head.docType;
++        EASYEDA::DOC_TYPE type = docTypeOf( js );
+ 
+         if( type == EASYEDA::DOC_TYPE::SCHEMATIC_SHEET || type == EASYEDA::DOC_TYPE::SCHEMATIC_LIST
+             || type == EASYEDA::DOC_TYPE::SYMBOL )
+         {
+-            aOut = js;
+-            aDoc = doc;
++            aDoc = js.get<EASYEDA::DOCUMENT>();
++            aOut = std::move( js );
+             aDocType = type;
+             return true;
+         }
+     }
+-    else if( aName.Lower().EndsWith( wxS( ".zip" ) ) )
++    else if( aName.Lower().EndsWith( wxS( ".zip" ) ) && aDepth < 3 )
+     {
+         std::shared_ptr<wxZipEntry> entry;
+         wxZipInputStream            zip( aStream );
+@@ -80,13 +132,69 @@
+         if( !zip.IsOk() )
+             return false;
+ 
++        auto hasSheets = []( const nlohmann::json& aJs )
++        {
++            auto it = aJs.find( "schematics" );
++            return it != aJs.end() && it->is_array();
++        };
++
++        // iS1: the first schematic, as in KiCad, and with it the others that lie beside it: they are one project's (B-197).
++        // An archive in the archive is a project of its own (EasyEDA's backup): never joined with another one.
++        bool                  found = false;
++        bool                  foundIsProject = false;
++        int                   joined = 1;
++        std::vector<wxString> notes;
++
+         while( entry.reset( zip.GetNextEntry() ), entry.get() != NULL )
+         {
+-            wxString name = entry->GetName();
++            const wxString        name = entry->GetName();
++            const bool            isProject = !name.Lower().EndsWith( wxS( ".json" ) );
++            nlohmann::json        js;
++            EASYEDA::DOCUMENT     doc;
++            EASYEDA::DOC_TYPE     type;
++            std::vector<wxString> inner;
++
++            if( !FindSchFileInStream( name, zip, js, doc, type, &inner, aDepth + 1 ) )
++            {
++                notes.insert( notes.end(), inner.begin(), inner.end() );
++                continue;
++            }
++
++            if( !found || ( !hasSheets( aOut ) && hasSheets( js ) ) )
++            {
++                aOut = std::move( js );
++                aDoc = doc;
++                aDocType = type;
++                found = true;
++                foundIsProject = isProject;
++                notes.insert( notes.end(), inner.begin(), inner.end() );
++            }
++            else if( !foundIsProject && !isProject && hasSheets( aOut ) && hasSheets( js ) )
++            {
++                for( nlohmann::json& sheet : js["schematics"] )
++                    aOut["schematics"].push_back( std::move( sheet ) );
+ 
+-            if( FindSchFileInStream( name, zip, aOut, aDoc, aDocType ) )
+-                return true;
++                joined++;
++            }
++            else if( type != EASYEDA::DOC_TYPE::SYMBOL )
++            {
++                notes.push_back( wxString::Format( wxS( "%s holds another schematic, which was not imported: import it by itself." ),
++                                                   name ) );
++            }
+         }
++
++        if( joined > 1 )
++        {
++            notes.push_back( wxString::Format( wxS( "%d schematics of the archive are sheets of one schematic now. "
++                                                    "Where two of them use the same reference (R1) or net name, "
++                                                    "KiCad takes it for one: check with ERC." ),
++                                               joined ) );
++        }
++
++        if( aNotes )
++            aNotes->insert( aNotes->end(), notes.begin(), notes.end() );
++
++        return found;
+     }
+ 
+     return false;
+@@ -154,7 +262,7 @@
+         {
+             EASYEDA::DOCUMENT_SCHEMATICS schDoc = js.get<EASYEDA::DOCUMENT_SCHEMATICS>();
+ 
+-            for( const EASYEDA::DOCUMENT& subDoc : *schDoc.schematics )
++            for( const EASYEDA::DOCUMENT& subDoc : sheetsOf( schDoc ) )
+             {
+                 if( subDoc.docType )
+                 {
+@@ -167,7 +275,12 @@
+                         continue;
+                 }
+ 
+-                EASYEDA::DOCUMENT dataStrDoc = subDoc.dataStr->get<EASYEDA::DOCUMENT>();
++                const std::optional<EASYEDA::DOCUMENT> drawing = sheetDrawing( subDoc );
++
++                if( !drawing )
++                    continue;
++
++                const EASYEDA::DOCUMENT& dataStrDoc = *drawing;
+ 
+                 for( wxString shap : dataStrDoc.shape )
+                 {
+@@ -331,7 +444,7 @@
+         {
+             EASYEDA::DOCUMENT_SCHEMATICS schDoc = js.get<EASYEDA::DOCUMENT_SCHEMATICS>();
+ 
+-            for( const EASYEDA::DOCUMENT& subDoc : *schDoc.schematics )
++            for( const EASYEDA::DOCUMENT& subDoc : sheetsOf( schDoc ) )
+             {
+                 if( subDoc.docType )
+                 {
+@@ -344,7 +457,12 @@
+                         continue;
+                 }
+ 
+-                EASYEDA::DOCUMENT dataStrDoc = subDoc.dataStr->get<EASYEDA::DOCUMENT>();
++                const std::optional<EASYEDA::DOCUMENT> drawing = sheetDrawing( subDoc );
++
++                if( !drawing )
++                    continue;
++
++                const EASYEDA::DOCUMENT& dataStrDoc = *drawing;
+ 
+                 for( wxString shap : dataStrDoc.shape )
+                 {
+@@ -504,7 +622,8 @@
+ }
+ 
+ 
+-static void LoadSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet, const wxString& aFileName )
++static void LoadSchematic( SCHEMATIC* aSchematic, SCH_SHEET* aRootSheet, const wxString& aFileName,
++                           REPORTER* aReporter )
+ {
+     SCH_EASYEDA_PARSER parser( nullptr, nullptr );
+ 
+@@ -514,20 +633,43 @@
+         nlohmann::json     js;
+         EASYEDA::DOCUMENT  topDoc;
+         EASYEDA::DOC_TYPE  topDocType;
++        std::vector<wxString> notes;
+ 
+-        if( !FindSchFileInStream( aFileName, in, js, topDoc, topDocType ) )
++        if( !FindSchFileInStream( aFileName, in, js, topDoc, topDocType, &notes ) )
+         {
+             THROW_IO_ERROR( wxString::Format( _( "Unable to find a valid schematic file in '%s'" ),
+                                               aFileName ) );
+         }
+ 
++        for( const wxString& note : notes )
++        {
++            if( aReporter )
++                aReporter->Report( note, RPT_SEVERITY_WARNING );
++        }
++
+         if( topDocType == EASYEDA::DOC_TYPE::SCHEMATIC_SHEET
+             || topDocType == EASYEDA::DOC_TYPE::SCHEMATIC_LIST )
+         {
+             int                          pageNum = 1;
+             EASYEDA::DOCUMENT_SCHEMATICS schDoc = js.get<EASYEDA::DOCUMENT_SCHEMATICS>();
+ 
+-            for( const EASYEDA::DOCUMENT& subDoc : *schDoc.schematics )
++            // iS1: every sheet a file of its own, and none that is there already: the root's (named like the project), another design's
++            // in this folder, another sheet's of the same title. Upper and lower case are one name on Windows.
++            std::set<wxString> usedNames{ aSchematic->Project().GetProjectName().Lower() };
++            wxArrayString      there;
++
++            if( wxDir::Exists( wxFileName( aFileName ).GetPath() ) )
++                wxDir::GetAllFiles( wxFileName( aFileName ).GetPath(), &there, wxEmptyString, wxDIR_FILES | wxDIR_HIDDEN );
++
++            for( const wxString& path : there )
++            {
++                wxFileName fn( path );
++
++                if( fn.GetExt().Lower() == wxString::FromUTF8( FILEEXT::KiCadSchematicFileExtension ) )
++                    usedNames.insert( fn.GetName().Lower() );
++            }
++
++            for( const EASYEDA::DOCUMENT& subDoc : sheetsOf( schDoc ) )
+             {
+                 if( subDoc.docType )
+                 {
+@@ -540,14 +682,35 @@
+                         continue;
+                 }
+ 
+-                EASYEDA::DOCUMENT dataStrDoc = subDoc.dataStr->get<EASYEDA::DOCUMENT>();
++                const std::optional<EASYEDA::DOCUMENT> drawing = sheetDrawing( subDoc );
++
++                if( !drawing )
++                {
++                    if( aReporter )
++                    {
++                        aReporter->Report( wxString::Format( wxS( "Sheet '%s' has no drawing in the file and was left out." ),
++                                                             subDoc.title ),
++                                           RPT_SEVERITY_WARNING );
++                    }
++
++                    continue;
++                }
++
++                const EASYEDA::DOCUMENT& dataStrDoc = *drawing;
+ 
+                 if( schDoc.schematics->size() > 1 )
+                 {
+                     wxString sheetTitle =
+                             !subDoc.title.empty() ? subDoc.title : ( wxString() << pageNum );
+ 
+-                    wxString sheetBaseName = EscapeString( sheetTitle, CTX_FILENAME );
++                    const wxString title = sheetTitle;
++                    wxString       sheetBaseName = EscapeString( sheetTitle, CTX_FILENAME );
++
++                    for( int n = 2; !usedNames.insert( sheetBaseName.Lower() ).second; ++n )
++                    {
++                        sheetTitle = wxString::Format( wxS( "%s (%d)" ), title, n );
++                        sheetBaseName = EscapeString( sheetTitle, CTX_FILENAME );
++                    }
+ 
+                     wxFileName sheetFname( aFileName );
+                     sheetFname.SetFullName(
+@@ -644,7 +807,7 @@
+         const_cast<KIID&>( rootSheet->m_Uuid ) = screen->GetUuid();
+     }
+ 
+-    LoadSchematic( aSchematic, rootSheet, aFileName );
++    LoadSchematic( aSchematic, rootSheet, aFileName, m_reporter );
+     aSchematic->CurrentSheet().UpdateAllScreenReferences();
+ 
+     return rootSheet;

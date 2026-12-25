@@ -1,0 +1,565 @@
+iS1: DRC says which signal chain could not be measured, and measures delays on other boards
+
+A chain's part on another board of the project counted 0 when that board was missing or damaged, when its net was gone or had no tracks, and
+its delay was never counted. A chain that is too long, or a match group that isn't one, passed without a word. Each such chain is an error now,
+"Signal chain X could not be checked: ...", with the reason for each net; a minimum and a match group aren't judged by what isn't whole.
+The check that the page asks for in the editor itself (web/drc-boards.ts) names such chains on its own, so there the engine doesn't.
+In the check's worker the delay on another board is measured with that board's own project (net classes, impedance profiles). In the editor
+it isn't: that project would have to be loaded beside the open one.
+
+diff --git a/pcbnew/drc/drc_test_provider_matched_length.cpp b/pcbnew/drc/drc_test_provider_matched_length.cpp
+index 78cc4b1..a9cdbf8 100644
+--- a/pcbnew/drc/drc_test_provider_matched_length.cpp
++++ b/pcbnew/drc/drc_test_provider_matched_length.cpp
+@@ -62,7 +62,8 @@ private:
+                        const std::vector<CONNECTION>& aMatchedConnections );
+     void checkSkews( const DRC_CONSTRAINT& aConstraint,
+                      const std::vector<CONNECTION>& aMatchedConnections );
+-    void mergeSignalChains( std::vector<CONNECTION>& aConnections );
++    void mergeSignalChains( std::vector<CONNECTION>& aConnections, DRC_RULE* aRule );
++    void reportUnmeasuredChains();
+ 
+     void checkViaCounts( const DRC_CONSTRAINT& aConstraint,
+                          const std::vector<CONNECTION>& aMatchedConnections );
+@@ -70,6 +71,16 @@ private:
+ private:
+     BOARD*            m_board;
+     DRC_LENGTH_REPORT m_report;
++
++    // iS1 ECAD Editor: a chain of which a part can't be measured is an error of its own, once.
++    struct CHAIN_LOOKED_AT
++    {
++        std::vector<wxString> problems;
++        BOARD_CONNECTED_ITEM* item = nullptr;   ///< one of its items on this board
++    };
++
++    std::map<size_t, CHAIN_LOOKED_AT> m_chains;
++    std::set<wxString>                m_incomplete;   ///< the names of those connections
+ };
+ 
+ void DRC_TEST_PROVIDER_MATCHED_LENGTH::checkLengths( const DRC_CONSTRAINT& aConstraint,
+@@ -87,7 +98,9 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::checkLengths( const DRC_CONSTRAINT& aCons
+ 
+         if( !isTimeDomain )
+         {
+-            if( aConstraint.GetValue().HasMin() && ent.total < aConstraint.GetValue().Min() )
++            // (Too short says nothing where a part isn't counted; too long without it is too long.)
++            if( aConstraint.GetValue().HasMin() && ent.total < aConstraint.GetValue().Min()
++                && !m_incomplete.count( ent.netname ) )
+             {
+                 minViolation = true;
+                 minLen = aConstraint.GetValue().Min();
+@@ -100,7 +113,8 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::checkLengths( const DRC_CONSTRAINT& aCons
+         }
+         else
+         {
+-            if( aConstraint.GetValue().HasMin() && ent.totalDelay < aConstraint.GetValue().Min() )
++            if( aConstraint.GetValue().HasMin() && ent.totalDelay < aConstraint.GetValue().Min()
++                && !m_incomplete.count( ent.netname ) )
+             {
+                 minViolation = true;
+                 minLen = aConstraint.GetValue().Min();
+@@ -326,8 +340,11 @@ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::Run()
+ }
+ 
+ 
+-void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION>& aConnections )
++void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION>& aConnections,
++                                                          DRC_RULE* aRule )
+ {
++    m_incomplete.clear();
++
+     const std::vector<SIGNAL_CHAIN>& chains = m_board->GetDesignSettings().m_SignalChains;
+ 
+     if( chains.empty() )
+@@ -394,16 +411,46 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION
+             sum.from = sum.to = chain.m_Name;
+     }
+ 
++    // What this rule compares: lengths, delays, or neither (a rule for the number of vias).
++    bool compared = false;
++    bool delay = false;
++
++    for( DRC_CONSTRAINT_T type : { LENGTH_CONSTRAINT, SKEW_CONSTRAINT } )
++    {
++        std::optional<DRC_CONSTRAINT> constraint = aRule->FindConstraint( type );
++
++        if( constraint && constraint->GetSeverity() != RPT_SEVERITY_IGNORE )
++        {
++            compared = true;
++            delay |= constraint->GetOption( DRC_CONSTRAINT::OPTIONS::TIME_DOMAIN );
++        }
++    }
++
+     // iS1 ECAD Editor: a chain through a connector to another board of the project adds its nets'
+-    // routed length there (signal_chains.cpp).
++    // routed length there, and their delay where it is known (signal_chains.cpp).
+     for( const auto& [chainIndex, mergedAt] : mergedIndex )
+     {
+-        const int64_t remote = SIGNAL_CHAINS::MeasureRemote( m_board, chains[chainIndex].m_Nets );
++        CONNECTION&                      sum = merged[mergedAt];
++        const SIGNAL_CHAINS::REMOTE_PART remote =
++                SIGNAL_CHAINS::MeasureRemoteChecked( m_board, chains[chainIndex].m_Nets, compared && delay );
++
++        sum.totalRoute += static_cast<double>( remote.Length );
++        sum.total += static_cast<double>( remote.Length );
++        sum.totalRouteDelay += static_cast<double>( remote.Delay );
++        sum.totalDelay += static_cast<double>( remote.Delay );
++
++        CHAIN_LOOKED_AT& looked = m_chains[chainIndex];
++
++        if( !compared )
++            continue;
+ 
+-        if( remote > 0 )
++        if( !sum.items.empty() )
++            looked.item = *sum.items.begin();
++
++        if( !remote.Problems.empty() )
+         {
+-            merged[mergedAt].totalRoute += static_cast<double>( remote );
+-            merged[mergedAt].total += static_cast<double>( remote );
++            looked.problems = remote.Problems;
++            m_incomplete.insert( sum.netname );
+         }
+     }
+ 
+@@ -411,10 +458,84 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION
+ }
+ 
+ 
++/// iS1 ECAD Editor: what counts 0 without being so must not make a chain pass.
++void DRC_TEST_PROVIDER_MATCHED_LENGTH::reportUnmeasuredChains()
++{
++    if( !SIGNAL_CHAINS::ReportsUnmeasured() )
++        return;
++
++    const std::vector<SIGNAL_CHAIN>& chains = m_board->GetDesignSettings().m_SignalChains;
++
++    // As DRC_ENGINE makes its rules of the chains: a group is compared from two chains on, with a tolerance.
++    std::map<wxString, std::pair<int, int>> groups;   // chains, smallest tolerance
++    std::map<wxString, bool>                groupDelay;
++
++    for( const SIGNAL_CHAIN& chain : chains )
++    {
++        if( chain.m_Group.IsEmpty() )
++            continue;
++
++        auto& [count, tolerance] = groups[chain.m_Group];
++        ++count;
++
++        if( chain.m_GroupTolerance > 0 && ( tolerance == 0 || chain.m_GroupTolerance < tolerance ) )
++        {
++            tolerance = chain.m_GroupTolerance;
++            groupDelay[chain.m_Group] = chain.m_TimeDomain;
++        }
++    }
++
++    for( size_t ii = 0; ii < chains.size(); ++ii )
++    {
++        const SIGNAL_CHAIN& chain = chains[ii];
++        const bool          limited = chain.m_Min > 0 || chain.m_Max > 0;
++        const bool          inGroup = !chain.m_Group.IsEmpty() && groups[chain.m_Group].first > 1
++                                      && groups[chain.m_Group].second > 0;
++
++        // A limited chain that no item of this board belongs to: its rule was never asked.
++        if( !m_chains.count( ii ) && ( limited || inGroup ) )
++        {
++            const bool delay = ( limited && chain.m_TimeDomain ) || ( inGroup && groupDelay[chain.m_Group] );
++            m_chains[ii].problems = SIGNAL_CHAINS::MeasureRemoteChecked( m_board, chain.m_Nets, delay ).Problems;
++        }
++    }
++
++    for( const auto& [index, looked] : m_chains )
++    {
++        if( looked.problems.empty() )
++            continue;
++
++        if( m_drcEngine->IsErrorLimitExceeded( DRCE_LENGTH_OUT_OF_RANGE ) )
++            return;
++
++        wxString why;
++
++        for( const wxString& problem : looked.problems )
++            why << ( why.IsEmpty() ? wxS( "" ) : wxS( "; " ) ) << problem;
++
++        std::shared_ptr<DRC_ITEM> drcItem = DRC_ITEM::Create( DRCE_LENGTH_OUT_OF_RANGE );
++        drcItem->SetErrorMessage( wxString::Format( _( "Signal chain %s could not be checked: %s" ),
++                                                    chains[index].m_Name, why ) );
++
++        if( looked.item )
++        {
++            drcItem->SetItems( looked.item );
++            reportViolation( drcItem, looked.item->GetPosition(), looked.item->GetLayer() );
++        }
++        else
++        {
++            reportViolation( drcItem, VECTOR2I(), UNDEFINED_LAYER );
++        }
++    }
++}
++
++
+ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+ {
+     m_board = m_drcEngine->GetBoard();
+     m_report.Clear();
++    m_chains.clear();
++    m_incomplete.clear();
+ 
+     if( !aDelayReportMode )
+     {
+@@ -549,7 +670,7 @@ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+ 
+             // iS1 ECAD Editor: the nets of a signal chain are measured as one connection (driver to
+             // receiver through its series parts), named after the chain.
+-            mergeSignalChains( matchedConnections );
++            mergeSignalChains( matchedConnections, rule );
+ 
+             std::sort( matchedConnections.begin(), matchedConnections.end(),
+                        [] ( const CONNECTION&a, const CONNECTION&b ) -> int
+@@ -586,13 +707,26 @@ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+             std::optional<DRC_CONSTRAINT> skewConstraint = rule->FindConstraint( SKEW_CONSTRAINT );
+ 
+             if( skewConstraint && skewConstraint->GetSeverity() != RPT_SEVERITY_IGNORE )
+-                checkSkews( *skewConstraint, matchedConnections );
++            {
++                // A chain that isn't whole is no measure for the others of its group, nor they for it.
++                std::vector<CONNECTION> whole;
++
++                for( const CONNECTION& ent : matchedConnections )
++                {
++                    if( !m_incomplete.count( ent.netname ) )
++                        whole.push_back( ent );
++                }
++
++                checkSkews( *skewConstraint, whole );
++            }
+ 
+             std::optional<DRC_CONSTRAINT> viaCountConstraint = rule->FindConstraint( VIA_COUNT_CONSTRAINT );
+ 
+             if( viaCountConstraint && viaCountConstraint->GetSeverity() != RPT_SEVERITY_IGNORE )
+                 checkViaCounts( *viaCountConstraint, matchedConnections );
+         }
++
++        reportUnmeasuredChains();
+     }
+ 
+     return !m_drcEngine->IsCancelled();
+diff --git a/pcbnew/signal_chains.cpp b/pcbnew/signal_chains.cpp
+index b2793c0..f03857b 100644
+--- a/pcbnew/signal_chains.cpp
++++ b/pcbnew/signal_chains.cpp
+@@ -33,6 +33,9 @@
+ #include <netinfo.h>
+ #include <pad.h>
+ #include <pcb_field.h>
++#include <pgm_base.h>
++#include <project.h>
++#include <settings/settings_manager.h>
+ #include <pcb_track.h>
+ #include <zone.h>
+ #include <length_delay_calculation/length_delay_calculation.h>
+@@ -57,10 +60,27 @@ struct LOADED_BOARD
+     time_t                 Modified = 0;
+     wxULongLong            Size = 0;
+     std::shared_ptr<BOARD> Board;
++    PROJECT*               Project = nullptr;   ///< its own, loaded for its delays (withProject())
++    bool                   ProjectTried = false;
+ };
+ 
+ std::mutex                            s_boardsMutex;
+ std::map<wxString, LOADED_BOARD>      s_boards;
++bool                                  s_remoteDelays = false;
++bool                                  s_reportUnmeasured = true;
++
++
++/// The board lets go of its project, and the project is unloaded.
++void dropProject( LOADED_BOARD& aLoaded )
++{
++    if( aLoaded.Board && aLoaded.Board->GetProject() )
++        aLoaded.Board->ClearProject();
++
++    if( aLoaded.Project )
++        Pgm().GetSettingsManager().UnloadProject( aLoaded.Project, false );
++
++    aLoaded.Project = nullptr;
++}
+ 
+ 
+ wxString folderOf( const BOARD* aBoard )
+@@ -119,6 +139,10 @@ std::shared_ptr<BOARD> projectBoard( const BOARD* aBoard, const wxString& aFile,
+         if( board )
+         {
+             board->SetFileName( path );
++
++            if( it != s_boards.end() )
++                dropProject( it->second );
++
+             s_boards[path] = { modified, size, board };
+         }
+ 
+@@ -139,6 +163,92 @@ std::shared_ptr<BOARD> projectBoard( const BOARD* aBoard, const wxString& aFile,
+ }
+ 
+ 
++/// A board from projectBoard() gets its own project, and with it its net classes and tuning profiles.
++/// @return false with aError when its delays can't be known.
++bool withProject( const std::shared_ptr<BOARD>& aOther, wxString& aError )
++{
++    if( !s_remoteDelays )
++    {
++        aError = _( "the delay on another board is not measured here" );
++        return false;
++    }
++
++    std::lock_guard<std::mutex> lock( s_boardsMutex );
++    auto                        it = s_boards.find( aOther->GetFileName() );
++
++    if( it == s_boards.end() || it->second.Board != aOther )
++    {
++        aError = _( "that board was loaded again meanwhile" );
++        return false;
++    }
++
++    LOADED_BOARD& loaded = it->second;
++    wxFileName    fn( aOther->GetFileName() );
++    fn.SetExt( wxS( "kicad_pro" ) );
++
++    if( !loaded.ProjectTried )
++    {
++        loaded.ProjectTried = true;
++        SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
++        const wxString    path = fn.GetFullPath();
++
++        // (A project that is open already belongs to the board being checked.)
++        if( fn.FileExists() && !mgr.GetProject( path ) )
++        {
++            const bool ok = mgr.LoadProject( path, false );
++            loaded.Project = mgr.GetProject( path );
++
++            if( ok && loaded.Project )
++            {
++                aOther->SetProject( loaded.Project );
++                aOther->SynchronizeNetsAndNetClasses( false );
++                aOther->SynchronizeTuningProfileProperties();
++            }
++            else
++            {
++                dropProject( loaded );
++            }
++        }
++    }
++
++    if( !loaded.Project )
++        aError = wxString::Format( _( "its project file %s is missing or can't be used" ), fn.GetFullName() );
++
++    return loaded.Project != nullptr;
++}
++
++
++/// The first copper layer on which the net's tracks have no delay in its tuning profile; UNDEFINED_LAYER: none.
++PCB_LAYER_ID layerWithoutDelay( BOARD* aBoard, int aNetCode )
++{
++    for( PCB_TRACK* track : aBoard->Tracks() )
++    {
++        if( track->GetNetCode() != aNetCode || track->Type() == PCB_VIA_T )
++            continue;
++
++        TUNING_PROFILE_GEOMETRY_CONTEXT ctx;
++        ctx.NetClass = track->GetEffectiveNetClass();
++        ctx.Layer = track->GetLayer();
++        ctx.Width = track->GetWidth();
++
++        if( !aBoard->GetLengthCalculation()->CanCalculateLengthForDelay( ctx ) )
++            return track->GetLayer();
++    }
++
++    return UNDEFINED_LAYER;
++}
++
++
++bool hasTracks( const BOARD* aBoard, int aNetCode )
++{
++    return std::any_of( aBoard->Tracks().begin(), aBoard->Tracks().end(),
++                        [&]( const PCB_TRACK* t )
++                        {
++                            return t->GetNetCode() == aNetCode && t->Type() != PCB_VIA_T;
++                        } );
++}
++
++
+ /// The other boards of aBoard's folder (file names).
+ std::vector<wxString> siblingBoards( const BOARD* aBoard )
+ {
+@@ -288,8 +398,17 @@ void SIGNAL_CHAINS::Measure( BOARD* aBoard, const std::vector<wxString>& aNets,
+ 
+ int64_t SIGNAL_CHAINS::MeasureRemote( BOARD* aBoard, const std::vector<wxString>& aNets )
+ {
++    return MeasureRemoteChecked( aBoard, aNets, false ).Length;
++}
++
++
++SIGNAL_CHAINS::REMOTE_PART SIGNAL_CHAINS::MeasureRemoteChecked( BOARD* aBoard, const std::vector<wxString>& aNets,
++                                                                bool aDelay )
++{
++    REMOTE_PART part;
++
+     if( !aBoard )
+-        return 0;
++        return part;
+ 
+     std::map<wxString, std::vector<wxString>> byBoard;
+ 
+@@ -297,36 +416,97 @@ int64_t SIGNAL_CHAINS::MeasureRemote( BOARD* aBoard, const std::vector<wxString>
+     {
+         wxString file, name;
+ 
+-        if( !aBoard->FindNet( net ) && SplitRemoteNet( net, file, name ) && file != fileNameOf( aBoard ) )
++        if( aBoard->FindNet( net ) )
++            continue;
++
++        if( SplitRemoteNet( net, file, name ) && file != fileNameOf( aBoard ) )
+             byBoard[file].push_back( name );
+     }
+ 
+-    int64_t length = 0;
+-
+     for( const auto& [file, names] : byBoard )
+     {
+-        std::shared_ptr<BOARD> other = projectBoard( aBoard, file, nullptr );
++        wxString               error;
++        std::shared_ptr<BOARD> other = projectBoard( aBoard, file, &error );
+ 
+         if( !other )
++        {
++            part.Problems.push_back( error.IsEmpty() ? wxString::Format( _( "the board %s could not be read" ), file )
++                                                     : error );
+             continue;
++        }
+ 
++        const bool    delays = aDelay && withProject( other, error );
+         std::set<int> netCodes;
+ 
+         for( const wxString& name : names )
+         {
+-            if( NETINFO_ITEM* net = other->FindNet( name ) )
++            NETINFO_ITEM* net = other->FindNet( name );
++
++            if( !net || net->GetNetCode() <= 0 )
++            {
++                part.Problems.push_back( wxString::Format( _( "the board %s has no net %s" ), file, name ) );
++                continue;
++            }
++
++            netCodes.insert( net->GetNetCode() );
++
++            if( !hasTracks( other.get(), net->GetNetCode() ) )
++            {
++                part.Problems.push_back(
++                        wxString::Format( _( "net %s has no tracks on the board %s yet" ), name, file ) );
++            }
++            else if( aDelay && !delays )
++            {
++                part.Problems.push_back( wxString::Format( _( "the delay of net %s on the board %s is not known: %s" ),
++                                                           name, file, error ) );
++            }
++            else if( aDelay )
+             {
+-                if( net->GetNetCode() > 0 )
+-                    netCodes.insert( net->GetNetCode() );
++                const PCB_LAYER_ID layer = layerWithoutDelay( other.get(), net->GetNetCode() );
++
++                if( layer != UNDEFINED_LAYER )
++                {
++                    part.Problems.push_back( wxString::Format(
++                            _( "the delay of net %s on the board %s is not known: its net class has no impedance "
++                               "profile with a delay for layer %s" ),
++                            name, file, other->GetLayerName( layer ) ) );
++                }
+             }
+         }
+ 
+-        int64_t otherLength = 0, unused = 0;
+-        measureNets( other.get(), netCodes, false, otherLength, unused );
+-        length += otherLength;
++        measureNets( other.get(), netCodes, delays, part.Length, part.Delay );
+     }
+ 
+-    return length;
++    return part;
++}
++
++
++void SIGNAL_CHAINS::MeasureRemoteDelays( bool aMeasure )
++{
++    s_remoteDelays = aMeasure;
++}
++
++
++void SIGNAL_CHAINS::ReportUnmeasured( bool aReport )
++{
++    s_reportUnmeasured = aReport;
++}
++
++
++bool SIGNAL_CHAINS::ReportsUnmeasured()
++{
++    return s_reportUnmeasured;
++}
++
++
++void SIGNAL_CHAINS::ForgetBoards()
++{
++    std::lock_guard<std::mutex> lock( s_boardsMutex );
++
++    for( auto& [path, loaded] : s_boards )
++        dropProject( loaded );
++
++    s_boards.clear();
+ }
+ 
+ 
+diff --git a/pcbnew/signal_chains.h b/pcbnew/signal_chains.h
+index 35583e7..d7ed06d 100644
+--- a/pcbnew/signal_chains.h
++++ b/pcbnew/signal_chains.h
+@@ -49,6 +49,38 @@ void Measure( BOARD* aBoard, const std::vector<wxString>& aNets, int64_t& aLengt
+ /// it measures on this board).
+ int64_t MeasureRemote( BOARD* aBoard, const std::vector<wxString>& aNets );
+ 
++/// What a chain's nets add on other boards of the project, and what could not be measured of them.
++struct REMOTE_PART
++{
++    int64_t               Length = 0;   ///< IU
++    int64_t               Delay = 0;    ///< attoseconds; only when asked for
++    std::vector<wxString> Problems;     ///< a sentence for each net that counts 0 without being so
++};
++
++/**
++ * MeasureRemote() for the design rules check: a net that can't be measured (its board is missing or
++ * can't be read, the net is gone, it has no tracks, its delay isn't known) is said, never counted as 0
++ * without a word.
++ */
++REMOTE_PART MeasureRemoteChecked( BOARD* aBoard, const std::vector<wxString>& aNets, bool aDelay );
++
++/**
++ * Whether the delay on another board is measured. It needs that board's own project (its net classes
++ * and tuning profiles), which has to be loaded beside the open one. Only the check's worker, whose files
++ * and settings are its own, does that; in the editor such a net is one that can't be measured.
++ */
++void MeasureRemoteDelays( bool aMeasure );
++
++/**
++ * Whether the design rules check reports a chain that can't be measured as an error (it does, unless
++ * told otherwise). The web page's own check, on the board in the editor, says so itself with its reason.
++ */
++void ReportUnmeasured( bool aReport );
++bool ReportsUnmeasured();
++
++/// Forget the project's other boards that were loaded, and their projects.
++void ForgetBoards();
++
+ /**
+  * A net of another board in a chain is written "<board file>:<net>", e.g.
+  * "daughter.kicad_pcb:/USB_D+": the board file in the same folder as this board.

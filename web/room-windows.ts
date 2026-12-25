@@ -17,10 +17,14 @@
 // - The channel has a name of its own (`channelOf`): a window whose editor is from before this (a tab left open over an update) shares with
 //   anybody who hears it and takes whatever it hears. It hears nothing of these windows, and they nothing of it.
 //
+// - A window at a board says so with a lock of its own, before its first word, and in each message (`here`): the document two windows shared goes
+//   again once nobody else is there (is1-late-release.ts).
+//
 // Copied to web/standalone/src/wasm/collab/is1-room-windows.ts by scripts/is1-ecad/rebrand.py; provider.ts uses it for the rooms of files.
 import * as Y from "yjs";
 import { REMOTE_ORIGIN, type Transport } from "./broadcast-transport";
 import type { RoomFile } from "./is1-room-files";
+import { heard, isHere, stand } from "./is1-window-stand";
 
 /** Never the room's own name: that is the channel of the editors before this. */
 export const channelOf = (room: string): string => `${room}#contents`;
@@ -99,6 +103,25 @@ const pageTurn = () =>
     c.port2.postMessage(0);
   });
 
+const ears = new Map<string, { hear(): void; bc?: BroadcastChannel }>();
+/**
+ * The document goes, and its channel stays as an ear: `hear` when a window it was shared with says something after all. Its own channel, for a message
+ * reaches only those that were open when it was sent. Called before the document's connection ends; returns the way to end it.
+ */
+export function hearLate(room: string, hear: () => void): () => void {
+  const ear: { hear(): void; bc?: BroadcastChannel } = { hear };
+  ears.set(room, ear);
+  return () => {
+    if (ears.get(room) === ear) ears.delete(room);
+    ear.bc?.close();
+  };
+}
+
+/** (Out here: made inside the connection, it would hold the document.) */
+const lateWord = (known: ReadonlySet<string>, hear: () => void) => (e: MessageEvent<Msg>) => {
+  if (e.data?.t === "update" && e.data.known.some((n) => known.has(n)) && new Uint8Array(e.data.u).length > 2) hear();
+};
+
 export function connectRoomWindows(doc: Y.Doc, room: string, file: RoomFile): RoomWindows {
   const bc = new BroadcastChannel(channelOf(room));
   let me: string = crypto.randomUUID();
@@ -107,8 +130,10 @@ export function connectRoomWindows(doc: Y.Doc, room: string, file: RoomFile): Ro
   const isKnown = (names: string[]) => names.some((n) => known.has(n));
   const learn = (names: string[]) => names.forEach((n) => known.add(n));
   let closed = false;
+  /** A board's: this window is there. */
+  const place = /\.kicad_pcb$/.test(room) ? stand(room) : null;
   const say = (m: Msg) => {
-    if (!closed) bc.postMessage(m);
+    if (!closed) bc.postMessage(place && isHere(room) ? { ...m, here: true } : m);
   };
 
   let contents = file.contents();
@@ -120,11 +145,20 @@ export function connectRoomWindows(doc: Y.Doc, room: string, file: RoomFile): Ro
       if (of === contents) return sum;
     }
   };
-  const endSaves = file.onSaved((saved) => {
+  const endSaves = file.onSaved((saved, quiet) => {
     contents = saved;
+    if (quiet) return;
     void saved.then((sum) => {
       if (sum && contents === saved) say({ t: "saved", known: [...known], file: sum });
     });
+  });
+
+  // Saved elsewhere while this window only waits for the sheet's document: asked again, with the contents it follows now. One that has a document
+  // keeps it: it is of the window it came from.
+  const endSteps = file.onStep?.(() => {
+    if (doc.store.clients.size) return;
+    contents = file.contents();
+    void ask(); // (nobody may answer: not `again`, or it would never be asked once more)
   });
 
   const onUpdate = (u: Uint8Array, origin: unknown) => {
@@ -150,6 +184,7 @@ export function connectRoomWindows(doc: Y.Doc, room: string, file: RoomFile): Ro
 
   bc.onmessage = (e: MessageEvent<Msg>) => {
     const m = e.data;
+    if (place && m?.t) heard(room, (m as { here?: unknown }).here === true);
     switch (m?.t) {
       case "query": {
         say({ t: "hold", from: me, to: m.from });
@@ -191,14 +226,14 @@ export function connectRoomWindows(doc: Y.Doc, room: string, file: RoomFile): Ro
         break;
       case "saved":
         if (!isKnown(m.known)) return;
-        contents = Promise.resolve(m.file);
-        file.took?.(m.file);
+        // Held (late-start.ts): KiCad here still has the file from before. Until that is settled this window vouches for neither of the two.
+        contents = Promise.resolve(file.took?.(m.file, !!doc.store.clients.size) === false ? null : m.file);
         break;
     }
   };
 
   const ask = () =>
-    now().then((mine) => {
+    (place ? place.there.then(now) : now()).then((mine) => {
       if (closed || mine === null) return;
       asked = mine;
       say({ t: "query", from: me, known: [...known], file: mine, sv: Y.encodeStateVector(doc) });
@@ -285,8 +320,14 @@ export function connectRoomWindows(doc: Y.Doc, room: string, file: RoomFile): Ro
       gone.abort();
       settled();
       endSaves();
+      endSteps?.();
       doc.off("update", onUpdate);
-      bc.close();
+      const ear = ears.get(room);
+      if (ear && !ear.bc) {
+        ear.bc = bc;
+        bc.onmessage = lateWord(new Set(known), ear.hear);
+      } else bc.close();
+      place?.leave();
     },
   };
 }

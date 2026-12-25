@@ -1,0 +1,122 @@
+iS1: the end of KiCad's opening is heard at once, and the engine's start is looked for more often
+
+Whether the engine was up, its window there and the board open was looked at
+every 200 ms, one after the other: 0.3 s on average, for every board (F-043).
+The engine gives a Promise of the opening; its end wakes the look now.
+
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index 222290b..4940aec 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -587,6 +587,7 @@ export async function driveProjectIntoTool(
+   const fsReady = await waitFor(
+     () => !!(win.FS && typeof win.FS.writeFile === "function"),
+     90000,
++    25, // iS1: looked often, for the project's files wait for it
+   );
+   if (!fsReady) throw new Error("runtime did not initialize (no FS) in 90s");
+ 
+diff --git a/web/standalone/src/wasm/open-flow.test.ts b/web/standalone/src/wasm/open-flow.test.ts
+index 7367e0b..a1d36c8 100644
+--- a/web/standalone/src/wasm/open-flow.test.ts
++++ b/web/standalone/src/wasm/open-flow.test.ts
+@@ -116,6 +116,45 @@ describe("openFileInTool settle gate", () => {
+   });
+ });
+ 
++describe("the end of an opening", () => {
++  it("is heard at once, without another look by the clock; before it, nothing is said", async () => {
++    vi.useFakeTimers();
++    try {
++      let busy = true, done!: (ok: boolean) => void, looks = 0;
++      const { win } = makeWin({ busy: () => (looks++, busy) });
++      (win.Module as unknown as { kicadOpenFile: () => unknown }).kicadOpenFile = () => new Promise((r) => (done = r));
++      let result: string | null = null;
++      void openFileInTool(win, "/p/board.kicad_pcb", { log }).then((r) => (result = r));
++      await vi.advanceTimersByTimeAsync(1050);
++      expect([result, looks]).toEqual([null, 6]);
++      busy = false;
++      done(true);
++      await vi.advanceTimersByTimeAsync(0);
++      expect(result).toBe("programmatic");
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++  it("a Promise that ends while the engine is still busy: looked at by the clock as before, never without a pause", async () => {
++    vi.useFakeTimers();
++    try {
++      let busy = true, looks = 0;
++      const { win } = makeWin({ busy: () => (looks++, busy) });
++      (win.Module as unknown as { kicadOpenFile: () => unknown }).kicadOpenFile = () => Promise.resolve(true);
++      let result: string | null = null;
++      void openFileInTool(win, "/p/board.kicad_pcb", { log }).then((r) => (result = r));
++      await vi.advanceTimersByTimeAsync(1000);
++      expect(result).toBe(null);
++      expect(looks).toBeLessThan(9);
++      busy = false;
++      await vi.advanceTimersByTimeAsync(200);
++      expect(result).toBe("programmatic");
++    } finally {
++      vi.useRealTimers();
++    }
++  });
++});
++
+ describe("KiCad has not opened the file", () => {
+   /** The engine's call: a Promise of whether it was opened; `dialog` is up until it is answered. */
+   function opening(dialog = false) {
+diff --git a/web/standalone/src/wasm/open-flow.ts b/web/standalone/src/wasm/open-flow.ts
+index beb1a89..fc0a8e1 100644
+--- a/web/standalone/src/wasm/open-flow.ts
++++ b/web/standalone/src/wasm/open-flow.ts
+@@ -52,9 +52,12 @@ async function waitFor<T>(
+     const v = fn();
+     if (v) return v as T;
+     if (performance.now() >= deadline) return null;
+-    await sleep(intervalMs);
++    const next = sleep(intervalMs);
++    await (wake ? Promise.race([next, wake.then(() => (wake = undefined), () => (wake = undefined))]) : next);
+   }
+ }
++/** iS1: how often it is looked whether the engine is up. Each look is a short walk through a list. */
++const LOOK_MS = 25;
+ 
+ function registry(win: ToolWindow): WxElementRegistry | undefined {
+   return win.wxElementRegistry;
+@@ -237,6 +240,8 @@ async function waitForOpenSettled(
+   log: (m: string) => void,
+   legacyTimeoutMs: number,
+   settleTimeoutMs = OPEN_SETTLE_TIMEOUT_MS,
++  /** iS1: the opening itself, when the engine gives a Promise of it: its end is heard at once. */
++  opening?: Promise<unknown>,
+ ): Promise<boolean> {
+   const mod = win.Module as { kicadOpenFileBusy?: () => boolean } | undefined;
+   const busyFn = mod?.kicadOpenFileBusy;
+@@ -244,6 +249,8 @@ async function waitForOpenSettled(
+     const settled = await waitFor(
+       () => !busyFn.call(mod) || inputDialogVisible(win),
+       settleTimeoutMs,
++      undefined,
++      opening,
+     );
+     if (!settled) {
+       log("[open] load chain never settled (kicadOpenFileBusy stuck) - giving up");
+@@ -279,6 +286,7 @@ export function waitForEditorFrame(win: ToolWindow, timeoutMs: number) {
+         (e) => /Frame$/.test(e.typeName) || e.name.endsWith("Frame"),
+       ),
+     timeoutMs + ICONS_WAIT_MS,
++    LOOK_MS,
+   );
+ }
+ 
+@@ -336,7 +344,8 @@ export async function openFileInTool(
+         },
+       );
+     }
+-    const settled = await waitForOpenSettled(win, log, timeoutMs, opts.settleTimeoutMs);
++    const opening = ret && typeof (ret as Promise<unknown>).then === "function" ? (ret as Promise<unknown>) : undefined;
++    const settled = await waitForOpenSettled(win, log, timeoutMs, opts.settleTimeoutMs, opening);
+     return settled && !not ? "programmatic" : "failed";
+   }
+ 

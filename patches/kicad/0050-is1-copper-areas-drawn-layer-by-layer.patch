@@ -1,0 +1,107 @@
+iS1: a large copper area's layers are made ready for drawing at the same time
+
+What it changes: BOARD::CacheTriangulation() gave one worker a whole zone, all its layers one after the other. On a board
+with one zone over many layers the other workers were done long before, and everybody waited for that one: when a board
+opens, and whenever the connections are built anew (undo, filling, Update PCB). A zone with 5,000 points or more on two
+layers or more now gets a task for each layer, the largest first, and one for its outline.
+
+Why the result stays the same: each layer's triangles are made by the same function from the same outline; no layer reads
+another's (ZONE::CacheTriangulation( layer ) says so, and the zone filler uses it that way).
+
+When it is KiCad's own way: zones with less copper, or on one layer. The check of the design rules has a pass of its own
+over the zones (drc_cache_generator.cpp), which stays as it was.
+
+Compiled on 2026-12-25; not yet run in a browser.
+
+diff --git a/pcbnew/board.cpp b/pcbnew/board.cpp
+index 5da0bfd..712b55f 100644
+--- a/pcbnew/board.cpp
++++ b/pcbnew/board.cpp
+@@ -1224,12 +1224,85 @@ void BOARD::CacheTriangulation( PROGRESS_REPORTER* aReporter, const std::vector<
+         return 1;
+     };
+ 
++    // iS1: a zone with much copper gets a task for each of its layers and one for its outline (what
++    // ZONE::CacheTriangulation() does one after the other), or one worker does them all while the others have nothing
++    // left to do. The layers are independent of each other. The largest first: the pool keeps no order among tasks of
++    // the same priority. Small zones, and there can be thousands of them, stay one task each.
++    constexpr int SPLIT_FROM = 5000;
++
++    struct LAYER_FILL
++    {
++        ZONE*        zone;
++        PCB_LAYER_ID layer;
++        int          points;
++    };
++
++    std::vector<LAYER_FILL> fills;
++
+     for( ZONE* zone : zones )
++    {
++        std::vector<LAYER_FILL> own;
++        int                     points = 0;
++
++        for( PCB_LAYER_ID layer : zone->GetLayerSet().Seq() )
++        {
++            if( const SHAPE_POLY_SET* fill = zone->GetFill( layer ) )
++            {
++                own.push_back( { zone, layer, fill->FullPointCount() } );
++                points += own.back().points;
++            }
++        }
++
++        if( own.size() < 2 || points < SPLIT_FROM )
++        {
++            returns.emplace_back( tp.submit_task(
++                    [cache_zones, zone]
++                    {
++                        return cache_zones( zone );
++                    } ) );
++            continue;
++        }
++
++        fills.insert( fills.end(), own.begin(), own.end() );
++
+         returns.emplace_back( tp.submit_task(
+-                [cache_zones, zone]
++                [aReporter, zone]() -> size_t
+                 {
+-                    return cache_zones( zone );
++                    if( aReporter && aReporter->IsCancelled() )
++                        return 0;
++
++                    zone->Outline()->CacheTriangulation( false );
++
++                    if( aReporter )
++                        aReporter->AdvanceProgress();
++
++                    return 1;
+                 } ) );
++    }
++
++    std::stable_sort( fills.begin(), fills.end(),
++                      []( const LAYER_FILL& a, const LAYER_FILL& b )
++                      {
++                          return a.points > b.points;
++                      } );
++
++    int priority = 126;
++
++    for( const LAYER_FILL& fill : fills )
++    {
++        returns.emplace_back( tp.submit_task(
++                [aReporter, fill]() -> size_t
++                {
++                    if( aReporter && aReporter->IsCancelled() )
++                        return 0;
++
++                    fill.zone->CacheTriangulation( fill.layer );
++                    return 1;
++                },
++                static_cast<BS::priority_t>( priority ) ) );
++
++        priority = std::max( priority - 1, 1 );
++    }
+ 
+     // Finalize the triangulation threads
+     for( const std::future<size_t>& ret : returns )

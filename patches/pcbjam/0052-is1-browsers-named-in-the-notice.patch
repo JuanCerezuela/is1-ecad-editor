@@ -1,0 +1,35 @@
+iS1: the notice for a browser that is too old names the browsers iS1 supports
+
+It named Safari, too, which iS1 doesn't support (B-170).
+
+diff --git a/web/standalone/src/preflight/capabilities.test.ts b/web/standalone/src/preflight/capabilities.test.ts
+index 56ea505..ab0536a 100644
+--- a/web/standalone/src/preflight/capabilities.test.ts
++++ b/web/standalone/src/preflight/capabilities.test.ts
+@@ -38,6 +38,13 @@ describe("probeCapabilities: JSPI", () => {
+     expect(probeCapabilities().info.jspi).toBe(true);
+   });
+ 
++  it("names the browsers iS1 supports, and no other (Safari isn't one of them)", () => {
++    vi.stubGlobal("WebAssembly", {});
++    const text = JSON.stringify(probeCapabilities());
++    expect(text).toMatch(/Chrome, Edge and Firefox have it in their current versions/);
++    expect(text).not.toMatch(/Safari/);
++  });
++
+   it("leaves a browser without WebAssembly to no-wasm alone", () => {
+     vi.stubGlobal("WebAssembly", undefined);
+     const codes = fatalCodes();
+diff --git a/web/standalone/src/preflight/capabilities.ts b/web/standalone/src/preflight/capabilities.ts
+index fa91973..1d618bd 100644
+--- a/web/standalone/src/preflight/capabilities.ts
++++ b/web/standalone/src/preflight/capabilities.ts
+@@ -162,7 +162,7 @@ export function probeCapabilities(): CapabilityReport {
+       title: "This browser is missing a feature the editor needs",
+       detail:
+         "The editor needs a WebAssembly feature (JSPI) that this browser doesn't " +
+-        "have. Safari 27, Firefox 153 and current Chrome and Edge have it. Update " +
++        "have. Chrome, Edge and Firefox have it in their current versions. Update " +
+         "your browser, or open the editor in one of those.",
+     });
+   }

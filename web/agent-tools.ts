@@ -53,7 +53,8 @@ import { subscribeLocalSelection } from "@/wasm/collab/local-selection";
 import { EDIT_LIMITS, type ExportOptions } from "@pcbjam/plugin-platform/api";
 import { currentRoute } from "./error-reporting";
 import { withBase } from "./base-path";
-import { agentWords, withoutFileBytes } from "./agent-safety";
+import { updateQuestion } from "./is1-update-lines";
+import { agentWords, agreedList, saidYes, setAgreed, withoutFileBytes, type Agreed } from "./agent-safety";
 
 export type Effect = "read" | "view" | "change";
 export interface ToolSpec { name: string; description: string; input_schema: object; effect: Effect }
@@ -425,7 +426,7 @@ async function editItems(label: string, upsert: string[], remove: string[], libS
     validateEdit(request, editor());
     // The label is the agent's own text: quoted and marked as such, never as the dialog's words.
     if (editSize(request) > EDIT_LIMITS.confirmAbove
-        && !window.confirm(`The agent asks to change ${editSize(request)} items in one step.\n\nThe agent describes it as (its own words): ${agentWords(request.label)}\n\nAllow it?`))
+        && !saidYes() && !window.confirm(`The agent asks to change ${editSize(request)} items in one step.\n\nThe agent describes it as (its own words): ${agentWords(request.label)}\n\nAllow it?`))
       return { status: "declined", note: "The user declined the edit" };
     const outcome = await applyEdit(mod, request, AbortSignal.timeout(35_000));
     return { status: outcome.status, added: outcome.added, changed: outcome.changed, removed: outcome.removed, revision: documentApi().revision() };
@@ -809,7 +810,7 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
       if (editor() !== "pcbnew") throw new Error("Update PCB runs in the board editor: switch to the board first (ecad_switch_editor)");
       const dryRun = a.dry_run !== false;
       const confirm = async (changes: string[]) =>
-        window.confirm(`The agent asks to update the PCB from the schematic. These changes need your approval:\n\n${changes.slice(0, 30).join("\n")}${changes.length > 30 ? `\n… and ${changes.length - 30} more` : ""}\n\nApply them?`);
+        saidYes(changes) || window.confirm(updateQuestion(changes, agreedList()));
       const r = await updatePcb({ dryRun, deleteUnused: a.delete_unused === true }, AbortSignal.timeout(600_000), confirm);
       if (r && typeof r === "object" && "error" in r) throw new Error(String((r as { error: unknown }).error));
       return capped(r, "dry_run first and read the report");
@@ -1444,8 +1445,9 @@ function openDialog(): string | null {
 }
 
 /** Runs one tool; calls run one after the other. Errors are plain sentences the model can act on.
- *  `files`: what an export hands to the page beside the answer. */
-export function callTool(name: string, input: unknown): Promise<{ result: unknown; files?: WithFiles["files"] }> {
+ *  `files`: what an export hands to the page beside the answer. `agreed`: the user's yes from the page's panel (agent-safety.ts).
+ *  `own`: the page asks by itself (agent-read-doc.ts `waitsForDocument`). */
+export function callTool(name: string, input: unknown, agreed?: Agreed, own = false): Promise<{ result: unknown; files?: WithFiles["files"] }> {
   if (name === "ecad_drc_run") return drcRunTool((input && typeof input === "object" ? input : {}) as Args).then((result) => ({ result }));
   const run = async () => {
     const given = input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {};
@@ -1459,11 +1461,11 @@ export function callTool(name: string, input: unknown): Promise<{ result: unknow
     // Its arguments as its schema says (agent-args.ts): never "undefined" in a field or a move to 0 for null.
     const a = checkArgs(tool.input_schema, input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {}, via);
     if (a instanceof Error) throw a;
-    await editorSettled(waitsForDocument(tool.name));
+    await editorSettled(waitsForDocument(tool.name, own));
     const checking = tool.effect === "change" ? changeDuringCheck(pendingDrc.value, Date.now()) : null;
     if (checking) throw new Error(checking);
     // After a change, also one that failed (it may have been made): no check from before it counts.
-    const value = await (async () => { try { return await tool.run(a); } finally { if (tool.effect === "change") designChanged(); } })();
+    const value = await (async () => { try { setAgreed(tool.effect === "change" ? agreed : undefined); return await tool.run(a); } finally { setAgreed(undefined); if (tool.effect === "change") designChanged(); } })();
     // The model gets no file contents, whichever tool made them: files go to the page only.
     return value instanceof WithFiles ? { result: withoutFileBytes(value.result), files: value.files } : { result: withoutFileBytes(value) };
   };

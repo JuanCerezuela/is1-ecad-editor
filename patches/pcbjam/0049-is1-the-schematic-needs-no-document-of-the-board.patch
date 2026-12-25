@@ -1,0 +1,88 @@
+iS1: a large board makes no shared document because the project's schematic is open too
+
+The document of a board above 10 MB is made when something needs it, for making it holds the page (KiCad's Jetson demo board, 84.8 MB: 2.5 s in
+one piece, right after opening). A schematic open beside the board counted as such a need, for the outline that shows what is selected in the
+other editor. What is selected there is selected here anyway: KiCad's own cross-probe messages go between the two editors through iS1 PDM's page
+and need no document. The outline comes with the document, if something else has it made.
+
+One thing hung on the document without needing it: the schematic's files in the board window's memory, kept as another window has them, saved or
+not. KiCad's Update PCB from Schematic reads them there. That starts with the board now, once, whether its document is there or not.
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1985,6 +1985,8 @@
+         // half-built model and traps ("indirect call signature mismatch").
+         // iS1: over as well when KiCad has not opened the file (it can say so while this waits for something).
+         const gone = () => disposedRef.current || hostIsUnopened();
++        // iS1: the schematic's files kept as another window has them (Update PCB reads them): once, with the board's document or before it.
++        let siblingsWatched = false;
+         const attachCollabAndPresence = async () => {
+         if (gone()) return;
+         // Drift detection: while a sheet is collaboratively edited, periodically (every N
+@@ -2128,12 +2130,9 @@
+             if (gone()) return started.stop();
+             lateBoardRef.current = started;
+             hostDocument(started);
+-            // The schematic of the project beside it (another window, or the page's other editor): selections go both ways.
+-            const besides = () => {
+-              if (started.state() === "none" && (crossAppRef.current?.peers().length ?? 0) > 0) void started.need().catch(() => undefined);
+-            };
+-            crossAppRef.current?.subscribe(besides);
+-            besides();
++            // The project's schematic beside it needs no document: selections go both ways as KiCad's own messages (iS1 PDM's ecadProbe.ts),
++            // and what is changed there comes into this window's files as with a document.
++            watchSiblings();
+           } else attachRoom(await maybeStartCollab(win, {
+             tool,
+             slug,
+@@ -2163,6 +2162,20 @@
+           startPresence(collabHandle?.provider, undefined, collabHandle?.doc);
+           startComments(collabHandle?.doc, targetPath ?? "");
+           setPanelDoc(collabHandle?.doc ?? null);
++          if (collabHandle) watchSiblings();
++          if (collabHandle && targetPath && COLLAB_TOOLS.has(tool) && !readOnly) {
++            driftRef.current = startDriftDetection({
++              doc: collabHandle.doc,
++              mod: win.Module,
++              win,
++              tool,
++              slug,
++              targetPath,
++              log: append,
++            });
++          }
++          }
++          function watchSiblings() {
+           // Live sibling mirror (project-sync 0001 bug 3): keep the schematic
+           // files a PCB session syncs from fresh in MEMFS, instead of the
+           // one-shot boot snapshot. Same opt-out as the room collab; read-only
+@@ -2179,7 +2192,8 @@
+           // main thread is idle (or after 5s, whichever first), well clear of
+           // the settle storm. Unmount-safety: the ref may be populated after
+           // unmount, so the cleanup check runs inside the callback too.
+-          if (tool === "pcbnew" && collabHandle && !readOnly) {
++            if (tool !== "pcbnew" || readOnly || siblingsWatched) return;
++            siblingsWatched = true;
+             const startRestageIdle = () => {
+               if (gone()) return;
+               void startSiblingRestage({
+@@ -2219,18 +2233,6 @@
+               window.setTimeout(startRestageIdle, 3000);
+             }
+           }
+-          if (collabHandle && targetPath && COLLAB_TOOLS.has(tool) && !readOnly) {
+-            driftRef.current = startDriftDetection({
+-              doc: collabHandle.doc,
+-              mod: win.Module,
+-              win,
+-              tool,
+-              slug,
+-              targetPath,
+-              log: append,
+-            });
+-          }
+-          }
+         }
+         // Files-route change hints (project-sync 0002 §3): peers' PUT-channel
+         // writes (.kicad_pro after assign-footprints, uploads, job resaves)

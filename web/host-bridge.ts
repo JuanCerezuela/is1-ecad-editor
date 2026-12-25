@@ -7,6 +7,8 @@
 //   { type: "document", state, error? }            the board's shared document, which comes after "ready" (is1-late-document.ts):
 //                                                  "none" (a big board: when something needs it), "building", "ready", "failed"
 //   { type: "dirty", dirty, app, file? }           the open document's modified state changed
+//   { type: "not-opened", app, file }              KiCad has not opened the file (Cancel in its question, or it can't read it) and shows
+//                                                  an empty one: nothing of it is saved or sent, no tool runs; load the editor again
 //   { type: "settings", why, file, project, rule? } what became of the project's settings, where the user must know (SETTINGS below)
 //   { type: "notice", why, uuid?, one?, other? }   what else the user must know (NOTICES below)
 //   { type: "revision", revision, at }              the open design changed, by whoever and however (undo too), last at
@@ -14,7 +16,10 @@
 //   { type: "check", run, state, started, phase?, phase_index?, phase_count?, percent?, cancelling? }
 //                                                  a design rules check in the background: "running", at most 4 a
 //                                                  second, then "ended" once (agent-drc.ts CheckEvent)
-//   { type: "saved", files: [paths], at, dirty }   files were written to the PDM (PUT committed); dirty:
+//   { type: "saved", app, files: [paths], at, dirty }  files were written to the PDM (PUT committed); app: the editor that
+//                                                  says it (a hidden one speaks for itself, not for the shown). Each "save" the page
+//                                                  asks for ends with one, never with the settings' alone (files: [] when nothing
+//                                                  was written), or with "save-failed". dirty:
 //                                                  still unsaved (another file's save was refused)
 //   { type: "save-failed", file, message, why, status } a save the PDM did not take (413, 403, no answer, a
 //                                                  conflict): "Not saved: …"; the document stays unsaved
@@ -42,7 +47,9 @@
 // From the parent (event.origin === location.origin, event.source === window.parent):
 //   { target: "is1-ecad", type: "show-sheet", file }   goes to that sheet of the open schematic; answered with { type: "sheet", file, ok }
 //   { target: "is1-ecad", type: "save" }           what Ctrl+S does (KiCad's common.Control.save)
-//   { type: "query" } (target optional)            answered with a "dirty" message
+//   { type: "query" } (target optional)            answered with a "dirty" message; in each of these, working: "command" (one of
+//                                                  KiCad's or the agent's runs), "check" (only a rules check) or "input" (used in the last INPUT_MS):
+//                                                  what comes of it may not be marked as changed yet ("settle" says when)
 //   { target: "is1-ecad", type: "download" }       the blocked files as the editor holds them now
 //                                                  (KiCad saves into its own memory first), downloaded
 //                                                  by the browser: nothing is lost
@@ -50,7 +57,11 @@
 //                                                  description, input_schema, effect, actions }],
 //                                                  checks: { background, cancel, progress } }
 //                                                  (group tools: args { action, args }; ecad_help)
-//   { target: "is1-ecad", type: "call", id, tool, args }
+//   { target: "is1-ecad", type: "call", id, tool, args, agreed?, own? }
+//                                                  agreed: the user's yes in the page's panel to this very
+//                                                  call (true), or to these changes of an Update PCB
+//                                                  (strings): the editor doesn't ask for it again
+//                                                  own: the page asks by itself (true), for the guide
 //                                                  answered { type: "result", id, ok, result?, error?,
 //                                                  files?: [{ name, mime, base64 }] (exports, for the page) }
 //   { target: "is1-ecad", type: "settle", id? }    answered { type: "settled", after: "ask", id? } once
@@ -75,8 +86,9 @@
 import { currentRoute } from "./error-reporting";
 import { notSavedMessage, SaveLedger, whyNotSaved, type NotSaved, type SaveOutcomeLike } from "./is1-save-failure";
 import { startProjectFileSync } from "./is1-project-file-sync";
+import { agreedOf } from "./agent-safety";
 import { DEMO_NOTICE, demoLocked, demoRefusal, demoToolSpecs } from "./is1-demo-lock";
-import { createSettleWatch, type SettleDump } from "./is1-engine-settled";
+import { createSettleWatch, quietNow, type SettleDump } from "./is1-engine-settled";
 
 /** The agent tools (lib/agent-tools.ts), loaded the first time the page asks for them. */
 let toolsModule: Promise<typeof import("./agent-tools")> | null = null;
@@ -119,7 +131,7 @@ const ledger = new SaveLedger((path) => {
  *  files have no modified mark: their failed saves are told as they come.) */
 function ownFiles(): string[] {
   const { app, file } = currentRoute();
-  if (!file) return [];
+  if (!file || hostIsUnopened()) return [];
   if (app === "pcbnew") return [file];
   const FS = (window as unknown as { FS?: { readdir(p: string): string[]; stat(p: string): { mode: number }; isDir(m: number): boolean } }).FS;
   if (!FS || !locateFile || app !== "eeschema") return [file];
@@ -155,8 +167,42 @@ const uploading = new Map<string, number>();
 /** Of those, the uploads older than a save of the same file that was refused here: their arrival saves an older state. */
 const outdatedUploads = new Map<string, number>();
 
-/** The agent's tool calls that have not answered yet. */
+/** The agent's tool calls that have not answered yet (Verify and Export of the page are such calls, too). */
 let callsRunning = 0;
+/** A design rules check runs in the background. */
+let checkRuns = false;
+/** The editor was last used then (a key, a press or its end, something pasted or dropped). */
+let inputAt = -Infinity;
+export const INPUT_MS = 5000;
+/**
+ * KiCad marks the design as changed only when a command is done (filling the zones of a large board takes seconds, and the page goes on meanwhile):
+ * whether one runs, or may just have been started. An answer "nothing unsaved" isn't the last word then.
+ */
+function working(): "command" | "check" | "input" | null {
+  if (died) return null;
+  let dump: SettleDump | undefined;
+  try {
+    dump = (globalThis as { __wxScheduler?: { dump(): SettleDump } }).__wxScheduler?.dump();
+  } catch {
+    /* not up yet, or gone */
+  }
+  if (callsRunning > 0 || (dump && !dump.dead && !quietNow(dump).quiet)) return "command";
+  if (checkRuns) return "check";
+  return Date.now() - inputAt < INPUT_MS ? "input" : null;
+}
+function noteInput(): void {
+  const now = () => void (inputAt = Date.now());
+  for (const type of ["keydown", "pointerdown", "pointerup", "paste", "drop"]) window.addEventListener(type, now, { capture: true, passive: true });
+}
+/** Of them the page's question for the selection, asked again and again (cross-probing without the engine's own): nothing works then. */
+let askingSelection = 0;
+export const callRunning = (): boolean => callsRunning > askingSelection;
+/** The editor can be used: its file is open. */
+let usable = false;
+export const editorUsable = (): boolean => usable;
+
+/** The new interface's bars are up, or can't be (new-look.ts): then the page goes back to KiCad's own, for good when this build `lacks` something. */
+export const lookNews = (ok: boolean, why = "", lacks = false): void => post({ type: "look", ok, why, lacks });
 
 const embedded = () => typeof window !== "undefined" && window.parent && window.parent !== window;
 
@@ -171,6 +217,7 @@ function post(message: Record<string, unknown>): void {
 
 /** How a check in the background goes (agent-drc.ts CheckEvent). */
 export function hostCheck(event: object): void {
+  checkRuns = (event as { state?: unknown }).state === "running";
   post({ type: "check", ...event });
 }
 
@@ -200,7 +247,9 @@ export function hostBoardTouched(): void {
 }
 /** The document is there, or can't be; `ms`: how long to wait at most. Has it made when nothing did yet. */
 export async function documentNeeded(ms: number): Promise<void> {
-  if (!later || later.state() === "ready") return;
+  if (!later) return;
+  // There already, perhaps only for another window: asked for all the same, or it could go with that window in the middle of the Agent's work.
+  if (later.state() === "ready") return void later.need().catch(() => undefined);
   const late = later;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const slow = new Promise<never>((_, no) => {
@@ -231,6 +280,7 @@ let settingsSeen: string | null = null;
  *  every change, a moment after KiCad itself is done. A new document counts as a change. */
 function docMark(): number {
   const d = sharedDoc();
+  if (!d) docSeen = null; // it went (late-release.ts): not to be held here
   if (d && d !== docSeen) {
     docSeen = d;
     docChanges++;
@@ -295,7 +345,7 @@ const settle = createSettleWatch({
   busy: () => uploading.size > 0 || callsRunning > 0 || docDue(),
   mark: docMark,
   visible: () => document.visibilityState === "visible",
-  post: (message) => post({ ...message }),
+  post: (message) => (message.id === ASKED ? askedOver() : post({ ...message })),
   every: (fn, ms) => setInterval(fn, ms),
   stop: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
 });
@@ -304,8 +354,8 @@ function dirtyMessage(): Record<string, unknown> {
   const failed = [...failedSaves.keys()];
   const file = currentRoute().file ?? failed[0];
   const last = [...failedSaves].pop();
-  const blocked = [...blockedSaves];
-  return { type: "dirty", dirty, app: currentRoute().app ?? null, ...(file ? { file } : {}), ...(last ? { error: last[1].message, failure: { file: last[0], why: last[1].why, status: last[1].status }, failed } : {}), ...(blocked.length ? { blocked } : {}) };
+  const blocked = [...blockedSaves], works = working();
+  return { type: "dirty", dirty, ...(works ? { working: works } : {}), app: currentRoute().app ?? null, ...(file ? { file } : {}), ...(last ? { error: last[1].message, failure: { file: last[0], why: last[1].why, status: last[1].status }, failed } : {}), ...(blocked.length ? { blocked } : {}) };
 }
 
 /** Asked by the page as KiCad's own window closes (EcadEditor.tsx quitFrom), in this very moment: does a file KiCad has written still wait to
@@ -358,8 +408,78 @@ export function showNotice(text: string, kind: "error" | "info" = "info", ms = 1
   return n;
 }
 
+/**
+ * A save the page asked for ("save"): what is owed of the project's settings goes first, and is answered before KiCad has written the board or a
+ * sheet. That answer isn't the save's. It ends once: with the word of the editor's own files when one of them was sent for it, or, when KiCad has
+ * nothing to write, as soon as it is at rest (engine-settled.ts). Until then no "saved" is said. KiCad only takes note of the request and
+ * runs it later: before it has run (`queued`), neither its rest nor a file's arrival is that end. Never run: no "saved" at all.
+ */
+let asked: { at: number; own: boolean; limit: ReturnType<typeof setTimeout> } | null = null;
+/** The settle watch's answer for it. */
+const ASKED = "is1-asked-save";
+/** An engine that never comes to rest (a menu is open): a little less than the page waits for a save. */
+const ASKED_MS = 110_000;
+function saveAsked(): void {
+  clearTimeout(asked?.limit);
+  asked = { at: Date.now(), own: false, limit: setTimeout(askedTooLong, ASKED_MS) };
+}
+/** Saves KiCad has taken note of and not run yet (the page's own, and a download's). */
+let queued = 0;
+/** KiCad is asked to save. False: it can't now. */
+function runSave(): boolean {
+  const mod = (window as unknown as { Module?: { kicadTestRunAction?: (name: string) => boolean } }).Module;
+  try {
+    if (!mod?.kicadTestRunAction?.(SAVE_ACTION)) return false;
+  } catch {
+    return false;
+  }
+  queued++;
+  return true;
+}
+/** KiCad has run an action it was asked for (wasm/bindings/kicad_editor_embind.cpp). */
+function saveRan(e: Event): void {
+  if ((e as CustomEvent<{ name?: string }>).detail?.name !== SAVE_ACTION || queued === 0) return;
+  if (--queued > 0 || !asked) return;
+  if (asked.own) tellSaved();
+  else settle.watch("ask", ASKED);
+}
+/** KiCad's word that it has run can get lost (it broke off in the action): the next save starts from nothing, or none would ever end. */
+function askedTooLong(): void {
+  queued = 0;
+  askedInVain();
+}
+/** Not run in time, or KiCad can't save now: nothing is known of the board, so its save has no "saved". What else arrived is told. */
+function askedInVain(): void {
+  askedEnds();
+  tellSaved();
+}
+function askedEnds(): void {
+  clearTimeout(asked?.limit);
+  asked = null;
+}
+/** KiCad has run it and is at rest: what was asked for is written by now, or there was nothing to write. */
+function askedOver(): void {
+  if (!asked || queued > 0) return; // (at rest before it began: said again once it has run)
+  const { at } = asked;
+  askedEnds();
+  // Written since then, and nobody sent it. (Only since then: another window's change is written into this memory, too.)
+  for (const f of ownFiles()) if (ledger.written(f) && writtenAt(f) >= at && !uploading.has(f) && !unsent.has(f) && !failedSaves.has(f)) owe(f);
+  if (unsent.size > 0) update();
+  tellSaved(true);
+}
+/** ms; -1: not there. */
+function writtenAt(path: string): number {
+  const FS = (window as unknown as { FS?: { stat(p: string): { mtime: Date | number } } }).FS;
+  try {
+    return FS && locateFile ? new Date(FS.stat(locateFile(path)).mtime).getTime() : -1;
+  } catch {
+    return -1;
+  }
+}
+
 /** The save sink starts uploading a file KiCad saved. */
 export function hostSaveStarted(path: string): void {
+  if (asked && /\.kicad_(pcb|sch)$/i.test(path)) asked.own = true;
   ledger.sending(path);
   sent(path);
   uploading.set(path, (uploading.get(path) ?? 0) + 1);
@@ -404,15 +524,17 @@ export function hostUpToDate(path: string): void {
   blockedSaves.delete(path);
   if (!uploading.has(path)) tellSaved();
 }
-/** "Saved", once nothing is on its way any more. */
-function tellSaved(): void {
+/** "Saved", once nothing is on its way any more. `end`: of a save the page asked for, which always has one, also when nothing was written. */
+function tellSaved(end = false): void {
   if (uploading.size > 0 || unsent.size > 0) return;
-  if (!savedFiles.length) return update();
+  if (asked && (!asked.own || queued > 0)) return update(); // the settings' answer, or an earlier save's: the board's is still to come
+  if (asked) (askedEnds(), (end = true));
+  if (!savedFiles.length && !end) return update();
   const files = savedFiles;
   savedFiles = [];
   const was = dirty;
   dirty = titleDirty || failedSaves.size > 0;
-  post({ type: "saved", files, at: Date.now(), dirty });
+  post({ type: "saved", app: currentRoute().app ?? null, files, at: Date.now(), dirty });
   if (was !== dirty) post(dirtyMessage());
 }
 
@@ -452,6 +574,7 @@ function refused(path: string, outcome: SaveOutcomeLike | unknown): void {
   // What the editor didn't send never hides that a newer version is on the server, or that a save wasn't confirmed.
   if (blockedSaves.has(path) && ["not-sent", "still-saving", "too-large-here", "unreadable", "no-memory"].includes(because.why)) return update();
   failedSaves.set(path, { ...because, message });
+  if (asked?.own) askedEnds(); // refused is an end, too ("save-failed")
   if (o.kind === "conflict" || o.kind === "unknown") blockedSaves.add(path);
   else blockedSaves.delete(path);
   dirty = true;
@@ -487,6 +610,7 @@ const NOTICES = {
   "same-number": (p: NoticeOf) => `Two different items of this board have the same number (${p.uuid}). The agent sees only the last of them, and other windows don't get your changes before you save.`,
   "mixed-up": (p: NoticeOf) => `The agent can't work on this board: two different items have the same number (${p.uuid}: ${p.one} and ${p.other}), so a change could hit the wrong one. Delete one of the two and draw it again. You can go on drawing and saving.`,
   "not-deleted": (p: NoticeOf) => `${p.one} wasn't deleted: there is a newer version of it in the project, from another window or another person. It is back when you reload the page.`,
+  "chain-unchecked": (p: NoticeOf) => `These signal chains could not be checked: ${p.one}. Finding no error doesn't mean that they are right.`,
   "not-shared": () => "The board is open in another window too, and the two can't show each other's changes. Close one of them.",
 };
 export type NoticeWhy = keyof typeof NOTICES;
@@ -544,6 +668,7 @@ export function hostError(message: string): void {
 function hostDied(message: string): void {
   if (died) return;
   died = true;
+  askedEnds();
   post({ type: "error", message: message.slice(0, 500), dead: true, memory: Date.now() - memoryRefusedAt < 60_000, megabytes: megabytes(), uploading: uploading.size > 0 });
   // The page takes this frame away then, and with it what is still being sent. (A file just written is handed over a moment later.)
   const over = setInterval(() => {
@@ -563,17 +688,32 @@ export function hostStopped(reason: string, what = ""): boolean {
   return true;
 }
 
+/**
+ * KiCad has not opened the file (open-flow.ts `onNotOpened`): its question was answered with Cancel, or it can't read the file. An empty board or sheet
+ * stands there, without a name. Nothing of it is saved, sent or shared (save-flow.ts, late-document.ts), and nobody works on it: the page covers this
+ * editor and offers to load it again.
+ */
+let unopened: string | null = null;
+export const hostIsUnopened = (): boolean => unopened !== null;
+const UNOPENED = "KiCad hasn't opened this file, so the editor shows an empty one. Nothing was changed. Load the page again.";
+export function hostNotOpened(path: string): void {
+  if (unopened !== null || died) return;
+  unopened = path;
+  titleDirty = false;
+  askedEnds(); // a save asked for meanwhile has this for an answer
+  if (embedded()) sayUnopened();
+  else showNotice(UNOPENED, "error", 24 * 3600_000);
+}
+const sayUnopened = () => post({ type: "not-opened", app: currentRoute().app ?? null, file: unopened });
+
 function save(): void {
   if (died) return; // nothing is asked of an engine that stopped
+  if (hostIsUnopened()) return sayUnopened();
+  saveAsked();
   for (const fn of beforeSave) fn();
-  const mod = (window as unknown as { Module?: { kicadTestRunAction?: (name: string) => boolean } }).Module;
-  let ok = false;
-  try {
-    ok = !!mod?.kicadTestRunAction?.(SAVE_ACTION);
-  } catch {
-    ok = false;
-  }
-  if (!ok) post({ type: "error", message: "The editor cannot save now (not ready)." });
+  if (runSave()) return; // saveRan goes on
+  post({ type: "error", message: "The editor cannot save now (not ready)." });
+  askedInVain();
 }
 
 /** The 3D mouse's motion and buttons, into KiCad (common/spacenav/web_spacemouse.cpp); nothing before it is up. */
@@ -600,6 +740,7 @@ async function download(): Promise<void> {
     post({ type: "downloaded", files: [], error: DEMO_NOTICE });
     return;
   }
+  if (hostIsUnopened()) return post({ type: "downloaded", files: [], error: UNOPENED });
   const FS = (window as unknown as { FS?: { readFile(p: string): Uint8Array } }).FS;
   const refused = [...new Set([...blockedSaves, ...failedSaves.keys()])];
   const files = refused.length ? refused : [currentRoute().file].filter((f): f is string => !!f);
@@ -608,12 +749,7 @@ async function download(): Promise<void> {
     return;
   }
   // KiCad writes its current state into its memory file system (a blocked file isn't uploaded).
-  const mod = (window as unknown as { Module?: { kicadTestRunAction?: (name: string) => boolean } }).Module;
-  try {
-    if (!died) mod?.kicadTestRunAction?.(SAVE_ACTION);
-  } catch {
-    /* what it saved last */
-  }
+  if (!died) runSave(); // (it can't: what it saved last)
   await new Promise((r) => setTimeout(r, 300));
   const done: string[] = [];
   for (const f of files) {
@@ -823,7 +959,7 @@ export function initHostBridge(): void {
 
   window.addEventListener("message", (event: MessageEvent) => {
     if (event.origin !== location.origin || event.source !== window.parent) return;
-    const data = event.data as { target?: unknown; type?: unknown; id?: unknown; tool?: unknown; args?: unknown; d?: unknown; n?: unknown; file?: unknown } | null;
+    const data = event.data as { target?: unknown; type?: unknown; id?: unknown; tool?: unknown; args?: unknown; agreed?: unknown; own?: unknown; d?: unknown; n?: unknown; file?: unknown } | null;
     // "query" may come without a target; everything else must name the editor.
     if (!data || typeof data !== "object" || (data.target !== undefined && data.target !== SOURCE)) return;
     if (data.type === "query") {
@@ -851,17 +987,20 @@ export function initHostBridge(): void {
       const answer = (reply: Record<string, unknown>) => post({ type: "result", id, ...reply });
       if (typeof data.tool !== "string") { answer({ ok: false, error: "A call names its tool" }); return; }
       const tool = data.tool;
-      const refused = demoLocked() ? demoRefusal(tool, data.args) : null;
+      const refused = hostIsUnopened() ? UNOPENED : demoLocked() ? demoRefusal(tool, data.args) : null;
       if (refused) { answer({ ok: false, error: refused }); return; }
+      const asksSelection = tool === "ecad_inspect" && (data.args as { action?: unknown } | undefined)?.action === "selection" ? 1 : 0;
       // After the answer: "settled" with the call's id, once what the call set off has come to rest.
       const done = (reply: Record<string, unknown>) => {
         callsRunning--;
+        askingSelection -= asksSelection;
         answer(reply);
         settle.watch("call", id ?? undefined);
       };
       callsRunning++;
+      askingSelection += asksSelection;
       void agentTools()
-        .then((tools) => tools.callTool(tool, data.args))
+        .then((tools) => tools.callTool(tool, data.args, agreedOf(data.agreed), data.own === true))
         .then(
           (out) => done({ ok: true, result: out.result, ...(out.files && !demoLocked() ? { files: out.files } : {}) }),
           (error) => done({ ok: false, error: error instanceof Error ? error.message : String(error) }),
@@ -873,6 +1012,8 @@ export function initHostBridge(): void {
   // The shared document comes after "ready", and another one with another file: listened to as soon as it is there.
   setInterval(docMark, 1000);
   returnFocusOnPress();
+  noteInput();
+  window.addEventListener("pcbjam:test-action-done", saveRan);
 
   // The title: the <title> element's text, or a new <title> element.
   const watch = new MutationObserver(readTitle);
@@ -880,6 +1021,7 @@ export function initHostBridge(): void {
   readTitle();
 
   const sendReady = () => {
+    usable = true;
     post({ type: "ready", app: currentRoute().app ?? null });
     readyAt = Date.now();
     settle.watch("boot");

@@ -19,6 +19,7 @@
 import * as Y from "yjs";
 import { projectToolPath } from "@pcbjam/shared";
 import { API_BASE_URL, CDN_LIBS_MANIFEST_URL } from "@/lib/config";
+import { saidYes } from "./agent-safety";
 import { WithFiles, type Effect, type ToolSpec } from "./agent-tools";
 import { currentRoute } from "./error-reporting";
 import { withBase } from "./base-path";
@@ -30,6 +31,9 @@ import { indexedItemNames } from "@/wasm/libs/is1-lazy-libs";
 import { highSpeedTools } from "./agent-high-speed-tools";
 import { fitCheckReport } from "./check-report-fit";
 import { quietNow, type SettleDump } from "./is1-engine-settled";
+import { chainsOfEngine, OTHER_BOARDS, ownNets, uncheckedChains, withoutOwnName, withoutWorker, withUnchecked } from "./is1-drc-boards";
+import { holdsSchematic, NOT_READ, reportOf } from "./is1-easyeda-source";
+import { fetchOtherBoards, otherBoard } from "@/wasm/is1-drc-worker";
 import { docFingerprints, routesRefused, withProjectFiles } from "./agent-doc-state";
 import { abilitiesOf, BackgroundRuns, CHECK_HOLDS_MS, NO_ABILITIES, type Abilities, type Run, schematicProblem, withoutSchematic, type SchematicProblem } from "./agent-drc";
 
@@ -585,7 +589,8 @@ export const pendingDrc: { value: { key: string; started: string; done: Promise<
 let changes = 0;
 /** The agent changed the design, or may have: the last results are of another one. */
 export function designChanged(): void { changes++; lastDrc.value = null; lastErc.value = null; }
-let abilities: { of: EngineModule; is: Abilities } | null = null;
+/** `whole`: the engine measures a chain with every net, also one with the board's own name before it (from is1.43). */
+let abilities: { of: EngineModule; is: Abilities; whole: boolean } | null = null;
 /** What the open editor's check can do. Asked once; not while the engine isn't there or is busy. */
 export async function checkAbilities(): Promise<Abilities> {
   const mod = win().Module;
@@ -593,7 +598,7 @@ export async function checkAbilities(): Promise<Abilities> {
   if (abilities?.of !== mod) {
     const answer = await engine("pcbnew", "capabilities", {}, 5_000).catch((e: Error) => (/unknown op/i.test(e.message) ? null : undefined));
     if (answer === undefined) return NO_ABILITIES;
-    abilities = { of: mod, is: abilitiesOf(answer) };
+    abilities = { of: mod, is: abilitiesOf(answer), whole: (answer as { chains_whole?: unknown } | null)?.chains_whole === true };
   }
   return abilities.is;
 }
@@ -605,7 +610,26 @@ export const drcRuns = new BackgroundRuns({
   changedAt: designChangedAt,
   tell: hostCheck,
   dialog: () => quietNow((globalThis as { __wxScheduler?: { dump(): SettleDump } }).__wxScheduler?.dump()).dialog,
+  // A signal chain goes on to another board of the project, which the worker doesn't have (drc-boards.ts).
+  here: { declined: OTHER_BOARDS, call: (request) => withoutWorker(() => JSON.parse(win().Module!.is1PcbAgentCall!(JSON.stringify(request))) as Json) },
+  finish: withChains,
 });
+/** The open board's signal chains, with what the engine measures of them on other boards. */
+async function chainsNow() {
+  const { project, file } = currentRoute();
+  let rules = "";
+  try { rules = win().FS!.readFile(`${memfsProjectDir(project!)}/${file!.replace(/\.kicad_pcb$/, ".kicad_dru")}`, { encoding: "utf8" }); } catch { /* none */ }
+  return chainsOfEngine((await engine("pcbnew", "signal_chains", {})).chains, rules);
+}
+/** A limited chain that can't be measured whole is an error of the check, not 0 mm. */
+async function withChains(r: Json): Promise<Json> {
+  await checkAbilities(); // (a check without the worker may not have asked yet)
+  const whole = abilities?.of === win().Module && abilities?.whole === true;
+  const own = (currentRoute().file ?? "").split("/").pop() ?? "", listed = await chainsNow(), chains = whole ? withoutOwnName(listed, own) : listed, nets = ownNets(chains, own);
+  // Each net with a pad or a track; the names are patterns there, so only those that are the same count.
+  const there = nets.length ? new Set(((await engine("pcbnew", "net_lengths", { nets })).nets as { net: string }[]).map((n) => n.net)) : null;
+  return withUnchecked(r, uncheckedChains(chains, own, otherBoard, there ? (net) => there.has(net) : undefined));
+}
 /** The run the panel began: a newer one of its own takes its place. */
 let panels: Run | null = null;
 /**
@@ -660,7 +684,7 @@ function runDrcHere(parity: boolean, allTrackErrors?: boolean): Promise<Json> {
   if (p && p.key === key && Date.now() - Date.parse(p.started) < CHECK_HOLDS_MS) return p.done;
   const before = changes;
   const from = new Date().toISOString();
-  const done = engine("pcbnew", "drc", given({ parity, all_track_errors: allTrackErrors }), 1_800_000).then((r) => {
+  const done = chainsNow().then(fetchOtherBoards).then(() => engine("pcbnew", "drc", given({ parity, all_track_errors: allTrackErrors }), 1_800_000)).then(withChains).then((r) => {
     if (before === changes) lastDrc.value = { state, from, at: new Date().toISOString(), parity, r };
     return r;
   }).finally(() => { if (pendingDrc.value?.done === done) pendingDrc.value = null; });
@@ -842,7 +866,7 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ rules: { type: "object", additionalProperties: { type: "number" } }, track_widths: { type: "array", items: { type: "number" } }, vias: { type: "array", items: obj({ diameter: S.num("mm"), drill: S.num("mm") }, ["diameter", "drill"]) }, diff_pairs: { type: "array", items: obj({ width: S.num("mm"), gap: S.num("mm"), via_gap: S.num("mm") }, ["width", "gap"]) }, netclasses: { type: "object", additionalProperties: { type: "object" } }, netclass_patterns: { type: "array", items: obj({ pattern: S.str("e.g. \"/USB/*\""), netclass: S.str("Class name") }, ["pattern", "netclass"]) }, remove_netclasses: S.strs("Class names"), board_thickness: S.num("mm") }),
     run: async (a) => {
       need("pcbnew", "Board setup");
-      if (!window.confirm("The agent asks to change Board Setup (design rules / net classes). This cannot be undone with Ctrl+Z. Allow it?")) return { status: "declined", note: "The user declined the change" };
+      if (!saidYes() && !window.confirm("The agent asks to change Board Setup (design rules / net classes). This cannot be undone with Ctrl+Z. Allow it?")) return { status: "declined", note: "The user declined the change" };
       const r = await engine("pcbnew", "board_setup_set", given({ rules: a.rules, track_widths: a.track_widths, vias: a.vias, diff_pairs: a.diff_pairs, netclasses: a.netclasses, netclass_patterns: a.netclass_patterns, remove_netclasses: strs(a.remove_netclasses), board_thickness: num(a.board_thickness) }));
       delete r.status; return r;
     },
@@ -1027,7 +1051,7 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ count: S.num("2, 4, 6, ..."), delete_items: S.bool("Remove items on removed layers (default false)") }, ["count"]),
     run: async (a) => {
       need("pcbnew", "The layer count");
-      if (!window.confirm(`The agent asks to change the board to ${num(a.count)} copper layers${a.delete_items ? ", deleting items on removed layers" : ""}. Board Setup changes cannot be undone with Ctrl+Z. Allow it?`)) return { status: "declined", note: "The user declined the change" };
+      if (!saidYes() && !window.confirm(`The agent asks to change the board to ${num(a.count)} copper layers${a.delete_items ? ", deleting items on removed layers" : ""}. Board Setup changes cannot be undone with Ctrl+Z. Allow it?`)) return { status: "declined", note: "The user declined the change" };
       const r = await engine("pcbnew", "set_layer_count", given({ count: num(a.count), delete_items: bool(a.delete_items) }));
       delete r.status; return r;
     },
@@ -1038,7 +1062,7 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ layers: { type: "array", items: obj({ index: S.num("Stackup item index"), sublayer: S.num("Dielectric sublayer, default 0"), thickness: S.num("mm"), material: S.str("e.g. \"FR4\""), epsilon_r: S.num(""), loss_tangent: S.num(""), color: S.str("") }, ["index"]) }, finish: S.str(""), impedance_controlled: S.bool(""), edge_plating: S.bool(""), edge_connector: { type: "string", enum: ["none", "in_use", "bevelled"] } }),
     run: async (a) => {
       need("pcbnew", "The stackup");
-      if (!window.confirm("The agent asks to change the board stackup (thickness, materials, finish). Board Setup changes cannot be undone with Ctrl+Z. Allow it?")) return { status: "declined", note: "The user declined the change" };
+      if (!saidYes() && !window.confirm("The agent asks to change the board stackup (thickness, materials, finish). Board Setup changes cannot be undone with Ctrl+Z. Allow it?")) return { status: "declined", note: "The user declined the change" };
       const r = await engine("pcbnew", "set_stackup", given({ layers: Array.isArray(a.layers) ? a.layers : undefined, finish: str(a.finish), impedance_controlled: bool(a.impedance_controlled), edge_plating: bool(a.edge_plating), edge_connector: str(a.edge_connector) }));
       delete r.status; return r;
     },
@@ -1135,7 +1159,10 @@ async function importProject(a: Args): Promise<unknown> {
   const exists = (p: string) => { try { return !!fs.analyzePath?.(p).exists; } catch { return false; } };
   let fetched = 0;
   const readKind = kind ?? importKindOf(source);
-  for (const f of files.filter((x) => importReads(readKind, source, x.path))) {
+  // EasyEDA's sheets become files named by their titles: the engine has to see the sheets that are in the folder already, or a new one would
+  // replace another design's in the draft (kicad/0054 chooses a free name).
+  const sheetsThere = (path: string) => (readKind === "easyeda" || (!readKind && /\.zip$/i.test(source))) && path.startsWith(dir) && /^[^/]+\.kicad_sch$/i.test(path.slice(dir.length));
+  for (const f of files.filter((x) => importReads(readKind, source, x.path) || sheetsThere(x.path))) {
     const abs = root + f.path;
     if (exists(abs)) continue;
     const bytes = await fetchFileBytes(slug, f.path, f);
@@ -1143,16 +1170,32 @@ async function importProject(a: Args): Promise<unknown> {
     fs.writeFile(abs, bytes);
     fetched++;
   }
-  const r = await engine("pcbnew", "import_project", given({ source: root + source, kind, name, sch_id: str(a.sch_id), pcb_id: str(a.pcb_id) }), 20 * 60_000);
+  /** KiCad found no schematic: whether an EasyEDA file has one all the same, which KiCad can't read. */
+  const unread = async () => {
+    if (!/\.(zip|json|epro)$/i.test(source)) return false;
+    try { return await holdsSchematic(source, fs.readFile(root + source) as unknown as Uint8Array); } catch { return false; }
+  };
+  const r = await engine("pcbnew", "import_project", given({ source: root + source, kind, name, sch_id: str(a.sch_id), pcb_id: str(a.pcb_id) }), 20 * 60_000).catch(async (e: Error) => {
+    if (/holds neither a schematic nor a board/.test(e.message) && (await unread())) throw new Error(`Nothing was imported. ${NOT_READ}`);
+    throw e;
+  });
+  const schematicUnread = (r.schematic_result as { status?: unknown } | null)?.status === "absent" && (await unread());
   const rel = (p: unknown) => (typeof p === "string" && p.startsWith(root) ? p.slice(root.length) : null);
   const written = (Array.isArray(r.files) ? r.files : []).filter((p): p is string => typeof p === "string");
   let reportText = "";
   try { reportText = fs.readFile(String(r.report_file), { encoding: "utf8" }); } catch { /* listed in files */ }
+  if (schematicUnread) {
+    r.schematic_result = { status: "error", code: "UNREADABLE", error: NOT_READ };
+    if (reportText) {
+      reportText = reportOf(reportText);
+      fs.writeFile(String(r.report_file), new TextEncoder().encode(reportText));
+    }
+  }
   const answer = {
     kind: r.kind, project: rel(r.project), name: r.name, schematic: rel(r.schematic), board: rel(r.board),
     report_file: rel(r.report_file), report_text: reportText,
     summary: r.summary, missing: r.missing, notes: r.notes, fetched,
-    schematic_result: r.schematic_result, board_result: r.board_result,
+    schematic_result: r.schematic_result, board_result: r.board_result, ...(schematicUnread ? { schematic_unread: true } : {}),
     sym_libraries: r.sym_libraries, fp_libraries: r.fp_libraries,
     messages: r.messages,
   };
@@ -1175,7 +1218,7 @@ async function importProject(a: Args): Promise<unknown> {
 }
 
 // High-speed design (patch 0012): impedance profiles and signal chains (agent-high-speed-tools.ts).
-ENGINE_TOOLS.push(...highSpeedTools({ engine, need, confirm: (message) => window.confirm(message) }));
+ENGINE_TOOLS.push(...highSpeedTools({ engine, need, confirm: (message) => saidYes() || window.confirm(message) }));
 
 export function engineToolSpecs(): ToolSpec[] {
   return ENGINE_TOOLS.map(({ name, description, input_schema, effect }) => ({ name, description, input_schema, effect: effect as Effect }));

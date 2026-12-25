@@ -11,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const dir = mkdtempSync(path.join(tmpdir(), "is1-host-bridge-stall-"));
 copyFileSync(path.join(here, "host-bridge.ts"), path.join(dir, "host-bridge.ts"));
+copyFileSync(path.join(here, "agent-safety.ts"), path.join(dir, "agent-safety.ts"));
 copyFileSync(path.join(here, "save-failure.ts"), path.join(dir, "is1-save-failure.ts"));
 copyFileSync(path.join(here, "project-file-sync.ts"), path.join(dir, "is1-project-file-sync.ts")); // its name in the editor (rebrand.py)
 copyFileSync(path.join(here, "demo-lock.ts"), path.join(dir, "is1-demo-lock.ts"));

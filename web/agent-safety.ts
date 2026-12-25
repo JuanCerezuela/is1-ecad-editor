@@ -22,6 +22,30 @@ export function agentWords(text: unknown, max = 120): string {
   return `\u201c${s}\u201d`;
 }
 
+/**
+ * What the user has already said yes to in the PDM page's panel, for the call that runs now: `true` for the call as it
+ * is, or the changes they were shown (Update PCB). It comes from the page's message, never from the agent's arguments.
+ * Calls that change something run one after the other (agent-tools.ts, callTool).
+ */
+export type Agreed = true | string[] | undefined;
+/** Only the two forms above; anything else is no yes. */
+export const agreedOf = (v: unknown): Agreed =>
+  v === true ? true : Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string") ? (v as string[]) : undefined;
+/** Whether that yes covers this: a change that lists what it does needs a yes to exactly that list. */
+export function coveredBy(agreed: Agreed, changes?: string[]): boolean {
+  if (!changes) return agreed === true;
+  if (!Array.isArray(agreed) || agreed.length !== changes.length) return false;
+  const seen = [...agreed].sort(), now = [...changes].sort();
+  return seen.every((x, i) => x === now[i]);
+}
+let now: Agreed;
+/** Set around the one changing call that runs (callTool). */
+export const setAgreed = (agreed: Agreed): void => void (now = agreed);
+/** Asked in place of the editor's own box: did the user say yes to this in the panel already? */
+export const saidYes = (changes?: string[]): boolean => coveredBy(now, changes);
+/** The list the user said yes to there, when it was one. */
+export const agreedList = (): string[] => (Array.isArray(now) ? now : []);
+
 /** What the model is told instead of a file's contents. */
 export const BYTES_LEFT_OUT = "file contents are not returned to the agent";
 

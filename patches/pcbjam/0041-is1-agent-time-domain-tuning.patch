@@ -1,0 +1,70 @@
+iS1: the agent switches an impedance profile's delays on (Enable time domain tuning)
+
+A profile that the agent made had KiCad's default, off, and nothing it could do about that: such a profile gives no delay, and the design rules
+check counts 0 ps for its nets. impedance_profile_set takes time_domain_tuning now; left out, a new profile has it off and another one keeps what it
+has. Every profile in an answer says whether it is on, and what it means when it is off.
+
+diff --git a/wasm/bindings/is1_agent_pcb3.h b/wasm/bindings/is1_agent_pcb3.h
+index 44e26d5..efcfa7f 100644
+--- a/wasm/bindings/is1_agent_pcb3.h
++++ b/wasm/bindings/is1_agent_pcb3.h
+@@ -152,14 +152,24 @@ inline json profileJson( PCB_EDIT_FRAME* fr, const TUNING_PROFILE& aProfile, boo
+     if( board->GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTuningProfile() == aProfile.m_ProfileName )
+         classes.push_back( "Default" );
+ 
+-    return json{ { "name", u8( aProfile.m_ProfileName ) },
+-                 { "type", diff ? "differential" : "single" },
+-                 { "target", aProfile.m_TargetImpedance },
+-                 { "loss_frequency_ghz", aProfile.m_LossFrequency / 1e9 },
+-                 { "roughness_model", aProfile.m_RoughnessModel.IsEmpty() ? std::string( "smooth" )
+-                                                                          : u8( aProfile.m_RoughnessModel ) },
+-                 { "rows", rows },
+-                 { "net_classes", classes } };
++    json out{ { "name", u8( aProfile.m_ProfileName ) },
++              { "type", diff ? "differential" : "single" },
++              { "target", aProfile.m_TargetImpedance },
++              { "loss_frequency_ghz", aProfile.m_LossFrequency / 1e9 },
++              { "roughness_model", aProfile.m_RoughnessModel.IsEmpty() ? std::string( "smooth" )
++                                                                       : u8( aProfile.m_RoughnessModel ) },
++              { "rows", rows },
++              { "net_classes", classes },
++              { "time_domain_tuning", aProfile.m_EnableTimeDomainTuning } };
++
++    // KiCad uses the rows' delays only with this switched on (Enable time domain tuning).
++    if( !aProfile.m_EnableTimeDomainTuning )
++    {
++        out["note"] = "time_domain_tuning is off: this profile gives no delay to the design rules check, which counts "
++                      "0 ps for its nets, whatever unit delay the rows have";
++    }
++
++    return out;
+ }
+ 
+ inline json impedanceProfiles( PCB_EDIT_FRAME* fr, const json& aReq )
+@@ -414,6 +424,16 @@ inline json impedanceProfileSet( PCB_EDIT_FRAME* fr, const json& aReq )
+         }
+     }
+ 
++    // Left out: a new profile has KiCad's default (off), another one keeps what it has.
++    if( aReq.contains( "time_domain_tuning" ) && aReq["time_domain_tuning"].is_boolean() )
++    {
++        p.m_EnableTimeDomainTuning = aReq["time_domain_tuning"].get<bool>();
++        changed.push_back( "time_domain_tuning" );
++
++        for( DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : p.m_TrackPropagationEntries )
++            e.SetEnableTimeDomainTuning( p.m_EnableTimeDomainTuning );
++    }
++
+     p.m_TrackPropagationEntriesMap.clear();
+ 
+     for( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : p.m_TrackPropagationEntries )
+@@ -448,7 +468,8 @@ inline json impedanceProfileSet( PCB_EDIT_FRAME* fr, const json& aReq )
+     }
+ 
+     if( changed.empty() )
+-        return fail( "INVALID", "Nothing to change: give type, target, loss_frequency_ghz, roughness_model, rows, calculate or net_classes" );
++        return fail( "INVALID", "Nothing to change: give type, target, loss_frequency_ghz, roughness_model, rows, calculate, "
++                                "time_domain_tuning or net_classes" );
+ 
+     params->ClearTuningProfiles();
+ 

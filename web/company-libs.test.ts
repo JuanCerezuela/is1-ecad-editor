@@ -128,3 +128,12 @@ test("a symbol whose parent is gone: the others load, and the PDM's reason is sh
     else g.window = had;
   }
 });
+
+test("live updates only where KiCad's own libraries have them: without, the editor doesn't search the board for library names", async () => {
+  const { f } = fakeFetch({});
+  assert.equal("enableRealtime" in withCompanyLibs(official as never, "/api/v1/ecad", f), false);
+  const asked: string[][] = [];
+  const live = withCompanyLibs({ ...official, enableRealtime: async (names: string[]) => void asked.push(names) } as never, "/api/v1/ecad", f);
+  await live.enableRealtime!(["Device"]);
+  assert.deepEqual(asked, [["Device"]]);
+});

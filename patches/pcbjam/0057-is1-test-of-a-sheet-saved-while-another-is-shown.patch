@@ -1,0 +1,129 @@
+iS1: test of a sheet that is saved while another one is shown, and the open board
+
+The cure is in scripts/is1-ecad/web/room-files.ts and room-windows.ts (is1-room-files.ts, is1-room-windows.ts): each save of a sheet is told to the
+project's other windows, and a board that only follows it goes on with the saved contents. Here the real sibling-restage.ts with the real rooms.
+
+diff --git a/web/standalone/src/wasm/collab/is1-saved-sheet.test.ts b/web/standalone/src/wasm/collab/is1-saved-sheet.test.ts
+new file mode 100644
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-saved-sheet.test.ts
+@@ -0,0 +1,119 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import * as Y from "yjs";
++import { docToY, fileToDoc } from "@pcbjam/shared";
++
++/**
++ * iS1: what is changed in a sheet reaches the open board, saved or not, also after a save that was made while another sheet was shown (is1-room-files.ts).
++ * Each window has its own modules, as in a browser; the board's is the real sibling-restage with the real rooms.
++ */
++const restaged: { path: string; text: string }[] = [];
++vi.mock("../kicad-runner", () => ({ restageFile: (_w: unknown, _s: string, path: string, bytes: Uint8Array) => void restaged.push({ path, text: new TextDecoder().decode(bytes) }) }));
++
++const open = new Set<Fake>();
++class Fake {
++  onmessage: ((e: { data: unknown }) => void) | null = null;
++  constructor(readonly name: string) { open.add(this); }
++  postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); queueMicrotask(() => open.has(c) && c.onmessage?.({ data })); } }
++  close() { open.delete(this); }
++}
++/** Everything said is heard and answered, the hashes too; the clock stands. */
++const later = async () => { for (let i = 0; i < 30; i++) { await new Promise((r) => setImmediate(r)); await crypto.subtle.digest("SHA-256", new Uint8Array(1)); } }; // the contents are hashed on another thread: this comes after those
++const pass = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); await later(); };
++beforeEach(() => { restaged.length = 0; vi.stubGlobal("BroadcastChannel", Fake); vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] }); });
++afterEach(() => { open.clear(); vi.useRealTimers(); vi.unstubAllGlobals(); });
++
++const A = "power.kicad_sch", B = "io.kicad_sch", BOARD = "x.kicad_pcb", FILES = [A, B, BOARD];
++const sheet = (note: string) => `(kicad_sch (version 20250114) (generator "eeschema") (uuid "11111111-1111-4111-8111-111111111111") (paper "A4") (lib_symbols)
++  (text "${note}" (at 10 10 0) (effects (font (size 1.27 1.27))) (uuid "22222222-2222-4222-8222-222222222222")))`;
++const bytes = (t: string) => new TextEncoder().encode(t);
++const room = (path: string) => `s:p:${path}`;
++
++/** A page of the editor on `file`, in the project `slug`; what it read of the sheets. */
++async function page(file: string, read: Record<string, string>, slug = "7-abc") {
++  vi.resetModules();
++  vi.stubGlobal("location", { pathname: `/is1-ecad/projects/${slug}/${file}` });
++  const files = await import("./is1-room-files"), windows = await import("./is1-room-windows"), sibling = await import("./sibling-restage");
++  files.openRoomFiles(FILES);
++  for (const [p, t] of Object.entries(read)) files.roomFileOpened(p, bytes(t));
++  return { files, windows, sibling };
++}
++/** The schematic's window: a document for each sheet it has shown. */
++async function schematic(read: Record<string, string>) {
++  const p = await page(A, read), docs = new Map<string, Y.Doc>();
++  const show = async (path: string, text: string) => {
++    if (docs.has(path)) return;
++    const doc = new Y.Doc(), w = p.windows.connectRoomWindows(doc, room(path), p.files.roomFile(room(path))!);
++    docs.set(path, doc);
++    void w.whenAnswered(1);
++    await pass(5);
++    docToY(fileToDoc(text), doc);
++    await later();
++  };
++  return {
++    show,
++    /** An edit that isn't saved. */
++    edit: async (path: string, text: string) => { const d = docs.get(path)!; d.transact(() => docToY(fileToDoc(text), d)); await pass(500); },
++    save: async (path: string, text: string) => { p.files.roomFileSaved(path, bytes(text)); await later(); },
++  };
++}
++/** The board's window with its live copies; who shows which sheet is said by `shows`. */
++async function board(read: Record<string, string>, slug?: string) {
++  const p = await page(BOARD, read, slug);
++  let shown: string[] = [], tell = () => {};
++  const presence = { peers: () => shown.map((sheetPath) => ({ state: { sheetPath } })), subscribe: (cb: () => void) => ((tell = cb), () => {}) };
++  await p.sibling.startSiblingRestage({ win: {} as never, slug: slug ?? "7-abc", scopeId: "s", projectId: "p", files: FILES.map((path) => ({ path })), targetPath: BOARD, presence, provider: { kind: "broadcastchannel", settleMs: 1 } as never, log: () => {} });
++  return { shows: async (...paths: string[]) => { shown = paths; tell(); await pass(50); await pass(500); } };
++}
++const has = (path: string) => /text "([^"]*)"/.exec(restaged.filter((r) => r.path === path).at(-1)?.text ?? "")?.[1];
++
++describe("a sheet and the open board", () => {
++  it("shown, edited, left, saved while another one is shown, shown again and edited: the board has that edit", async () => {
++    const sch = await schematic({ [A]: sheet("one"), [B]: sheet("b") }), pcb = await board({ [A]: sheet("one"), [B]: sheet("b") });
++    await sch.show(A, sheet("one"));
++    await pcb.shows(A);
++    await sch.edit(A, sheet("two"));
++    expect(has(A), "before any save").toBe("two");
++    await sch.show(B, sheet("b"));
++    await pcb.shows(B);
++    await pass(40_000); // nobody shows A any more: the board stops listening to it
++    await sch.save(A, sheet("two"));
++    await sch.save(A, sheet("three")); // and once more
++    await pcb.shows(A);
++    await sch.edit(A, sheet("four, not saved"));
++    expect(has(A)).toBe("four, not saved");
++  });
++
++  it("saved in the moment the board begins to listen: it asks again", async () => {
++    const sch = await schematic({ [A]: sheet("zero") }), pcb = await board({ [A]: sheet("older") });
++    await sch.show(A, sheet("zero"));
++    await pcb.shows(A);
++    expect(has(A), "another version: never taken").toBeUndefined();
++    // The contents the board has become the ones the schematic has.
++    const other = await schematic({ [A]: sheet("older") });
++    await other.save(A, sheet("zero"));
++    await pass(500);
++    expect(has(A)).toBe("zero");
++  });
++
++  it("a board on other contents, or of another project, takes nothing over", async () => {
++    const sch = await schematic({ [A]: sheet("one") });
++    await sch.show(A, sheet("one"));
++    const older = await board({ [A]: sheet("a colleague's") });
++    await sch.save(A, sheet("two"));
++    await older.shows(A);
++    expect(has(A)).toBeUndefined();
++    const elsewhere = await board({ [A]: sheet("two") }, "8-def");
++    await sch.save(A, sheet("three"));
++    await elsewhere.shows(A);
++    expect(has(A), "the other project's own contents still count there").toBeUndefined();
++  });
++
++  it("a window that edits sheets itself doesn't go by another one's save: its document is of what it opened", async () => {
++    const one = await page(A, { [A]: sheet("one") }), two = await page(B, { [A]: sheet("one") });
++    const was = await two.files.roomFile(room(A))!.contents();
++    one.files.roomFileSaved(A, bytes(sheet("two")));
++    await later();
++    expect(await two.files.roomFile(room(A))!.contents()).toBe(was);
++    expect(await one.files.roomFile(room(A))!.contents()).not.toBe(was);
++  });
++});

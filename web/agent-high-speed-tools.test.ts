@@ -65,6 +65,20 @@ test("ecad_impedance_profile_set: the user confirms; type, target, roughness, ro
   });
 });
 
+test("ecad_impedance_profile_set: Enable time domain tuning goes on or off as asked, the question says it; left out it stays out", async () => {
+  const h = harness();
+  const run = (a: Record<string, unknown>) => h.tool("ecad_impedance_profile_set").run({ name: "RF", ...a });
+  await run({ time_domain_tuning: true });
+  await run({ time_domain_tuning: false, net_classes: ["HS"] });
+  await run({ target: 50 });
+  await run({ target: 50, time_domain_tuning: "yes" });
+  assert.deepEqual(h.calls.map((c) => c.args), [{ name: "RF", time_domain_tuning: true }, { name: "RF", net_classes: ["HS"], time_domain_tuning: false }, { name: "RF", target: 50 }, { name: "RF", target: 50 }]);
+  assert.match(h.asked[0]!, /impedance profile "RF", with "Enable time domain tuning" on\. /);
+  assert.match(h.asked[1]!, /assign it to HS, with "Enable time domain tuning" off\. /);
+  assert.ok(h.asked.slice(2).every((q) => !/time domain/.test(q)));
+  assert.match(h.tool("ecad_impedance_profile_set").description, /time_domain_tuning: .*off.*no delay/);
+});
+
 test("ecad_impedance_profile_set declined: nothing reaches the engine", async () => {
   const h = harness({ yes: false });
   const r = await h.tool("ecad_impedance_profile_set").run({ name: "RF 50R", target: 50, calculate: true });

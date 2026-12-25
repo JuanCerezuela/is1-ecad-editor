@@ -63,9 +63,13 @@ export function changeRefusal(readOnly: boolean): string | null {
  * most 30 s, for a call that comes while the editor is still loading). Import non-KiCad project
  * runs in an editor booted WITHOUT a file: it makes the design, there is no document to wait for,
  * and none ever comes there, so every import began with half a minute of nothing.
+ * `own`: the page asks by itself, nobody waits for the answer. The page's guide asks for the stackup as soon as a board with a USB pair is
+ * open: with the wait, the document of a large board was made for that alone, and the page stood still for 2.5 s right after "ready" (KiCad's
+ * Jetson demo board). KiCad answers it from the board as this window shows it. The Agent's question waits: another window can hold a change of
+ * the stackup that isn't saved, and it comes here with the document.
  */
-export function waitsForDocument(tool: string): boolean {
-  return tool !== "ecad_import_project" && tool !== "ecad_import_altium";
+export function waitsForDocument(tool: string, own = false): boolean {
+  return tool !== "ecad_import_project" && tool !== "ecad_import_altium" && !(own && tool === "ecad_board_stackup");
 }
 
 // ------------------------------------------------------------------------- reading a document field by field

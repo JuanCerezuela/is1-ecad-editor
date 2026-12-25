@@ -46,6 +46,8 @@ export function pageTurn(): Promise<void> {
 export interface LateDeps<Handle> {
   /** KiCad can't be asked now: it opens a file, or applies a change. */
   busy(): boolean;
+  /** KiCad has not opened the board, and shows an empty one: that is never made into a document. */
+  notOpened?(): boolean;
   /** Another window's document is being taken over: until that is done, however it ends. */
   coming?(): Promise<void> | null;
   /** Where KiCad reports changes to. */
@@ -67,8 +69,12 @@ export interface LateDeps<Handle> {
 export interface LateDocument<Handle> {
   state(): LateState;
   why(): string | null;
-  /** The document, made now if it isn't there. Rejects with why it can't be. */
-  need(): Promise<Handle>;
+  /** The document, made now if it isn't there. Rejects with why it can't be. `window`: another window asks; else it is needed here, and stays. */
+  need(by?: "window"): Promise<Handle>;
+  /** There is one, and nothing here has asked for it: only other windows. */
+  onlyForOthers(): boolean;
+  /** It is gone (dropped by the caller, at the same moment): as before there was one, and KiCad goes on reporting. */
+  gone(): void;
   /**
    * KiCad reports its changes from here on, without a document. True: it does. Only then it writes Board Setup into the project's file with OK;
    * else at the next save of the board, and a change of the schematic's in that file would undo it unsaid.
@@ -82,6 +88,7 @@ export interface LateDocument<Handle> {
 }
 
 const BUSY_MS = 100;
+const NOT_OPENED = "KiCad hasn't opened the board";
 
 export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> {
   let state: LateState = "none";
@@ -91,6 +98,8 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
   let taken: { handle: Handle } | null = null;
   /** KiCad's snapshot was taken: it switches its reports on, for good. */
   let hears = false;
+  /** Something in this window asked for the document: the Agent, a check. */
+  let neededHere = false;
   const snapshot = () => {
     const s = d.snapshot();
     hears = true;
@@ -105,6 +114,10 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
     // Another window's that is just coming goes first: it can hold what was never saved.
     for (let coming: Promise<void> | null = null; (d.busy() || (coming = d.coming?.() ?? null)) && !stopped; ) await (coming ?? d.wait(BUSY_MS));
     if (stopped) throw new Error("The editor was closed");
+    if (d.notOpened?.()) {
+      say("failed", NOT_OPENED);
+      throw new Error(NOT_OPENED);
+    }
     // Another window's was taken over while this waited: never a second one beside it.
     if (taken) return taken.handle;
     say("building");
@@ -140,13 +153,23 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
   return {
     state: () => state,
     why: () => why,
-    need() {
+    need(by) {
+      if (by !== "window") neededHere = true;
       // After a failure the next one who asks tries again: memory may be free by then.
       running ??= make().catch((e: unknown) => {
         running = null;
         throw e;
       });
       return running;
+    },
+    onlyForOthers: () => state === "ready" && !neededHere,
+    gone() {
+      if (state !== "ready") return;
+      running = null;
+      taken = null;
+      hears = true; // it reported to the document until now
+      d.listen(() => d.touched?.());
+      say("none");
     },
     hear() {
       if (hears || state === "ready") return true;
@@ -179,7 +202,7 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
  * who may share it). An answer is for one window (`to`).
  */
 export type RoomMessage =
-  | { t: "query"; from: string; file: string }
+  | { t: "query"; from: string; file: string; here?: boolean }
   /** It is being made / it is there: to be asked for as any file's / it can't be, or not for this window. */
   | { t: "making" | "made"; to: string }
   | { t: "nodoc"; to: string; why: string }
@@ -240,6 +263,8 @@ export interface Host {
   file(): Promise<string | null>;
   /** The document, made if it isn't there yet. Rejects: there is none for another window, and why. */
   need(): Promise<unknown>;
+  /** Somebody asked; `here`: a window that holds its lock (is1-window-stand.ts). */
+  asked?(here: boolean): void;
 }
 
 /** The window with the seat, and only it, answers at the door. */
@@ -252,6 +277,7 @@ export function openDoor(channel: Channel, host: Host): () => void {
   channel.onmessage = (e) => {
     const q = e.data;
     if (q?.t !== "query") return;
+    host.asked?.(q.here === true);
     const to = q.from;
     if (looking.has(to)) return say({ t: "making", to }); // it asks whether this one is still at it
     looking.add(to);
@@ -286,7 +312,7 @@ const STILL = 5;
  * A window without the seat has the one with it make the document, and waits as long as that window lives and works: true, it
  * is there. False: the seat became this window's. Rejects: it can't be had, or not in time. `file`: the contents it opened.
  */
-export function askAtDoor(channel: Channel, seat: Pick<Seat, "becomesMine">, file: string, every: (fn: () => void, ms: number) => () => void): Promise<boolean> {
+export function askAtDoor(channel: Channel, seat: Pick<Seat, "becomesMine">, file: string, every: (fn: () => void, ms: number) => () => void, here?: () => boolean): Promise<boolean> {
   return new Promise((done, failed) => {
     const me = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
     /** The other one is at it. */
@@ -304,7 +330,7 @@ export function askAtDoor(channel: Channel, seat: Pick<Seat, "becomesMine">, fil
       fn();
     };
     const ask = () => {
-      if (!over) channel.postMessage({ t: "query", from: me, file });
+      if (!over) channel.postMessage({ t: "query", from: me, file, ...(here?.() ? { here: true } : {}) });
     };
     channel.onmessage = (e) => {
       const m = e.data;
@@ -335,12 +361,12 @@ export function askAtDoor(channel: Channel, seat: Pick<Seat, "becomesMine">, fil
  * A window that only looks has no seat and waits for nothing. It says that it is there, now and whenever a window that edits opens
  * its door: that one makes the document, and this one is given it as any file's (room-windows.ts). `file`: the contents it shows.
  */
-export function lookAtDoor(channel: Channel, file: () => Promise<string | null>): () => void {
+export function lookAtDoor(channel: Channel, file: () => Promise<string | null>, here?: () => boolean): () => void {
   const me = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
   let open = true;
   const ask = async () => {
     const shows = await file();
-    if (open && shows !== null) channel.postMessage({ t: "query", from: me, file: shows });
+    if (open && shows !== null) channel.postMessage({ t: "query", from: me, file: shows, ...(here?.() ? { here: true } : {}) });
   };
   channel.onmessage = (e) => {
     if (e.data?.t === "open") void ask();

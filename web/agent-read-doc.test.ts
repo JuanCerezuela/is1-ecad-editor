@@ -86,10 +86,15 @@ test("a read-only session changes nothing, also while its file can't be read (th
   assert.equal(changeRefusal(false), null);
 });
 
-test("Import non-KiCad project does not wait for a shared document (its editor has no file); every other tool does", async () => {
+test("Import non-KiCad project does not wait for a shared document (its editor has no file); nor does the stackup when the page asks by itself; every other call does", async () => {
   const { waitsForDocument } = await import("./agent-read-doc.ts");
   assert.equal(waitsForDocument("ecad_import_project"), false);
   assert.equal(waitsForDocument("ecad_import_altium"), false);
+  // The guide's own question; the Agent's must hear of another window's unsaved stackup first.
+  assert.equal(waitsForDocument("ecad_board_stackup", true), false);
+  assert.equal(waitsForDocument("ecad_board_stackup", false), true);
+  assert.equal(waitsForDocument("ecad_board_stackup"), true);
+  for (const tool of ["ecad_find_components", "ecad_drc", "ecad_net_report"]) assert.equal(waitsForDocument(tool, true), true, tool);
   for (const tool of ["ecad_find_components", "ecad_drc", "ecad_move_footprint", "ecad_export", "ecad_net_report"]) assert.equal(waitsForDocument(tool), true, tool);
 });
 

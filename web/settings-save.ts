@@ -97,6 +97,21 @@ function bySelf(list: Val): Map<string, JVal> | null {
   }
   return out;
 }
+const NO_SHEET = "00000000-0000-0000-0000-000000000000";
+/**
+ * `gap` is what KiCad's board editor writes where it doesn't know better, and `full` the same filled in by the schematic's: the revision in the title
+ * block (only KiCad itself writes it there), and the ids of a project's top sheets where the project file has no list of them yet. `gap` is nobody's
+ * choice: it gives way, and nothing is said. Anything else that differs in the list of sheets is a change.
+ */
+function filledIn(at: string, gap: Val, full: Val): boolean {
+  if (at === "board.ipc2581.sch_revision") return gap === "" && typeof full === "string" && full !== "";
+  if (at !== "schematic.top_level_sheets" || !Array.isArray(gap) || !Array.isArray(full) || gap.length !== full.length || same(gap, full)) return false;
+  return gap.every((g, i) => {
+    const f = full[i]!;
+    return same(g, f) || (isObj(g) && isObj(f) && g.uuid === NO_SHEET && f.uuid !== undefined && same({ ...g, uuid: f.uuid }, f));
+  });
+}
+const under = (at: string, k: string) => (at ? `${at}.${k}` : k);
 type Said = { both: boolean; kept: boolean; yields: boolean };
 const words = (l: Val): l is JVal[] => Array.isArray(l) && l.every((x) => isObj(x) || typeof x === "string");
 /** Each entry whole: half of one and half of the other (an impedance profile's width and gap) is what nobody chose. */
@@ -110,13 +125,15 @@ const inPlace = (base: JVal[], mine: JVal[], theirs: JVal[], said: Said): JVal[]
   // The same new entry at two places: once, unless one of them had something twice itself.
   return bySelf(base) && bySelf(mine) && bySelf(theirs) ? out.filter((x, i) => out.findIndex((y) => same(x, y)) === i) : out;
 };
-function mergeValue(base: Val, mine: Val, theirs: Val, said: Said): Val {
+function mergeValue(base: Val, mine: Val, theirs: Val, said: Said, at = ""): Val {
   if (same(mine, base) || same(mine, theirs)) return theirs;
   if (same(theirs, base)) return mine;
+  if (base === undefined && filledIn(at, mine, theirs)) return theirs;
+  if (base === undefined && filledIn(at, theirs, mine)) return mine;
   if (isObj(mine) && isObj(theirs) && (base === undefined || base === null || isObj(base))) {
     const b = isObj(base) ? base : {}, out: Obj = {};
     for (const k of new Set([...Object.keys(theirs), ...Object.keys(mine)])) {
-      const v = mergeValue(b[k], mine[k], theirs[k], said);
+      const v = mergeValue(b[k], mine[k], theirs[k], said, under(at, k));
       if (v !== undefined) out[k] = v;
     }
     return out;
@@ -137,7 +154,7 @@ function mergeValue(base: Val, mine: Val, theirs: Val, said: Said): Val {
       }
       const out: JVal[] = [];
       for (const k of new Set([...t.keys(), ...m.keys()])) {
-        const v = mergeValue(b.get(k), m.get(k), t.get(k), said);
+        const v = mergeValue(b.get(k), m.get(k), t.get(k), said, under(at, "[]"));
         if (v !== undefined) out.push(v);
       }
       return out;
@@ -155,11 +172,11 @@ function mergeValue(base: Val, mine: Val, theirs: Val, said: Said): Val {
 function against(path: string, from: string, to: string, now: string): "old" | "other" | null {
   type What = "old" | "other" | null;
   const worst = (all: What[]): What => (all.includes("old") ? "old" : all.includes("other") ? "other" : null);
-  const look = (f: Val, t: Val, n: Val): What => {
-    if (same(f, t) || same(n, t)) return null;
-    if ((f === undefined || isObj(f)) && isObj(t) && isObj(n)) return worst([...new Set([...Object.keys(f ?? {}), ...Object.keys(t)])].map((k) => look((f as Obj | undefined)?.[k], t[k], n[k])));
+  const look = (f: Val, t: Val, n: Val, at = ""): What => {
+    if (same(f, t) || same(n, t) || (f === undefined && filledIn(at, t, n))) return null;
+    if ((f === undefined || isObj(f)) && isObj(t) && isObj(n)) return worst([...new Set([...Object.keys(f ?? {}), ...Object.keys(t)])].map((k) => look((f as Obj | undefined)?.[k], t[k], n[k], under(at, k))));
     const [a, b, c] = [byName(f), byName(t), byName(n)];
-    if (a && b && c) return worst([...new Set([...a.keys(), ...b.keys()])].map((k) => look(a.get(k), b.get(k), c.get(k))));
+    if (a && b && c) return worst([...new Set([...a.keys(), ...b.keys()])].map((k) => look(a.get(k), b.get(k), c.get(k), under(at, "[]"))));
     return same(n, f) || (n === undefined && f === undefined) ? "old" : f === undefined ? "other" : null;
   };
   if (sidecarKind(path) !== "json") {

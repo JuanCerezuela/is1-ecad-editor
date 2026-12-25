@@ -1,0 +1,61 @@
+iS1: a test of the settings KiCad fills in itself
+
+The board's editor writes a project file without the revision of the title block
+and the ids of the top sheets, the schematic's fills them in. That is no change
+of a setting: nothing is said, and the filled in value is kept (B-164).
+
+diff --git a/web/standalone/src/lib/is1-settings-save.test.ts b/web/standalone/src/lib/is1-settings-save.test.ts
+--- a/web/standalone/src/lib/is1-settings-save.test.ts
++++ b/web/standalone/src/lib/is1-settings-save.test.ts
+@@ -547,6 +547,51 @@
+   });
+ });
+ 
++describe("a project file KiCad never wrote in full, open in the project's own two editors (B-164, values as recorded)", () => {
++  const NONE = "00000000-0000-0000-0000-000000000000", ROOT = "11d94070-d027-4d68-8109-16e418c589d3";
++  const sheet = (uuid: string, name = "p") => ({ filename: `${name}.kicad_sch`, name, uuid });
++  const START = pro({ board: { design_settings: { rules: { min_clearance: 0.2 } } }, sheets: [[ROOT, "Root"]] });
++  /** What an editor makes of it: all its defaults, the revision of the title block and the sheets with their ids. The board's editor knows neither. */
++  const full = (revision: string, sheets: object[], more: object = {}, clearance = 0.2) =>
++    pro({ board: { design_settings: { rules: { max_error: 0.005, min_clearance: clearance } }, ipc2581: { sch_revision: revision } }, schematic: { legacy_lib_dir: "", top_level_sheets: sheets }, sheets: [[ROOT, "Root"]], ...more });
++  const BOARD = full("", [sheet(NONE)]), SCHEMATIC = full("A", [sheet(ROOT)], { erc: { meta: 0 } });
++
++  it("the board's save is on its way while the schematic's editor hears of it and saves: all is saved, and nothing is said", async () => {
++    files[PRO] = { text: START, revision: 4 };
++    const board = await editor(), sch = await editor();
++    await board.kicad(PRO, BOARD); await vi.waitFor(() => expect(sch.told.started).toEqual([PRO])); await quiet(); await sch.looks();
++    await sch.kicad(PRO, SCHEMATIC); await quiet(); await board.looks(); await sch.looks();
++    expect([json(), board.told.notices, sch.told.notices, board.told.failed, sch.told.failed]).toEqual([JSON.parse(SCHEMATIC), [], [], [], []]);
++  });
++  it("on two computers, whichever saves first: the filled in value is kept, and nothing is said", async () => {
++    for (const [first, second] of [[BOARD, SCHEMATIC], [SCHEMATIC, BOARD]] as const) {
++      files[PRO] = { text: START, revision: 4 };
++      const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++      await a.kicad(PRO, first); await quiet(); await b.kicad(PRO, second); await quiet();
++      expect([json(), a.told.notices, b.told.notices]).toEqual([JSON.parse(SCHEMATIC), [], []]);
++    }
++  });
++  it("beside it a real difference is still said: the same setting changed on two computers, another revision, another or one more sheet", async () => {
++    const cases: [rooms: boolean, theirs: string, mine: string, says: string][] = [
++      [false, full("", [sheet(NONE)], {}, 0.5), full("A", [sheet(ROOT)], {}, 0.3), "same-setting"],
++      [false, full("B", [sheet(ROOT)]), SCHEMATIC, "first-kept"],
++      [true, full("B", [sheet(ROOT)]), SCHEMATIC, "same-setting"],
++      [false, full("A", [{ ...sheet(NONE), filename: "other.kicad_sch" }]), SCHEMATIC, "first-kept"],
++      [true, full("A", [{ ...sheet(NONE), filename: "other.kicad_sch" }]), SCHEMATIC, "same-setting"],
++      [true, full("A", [sheet(NONE), sheet(NONE, "power")]), SCHEMATIC, "put-back"],
++    ];
++    for (const [rooms, theirs, mine, says] of cases) {
++      files[PRO] = { text: START, revision: 4 };
++      const a = await editor({ rooms }), b = await editor({ rooms });
++      await a.kicad(PRO, theirs); await quiet();
++      if (rooms) { await vi.waitFor(() => expect(b.told.started).toEqual([PRO])); await quiet(); await b.looks(); }
++      await b.kicad(PRO, mine); await quiet();
++      expect([theirs, b.told.notices]).toEqual([theirs, [`${says} ${PRO}`]]);
++      for (const close of windows.splice(0)) close();
++    }
++  });
++});
++
+ it("what a removed net class, a removed pattern, rows of numbers and exact numbers become", async () => {
+   const { S } = await editor({ rooms: false });
+   const merge = (b: object, m: object, t: object) => { const r = S.mergeSettings(PRO, JSON.stringify(b), JSON.stringify(m), JSON.stringify(t))!; return [JSON.parse(r.text), r.both, r.kept]; };

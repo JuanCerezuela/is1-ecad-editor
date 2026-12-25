@@ -1,0 +1,37 @@
+iS1: writing a living window's settings leaves its menu bar alone
+
+Not compiled yet (2026-12-25).
+
+EDA_BASE_FRAME::SaveSettings was made for a window that closes. On a living one it put
+the open file into the file history, and UpdateFileHistory then makes the whole menu
+bar anew: with pcbjam/0056, which writes the settings now and then, a menu open at that
+moment would have lost its entries. It also noted the file as "not open" in the
+project's local settings. Both only while the window closes now. Opening and saving a
+file put it into the history themselves (pcbnew/files.cpp, eeschema/files-io.cpp).
+KiCad's own two calls on a living window (search pane, design blocks) gain by it, too.
+
+diff --git a/common/eda_base_frame.cpp b/common/eda_base_frame.cpp
+--- a/common/eda_base_frame.cpp
++++ b/common/eda_base_frame.cpp
+@@ -1316,7 +1316,9 @@
+ 
+     wxString currentlyOpenedFile = GetCurrentFileName();
+ 
+-    if( Pgm().GetCommonSettings()->m_Session.remember_open_files && !currentlyOpenedFile.IsEmpty() )
++    // iS1: only while the window closes. A living one writes its settings now and then (is1WriteUserSettings), and has nothing to say yet
++    // of what was open at the end.
++    if( m_isClosing && Pgm().GetCommonSettings()->m_Session.remember_open_files && !currentlyOpenedFile.IsEmpty() )
+     {
+         wxFileName rfn( currentlyOpenedFile );
+         rfn.MakeRelativeTo( Prj().GetProjectPath() );
+@@ -1327,7 +1329,9 @@
+     if( m_fileHistory )
+     {
+         // Save the currently opened file in the file history
+-        if( !currentlyOpenedFile.IsEmpty() )
++        // iS1: only while the window closes: else this makes the whole menu bar anew, under a menu that is open. Opening and saving a file
++        // put it into the history themselves.
++        if( m_isClosing && !currentlyOpenedFile.IsEmpty() )
+             UpdateFileHistory( currentlyOpenedFile );
+ 
+         m_fileHistory->Save( *aCfg );

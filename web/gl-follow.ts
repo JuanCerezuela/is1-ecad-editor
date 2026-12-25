@@ -55,11 +55,15 @@ type Box = Pick<HTMLElement, "style">;
 
 /**
  * The window each canvas is in: "main", one of `boxes`, or undefined where it can't be told. wx's registry doesn't have the box of a window, so it is
- * found by its place and size, of two with the same ones by its title; the main window is the first that wx made. A canvas never changes its window: what was found stays (`known`).
+ * found by its place and size. Of several with the same ones (Footprint Editor and 3D viewer both open at 0, 0 with 1280 x 720): the page and the registry
+ * both have them in the order they were made. The title decides only while the two lists don't fit together; the registry has none of a frame's (is1.42).
+ * The main window is the first that wx made. A canvas never changes its window: what was found stays (`known`), but not while the lists don't fit: a new
+ * window's box can still be on its way to the place where an older one lies.
  */
 export function windowsOf<B extends Box, C extends GlCanvas>(canvases: C[], boxes: B[], elements: Map<string, WxElement>, known: WeakMap<C, B | "main">, titleOf: (b: B) => string): (B | "main" | undefined)[] {
   const wins = [...elements.values()].filter((e) => e.typeName === "wxGLCanvas");
   const main = [...elements].find(([key, e]) => e.topLevelId === key)?.[1];
+  const tops = [...elements].filter(([key, e]) => e.topLevelId === key && e !== main).map(([, e]) => e);
   const near = (a: string, b: number) => Math.abs(px(a) - b) < 1;
   return canvases.map((c, i) => {
     const had = known.get(c);
@@ -68,9 +72,11 @@ export function windowsOf<B extends Box, C extends GlCanvas>(canvases: C[], boxe
     if (!top || !c.wxAt) return undefined;
     // Where wx's 0, 0 is within the page: the same for the canvas and the boxes.
     const x = px(c.style.left) - c.wxAt[0], y = px(c.style.top) - c.wxAt[1];
-    const at = boxes.filter((b) => near(b.style.left, top.screenX + x) && near(b.style.top, top.screenY + y) && near(b.style.width, top.width) && near(b.style.height, top.height)), named = at.filter((b) => titleOf(b) === top.label);
-    const found = top === main ? ("main" as const) : at.length === 1 ? at[0] : named.length === 1 ? named[0] : undefined;
-    if (found) known.set(c, found);
+    const at = boxes.filter((b) => near(b.style.left, top.screenX + x) && near(b.style.top, top.screenY + y) && near(b.style.width, top.width) && near(b.style.height, top.height));
+    const alike = tops.filter((t) => t.screenX === top.screenX && t.screenY === top.screenY && t.width === top.width && t.height === top.height);
+    const fit = at.length === alike.length, named = at.filter((b) => titleOf(b) === top.label);
+    const found = top === main ? ("main" as const) : fit ? at[alike.indexOf(top)] : at.length === 1 ? at[0] : named.length === 1 ? named[0] : undefined;
+    if (found && (fit || found === "main")) known.set(c, found);
     return found;
   });
 }

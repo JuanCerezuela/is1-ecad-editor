@@ -427,3 +427,18 @@ test("a slice ends soon after its time, and stops when told", async () => {
   assert.equal(await inSlices(() => true, { ...d, stopped: () => false }), true);
 });
 void (0 as unknown as RoomMessage);
+
+test("KiCad hasn't opened the board (Cancel in its question): the empty one is never made into a document, whoever asks, and it is said why", async () => {
+  let busy = true, not = false, looked = 0;
+  const said: (string | null)[] = [];
+  const l = lateDocument<string>({ busy: () => busy, notOpened: () => not, wait: () => tick(), listen: () => undefined, snapshot: () => (looked++, "s"), build: async () => ({ handle: "h", apply: () => undefined }), attached: () => assert.fail("shown"), changed: (s, w) => said.push(s, w) });
+  // The schematic beside it asks while KiCad's question is still open.
+  const asked = assert.rejects(l.need(), /hasn't opened the board/);
+  await tick(20);
+  not = true;
+  busy = false;
+  await asked;
+  await assert.rejects(l.need(), /hasn't opened the board/);
+  assert.equal(looked, 0, "KiCad isn't even asked for its items");
+  assert.deepEqual([l.state(), said.at(-1)], ["failed", "KiCad hasn't opened the board"]);
+});

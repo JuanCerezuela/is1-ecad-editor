@@ -1,0 +1,148 @@
+iS1: a board is fetched as soon as the project's list is there, not only once the engine's scripts have run
+
+Nothing of the engine is needed for it. A large board arrived after the engine
+was up, and the engine waited for it (F-043). It is fetched once; if that fails,
+it is fetched again when the engine wants it, as before.
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 8df58d2..714e0de 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -37,6 +37,7 @@ import { useThemeValue } from "@/lib/theme";
+ import { bootKicadTool } from "@/wasm/boot";
+ import { waitForEditorFrame, is1InputDialogUp, is1WatchInputDialog } from "@/wasm/open-flow";
+ import { mergeSettings } from "@/lib/is1-settings-save";
++import { readAhead } from "@/wasm/is1-read-ahead";
+ import { saveFailureWords } from "@/lib/host-bridge";
+ import {
+   autoDownloadEnabled,
+@@ -1419,6 +1420,8 @@ export function WasmTool({
+         // the pre-auth slug fallback stays). A boot payload already carries
+         // the /api/me shape — seeding it makes this a resolved no-op flight.
+         if (boot?.me) seedSessionIdentity(boot.me);
++        // iS1: the board needs nothing of the engine to be fetched (is1-read-ahead.ts). Not where a room gives its contents.
++        const readFile = readAhead(docSource === "ydoc" || FILELESS_TOOLS.has(tool) ? undefined : targetPath, fetchBytes);
+         // No backend (the demo): nobody to ask, the session stays anonymous.
+         const identityReady = HAS_BACKEND ? loadSessionIdentity(API_BASE_URL) : Promise.resolve(null);
+         // Resolve the per-tool asset base at runtime (CDN manifest → versioned
+@@ -1822,8 +1825,8 @@ export function WasmTool({
+           fetchBytes:
+             targetBytes && targetPath
+               ? (relPath) =>
+-                  relPath === targetPath ? Promise.resolve(targetBytes) : fetchBytes(relPath)
+-              : fetchBytes,
++                  relPath === targetPath ? Promise.resolve(targetBytes) : readFile(relPath)
++              : readFile,
+           // Plain files stage via the project sync namespace — one bundle GET
+           // cold, a manifest diff warm (0001 §4 full). Backend projects only:
+           // the gallery/local sources have no sync routes and no CAS rows.
+diff --git a/web/standalone/src/wasm/is1-read-ahead.test.ts b/web/standalone/src/wasm/is1-read-ahead.test.ts
+new file mode 100644
+index 0000000..785b6db
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-read-ahead.test.ts
+@@ -0,0 +1,65 @@
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { readFileSync } from "node:fs";
++import { readAhead } from "./is1-read-ahead";
++
++const bytes = (...n: number[]) => new Uint8Array(n);
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.doUnmock("@/lib/config");
++  vi.resetModules();
++});
++
++describe("the board is fetched before the engine asks for it", () => {
++  it("once in all: begun at once, and handed out when it is asked for", async () => {
++    const asked: string[] = [];
++    const read = readAhead("b.kicad_pcb", async (p) => (asked.push(p), bytes(asked.length)));
++    expect(asked).toEqual(["b.kicad_pcb"]);
++    expect(await read("b.kicad_pro")).toEqual(bytes(2));
++    expect(await read("b.kicad_pcb")).toEqual(bytes(1));
++    expect(asked).toEqual(["b.kicad_pcb", "b.kicad_pro"]);
++    // Asked for again (a change from elsewhere): fetched anew, never the old one.
++    expect(await read("b.kicad_pcb")).toEqual(bytes(3));
++  });
++
++  it("one that failed is fetched again, and a second failure is told", async () => {
++    let n = 0;
++    const read = readAhead("b", async () => {
++      if (++n < 2) throw new Error("busy");
++      return bytes(n);
++    });
++    expect(await read("b")).toEqual(bytes(2));
++    const never = readAhead("b", () => Promise.reject(new Error("gone")));
++    await expect(never("b")).rejects.toThrow("gone");
++  });
++
++  it("no file of its own: nothing is fetched ahead", () => {
++    let n = 0;
++    readAhead(undefined, async () => bytes(++n));
++    expect(n).toBe(0);
++  });
++
++  it("somebody else saves in between: the version that was fetched is opened, and it is the one this window's next save is based on", async () => {
++    vi.resetModules();
++    vi.doMock("@/lib/config", () => ({ API_BASE_URL: "http://localhost:3050", PROJECT_SOURCE_KIND: "remote", PROJECT_MANIFEST_URL: undefined, LOCAL_PROJECTS_ENABLED: false, userSlug: () => "ana", currentScope: () => "is1-ecad" }));
++    const server = { revision: 7, body: bytes(7) };
++    const fetched = vi.fn(async () => {
++      const { revision, body } = server;
++      return { ok: true, status: 200, headers: { get: (h: string) => (/revision/i.test(h) ? String(revision) : h === "content-type" ? "text/plain" : null) }, arrayBuffer: async () => body.slice().buffer };
++    });
++    vi.stubGlobal("fetch", fetched);
++    const source = (await import("@/lib/project-source")).projectSource();
++    const read = readAhead("b.kicad_pcb", (p) => source.fetchFileBytes("p", p));
++    server.revision = 8;
++    server.body = bytes(8);
++    expect(await read("b.kicad_pcb")).toEqual(bytes(7));
++    expect([source.baseRevision?.("p", "b.kicad_pcb"), fetched.mock.calls.length]).toEqual([7, 1]);
++  });
++
++  it("the editor begins it before anything is waited for, and opens those bytes", () => {
++    const src = readFileSync(new URL("../components/WasmTool.tsx", import.meta.url), "utf8");
++    const at = src.indexOf("const readFile = readAhead(");
++    expect(src.slice(src.lastIndexOf("void (async () => {", at), at)).not.toMatch(/\bawait\s/);
++    expect(src.slice(at, src.indexOf("const openResult = await driveProjectIntoTool("))).toMatch(/await resolveWasmMeta/);
++    expect(src).toMatch(/Promise\.resolve\(targetBytes\) : readFile\(relPath\)\s*: readFile,/);
++  });
++});
+diff --git a/web/standalone/src/wasm/is1-read-ahead.ts b/web/standalone/src/wasm/is1-read-ahead.ts
+new file mode 100644
+index 0000000..46b50ab
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-read-ahead.ts
+@@ -0,0 +1,16 @@
++/**
++ * iS1: one file fetched before it is asked for (F-043). The board's bytes were only fetched once the engine's scripts had run, although nothing of
++ * the engine is needed for them: a large board arrived after the engine was up, and the engine waited for it.
++ * `fetch` is the editor's own way to the file: the revision it notes is that of these bytes, so what somebody else saves after it is a newer version,
++ * found as ever when this window saves. A fetch that failed is made again when the file is really wanted.
++ */
++export function readAhead(path: string | undefined, fetch: (relPath: string) => Promise<Uint8Array>): (relPath: string) => Promise<Uint8Array> {
++  let ahead = path === undefined ? null : fetch(path);
++  ahead?.catch(() => undefined); // told to whoever wants the file
++  return (relPath) => {
++    if (!ahead || relPath !== path) return fetch(relPath);
++    const first = ahead;
++    ahead = null; // only for the opening: later it can be another version
++    return first.catch(() => fetch(relPath));
++  };
++}
+diff --git a/web/standalone/src/wasm/open-flow.ts b/web/standalone/src/wasm/open-flow.ts
+index d12fdfc..beb1a89 100644
+--- a/web/standalone/src/wasm/open-flow.ts
++++ b/web/standalone/src/wasm/open-flow.ts
+@@ -40,10 +40,12 @@ export interface OpenFlowOptions {
+ 
+ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+ 
++/** iS1: `wake`: looked again as soon as it settles, not only after the interval. */
+ async function waitFor<T>(
+   fn: () => T | null | undefined | false,
+   timeoutMs: number,
+   intervalMs = 200,
++  wake?: Promise<unknown>,
+ ): Promise<T | null> {
+   const deadline = performance.now() + timeoutMs;
+   for (;;) {

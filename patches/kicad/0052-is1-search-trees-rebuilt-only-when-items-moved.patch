@@ -1,0 +1,86 @@
+iS1: the view's search trees are rebuilt only when many items have really moved
+
+What it changes: when more than 30 % of the items are marked as changed, VIEW::UpdateItems() empties all R-trees and
+inserts every item again. A board that opens has just inserted all of them (VIEW::Add) when an update of everything marks
+them, and the same boxes went in a second time: 0.15 s of the Jetson board's opening. Now the boxes and layers are compared
+first; if at most 30 % differ, those are moved one by one and the trees stay.
+
+Why nothing else changes: as after the rebuild, LAYERS and GEOMETRY count as done for the others, all targets are marked
+dirty, and everything else asked for (REPAINT, COLOR, INITIAL_ADD) is still carried out.
+
+VIEW::updateBbox(): an item whose layers have changed without being marked for it goes through updateLayers(). KiCad left it
+in the trees of its old layers, which only the full rebuild repaired.
+
+When it is KiCad's own way: 30 % or less marked, or more than 30 % really moved. Compiled on 2026-12-25; not yet run in a browser.
+
+diff --git a/common/view/view.cpp b/common/view/view.cpp
+index f1ab54b..54ba231 100644
+--- a/common/view/view.cpp
++++ b/common/view/view.cpp
+@@ -1397,6 +1397,13 @@ void VIEW::updateBbox( VIEW_ITEM* aItem )
+ 
+     wxASSERT( aItem->m_viewPrivData ); //must have a viewPrivData
+ 
++    // iS1: on other layers than those it was put into: taken out of these, or it would stay there for ever.
++    if( layers != aItem->m_viewPrivData->m_layers )
++    {
++        updateLayers( aItem );
++        return;
++    }
++
+     const BOX2I  new_bbox = aItem->ViewBBox();
+ 
+     // The R-tree removal below keys on the bbox the item was inserted with, so it must be
+@@ -1557,7 +1564,51 @@ void VIEW::UpdateItems()
+     // full geometry updates during file load, this can save a solid 30 seconds on load time
+     // for larger designs...
+ 
+-    if( ratio > 0.3 )
++    bool rebuild = ratio > 0.3;
++
++    // iS1: but only when that many have really moved. A board that opens has just put every item into the trees when
++    // an update of everything asks for the same again, box by box.
++    if( rebuild )
++    {
++        const unsigned int      enough = (unsigned int) ( 0.3 * cntTotal );
++        std::vector<VIEW_ITEM*> moved;
++
++        for( VIEW_ITEM* item : *m_allItems )
++        {
++            if( !item || !item->viewPrivData() )
++                continue;
++
++            const VIEW_ITEM_DATA* data = item->viewPrivData();
++
++            if( item->ViewBBox() != data->m_bbox || item->ViewGetLayers() != data->m_layers )
++            {
++                moved.push_back( item );
++
++                if( moved.size() > enough )
++                    break;
++            }
++        }
++
++        if( moved.size() <= enough )
++        {
++            rebuild = false;
++
++            // As the rebuild leaves it: these two are done, whatever else was asked for is still to do.
++            for( VIEW_ITEM* item : *m_allItems )
++            {
++                if( item && item->viewPrivData() )
++                    item->viewPrivData()->m_requiredUpdate &= ~( LAYERS | GEOMETRY );
++            }
++
++            for( VIEW_ITEM* item : moved )
++                item->viewPrivData()->m_requiredUpdate |= LAYERS;
++
++            anyUpdated = anyUpdated || !moved.empty();
++            MarkDirty();
++        }
++    }
++
++    if( rebuild )
+     {
+         auto allItems = *m_allItems;
+ 

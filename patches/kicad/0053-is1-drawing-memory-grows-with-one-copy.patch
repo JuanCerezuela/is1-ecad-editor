@@ -1,0 +1,27 @@
+iS1: the drawing memory grows with one copy while it has no holes
+
+What it changes: each time CACHED_CONTAINER grows it copied every item by itself, in the order of their addresses in
+memory. While a board is drawn for the first time there are no holes between the items, and one copy of the whole keeps
+every item where it is. No more memory is asked for than before.
+
+When it is KiCad's own way: as soon as there is any free chunk beside the current item's. Compiled on 2026-12-25; not yet run in a browser.
+
+diff --git a/common/gal/opengl/cached_container.cpp b/common/gal/opengl/cached_container.cpp
+index 256556a..71ba7de 100644
+--- a/common/gal/opengl/cached_container.cpp
++++ b/common/gal/opengl/cached_container.cpp
+@@ -291,6 +291,14 @@ bool CACHED_CONTAINER::reallocate( unsigned int aSize )
+ 
+ void CACHED_CONTAINER::defragment( VERTEX* aTarget )
+ {
++    // iS1: no hole anywhere, as while a board is drawn for the first time: everything stays where it is, in one copy.
++    if( m_freeChunks.empty() )
++    {
++        memcpy( aTarget, m_vertices, (size_t) m_currentSize * VERTEX_SIZE );
++        m_maxIndex = usedSpace();
++        return;
++    }
++
+     // Defragmentation
+     ITEMS::iterator it, it_end;
+     int             newOffset = 0;

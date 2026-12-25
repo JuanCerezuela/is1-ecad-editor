@@ -1,11 +1,18 @@
-iS1, for the next engine build: an entry that writes a user's own settings into KiCad's files
+iS1: a user's own settings are written outside Preferences, too, and KiCad's own keys can be asked for
 
-NOT BUILT, not compiled. Goes to patches/pcbjam/ (next free number) with the build.
+Not compiled yet (2026-12-25).
 
 KiCad writes which panels are shown, their sizes and the grid when its window is
-closed; in a browser it never is. The page keeps these files (web/user-settings.ts),
-but until now KiCad wrote them only with OK in Preferences. The page calls
-Module.is1WriteUserSettings() now and then (it looks whether it is there).
+closed; in a browser it never is, so what was switched outside Preferences was gone
+at the next load. Module.is1WriteUserSettings() writes them; the page calls it now
+and then (web/user-settings.ts; it looks whether it is there). A file is written only
+when something in it changed. Not while a file opens, in a read-only view or while the
+editor's bars are hidden: what is shown then is no choice of the user's. Needs
+kicad/0055 (else KiCad makes its menu bar anew each time).
+
+Module.is1DefaultHotkeys() says KiCad's own keys of every command, as its hotkey file
+writes them. That file has all of them once one was changed in Preferences; with this
+the page keeps only the user's own.
 
 diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_embind.cpp
 --- a/wasm/bindings/kicad_editor_embind.cpp
@@ -18,8 +25,12 @@ diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_
  #include <kiway.h>
  #include <kiway_player.h>
  #include <frame_type.h>
-@@ -49,7 +50,10 @@
+@@ -47,9 +48,14 @@
+ #include <tool/action_toolbar.h>
+ #include <pcbjam_editor_events.h>
  #include <widgets/wx_infobar.h>
++#include <hotkeys_basic.h>
++#include <tool/action_manager.h>
  #include <tool/tool_action.h>
  #include <nlohmann/json.hpp>
 +#include <pgm_base.h>
@@ -29,7 +40,7 @@ diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_
  
  #include "collab_common.h"
  #include "pcbjam_libs_reload.h"
-@@ -1265,6 +1269,39 @@
+@@ -1265,6 +1271,55 @@
      return true;
  }
  
@@ -53,7 +64,7 @@ diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_
 +                {
 +                    EDA_DRAW_FRAME* frame = dynamic_cast<EDA_DRAW_FRAME*>( window );
 +
-+                    if( !frame || !frame->IsShown() || frame->IsBeingDeleted() )
++                    if( !frame || !frame->IsShown() || frame->IsClosing() || frame->IsBeingDeleted() )
 +                        continue;
 +
 +                    if( APP_SETTINGS_BASE* cfg = frame->config() )
@@ -66,14 +77,31 @@ diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_
 +    return true;
 +}
 +
++
++// iS1: KiCad's own key for every command, as its hotkey file writes them: {"common.Control.save": "Ctrl+S\t", ...}. That file has
++// all keys once one was changed in Preferences; the page keeps only the user's own.
++static std::string is1DefaultHotkeys()
++{
++    nlohmann::json keys = nlohmann::json::object();
++
++    for( const TOOL_ACTION* action : ACTION_MANAGER::GetActionList() )
++    {
++        keys[action->GetName()] = std::string( KeyNameFromKeyCode( action->GetDefaultHotKey() ).utf8_string() ) + "\t"
++                                  + std::string( KeyNameFromKeyCode( action->GetDefaultHotKeyAlt() ).utf8_string() );
++    }
++
++    return keys.dump();
++}
++
  
  // C++ → JS save notification. Called from BOTH fork save chokepoints
  // (PCB_EDIT_FRAME::SavePcbFile and SCH_EDIT_FRAME::saveSchematicFile) — one shared
-@@ -1708,6 +1745,7 @@
+@@ -1708,6 +1763,8 @@
      // Cross-tab cross-probing (cross-probe 0001).
      function("kicadCrossProbeExec", &kicadCrossProbeExec);
      function("kicadTestRunAction", &kicadTestRunAction);
 +    function("is1WriteUserSettings", &is1WriteUserSettings);
++    function("is1DefaultHotkeys", &is1DefaultHotkeys);
  
      // Installed fonts (Local Font Access).
      function("kicadSetLocalFonts", &kicadSetLocalFonts);

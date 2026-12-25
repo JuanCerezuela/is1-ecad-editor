@@ -88,7 +88,7 @@ export function highSpeedTools(d: HighSpeedDeps): HighSpeedTool[] {
     },
     {
       name: "ecad_impedance_profile_set", effect: "change",
-      description: "Board: create or change an impedance profile (Board Setup › Impedance Profiles): type single|differential, target (ohm), loss_frequency_ghz, roughness_model (smooth, hammerstad = Hammerstad-Jensen, huray = Huray cannonball), rows (the whole list: [{layer, top_reference, bottom_reference, width, gap, coplanar_gap, copper_foil}]), calculate: true = Calculate All (the field solver sizes every row's width, a pair's gap kept or started from the height, and the unit delay; a profile without rows first gets one row per copper layer referenced to its neighbours: change or remove plane layers' rows afterwards), net_classes: net classes that get this profile (DRC then checks their tracks' widths), new_name to rename. NO undo step (as Board Setup); the user confirms. Read ecad_impedance_profiles first.",
+      description: "Board: create or change an impedance profile (Board Setup › Impedance Profiles): type single|differential, target (ohm), loss_frequency_ghz, roughness_model (smooth, hammerstad = Hammerstad-Jensen, huray = Huray cannonball), rows (the whole list: [{layer, top_reference, bottom_reference, width, gap, coplanar_gap, copper_foil}]), calculate: true = Calculate All (the field solver sizes every row's width, a pair's gap kept or started from the height, and the unit delay; a profile without rows first gets one row per copper layer referenced to its neighbours: change or remove plane layers' rows afterwards), net_classes: net classes that get this profile (DRC then checks their tracks' widths), time_domain_tuning: Enable time domain tuning (while it is off, as in a new profile, the profile gives no delay and DRC counts 0 ps for signal chains limited by delay), new_name to rename. NO undo step (as Board Setup); the user confirms. Read ecad_impedance_profiles first.",
       input_schema: obj({
         name: S.str("The profile's name (created when new)"), new_name: S.str("Rename it"),
         type: { type: "string", enum: ["single", "differential"] }, target: S.num("Target impedance, ohm (Z0 or Zdiff)"),
@@ -97,14 +97,16 @@ export function highSpeedTools(d: HighSpeedDeps): HighSpeedTool[] {
         rows: { type: "array", items: ROW, description: "Every row of the profile (replaces the rows)" },
         calculate: S.bool("Calculate All for the target (default false)"),
         net_classes: S.strs("Net classes that get this profile, e.g. [\"USB\"]"),
+        time_domain_tuning: S.bool("Enable time domain tuning: the rows' delays count (left out: a new profile has it off, another keeps its setting)"),
       }, ["name"]),
       run: async (a) => {
         d.need("pcbnew", "Impedance profiles");
         const name = str(a.name) ?? "";
-        if (!d.confirm(`The agent asks to ${a.calculate ? "calculate and " : ""}change the impedance profile "${name}"${strs(a.net_classes)?.length ? ` and assign it to ${strs(a.net_classes)!.join(", ")}` : ""}. Board Setup changes cannot be undone with Ctrl+Z. Allow it?`)) return declined;
+        const tuning = bool(a.time_domain_tuning);
+        if (!d.confirm(`The agent asks to ${a.calculate ? "calculate and " : ""}change the impedance profile "${name}"${strs(a.net_classes)?.length ? ` and assign it to ${strs(a.net_classes)!.join(", ")}` : ""}${tuning === undefined ? "" : `, with "Enable time domain tuning" ${tuning ? "on" : "off"}`}. Board Setup changes cannot be undone with Ctrl+Z. Allow it?`)) return declined;
         return plain(await d.engine("pcbnew", "impedance_profile_set", given({
           name, new_name: str(a.new_name), type: str(a.type), target: num(a.target), loss_frequency_ghz: num(a.loss_frequency_ghz),
-          roughness_model: str(a.roughness_model), rows: rows(a.rows), calculate: bool(a.calculate), net_classes: strs(a.net_classes),
+          roughness_model: str(a.roughness_model), rows: rows(a.rows), calculate: bool(a.calculate), net_classes: strs(a.net_classes), time_domain_tuning: tuning,
         }), 300_000));
       },
     },

@@ -1,0 +1,365 @@
+iS1: another window is asked for the board's document while KiCad opens the board
+
+A window that opens a large board asked the others after the opening, and waited 0.3 s for an answer, always (F-043). It asks now once the
+board's file is in the editor's memory. The answer waits; it is shown, or listened for further, when the board is open, as before. What another
+window saves meanwhile never gives this one's old board the name of the saved one (late-start.ts, room-files.ts).
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index c9ac744..378fe57 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -2,7 +2,7 @@ import { withBase } from "@/lib/base-path";
+ import { settingsHeard, settingsWritten } from "@/lib/is1-settings-save";
+ import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
+ import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved } from "@/lib/host-bridge";
+-import type { LateBoard } from "@/wasm/collab/is1-late-start";
++import type { AskedAhead, LateBoard } from "@/wasm/collab/is1-late-start";
+ import * as React from "react";
+ import {
+   commentAuthorColors,
+@@ -537,6 +537,8 @@ export function WasmTool({
+   const collabHandleRef = React.useRef<KicadCollabHandle | null>(null);
+   /** iS1: a board's document that comes after the board is open (wasm/collab/is1-late-start.ts). */
+   const lateBoardRef = React.useRef<LateBoard | null>(null);
++  /** iS1: the question to the board's other windows, sent while KiCad opens it. */
++  const askedAheadRef = React.useRef<AskedAhead | null>(null);
+   /** iS1: a read-only board: the window that edits it knows that this one looks. */
+   const lookRef = React.useRef<(() => void) | null>(null);
+   const [status, setStatus] = React.useState("Loading tool…");
+@@ -921,6 +923,8 @@ export function WasmTool({
+     // doc. Without this the board room's socket survived navigation.
+     lookRef.current?.();
+     lookRef.current = null;
++    void askedAheadRef.current?.end();
++    askedAheadRef.current = null;
+     lateBoardRef.current?.stop();
+     lateBoardRef.current = null;
+     hostDocument(null);
+@@ -1813,6 +1817,13 @@ export function WasmTool({
+             hostNotOpened(targetPath ?? "");
+             teardownCollab();
+           },
++          onStaged: () => {
++            if (tool !== "pcbnew" || readOnly || session || !targetPath) return;
++            void import("@/wasm/collab/is1-late-start").then((m) => {
++              if (disposedRef.current || hostIsUnopened() || lateBoardRef.current) return;
++              askedAheadRef.current = m.askAhead({ win, scopeId, projectId, targetPath });
++            }).catch(() => undefined); // asked once the board is open, then
++          },
+           tool,
+           slug,
+           files,
+@@ -2107,7 +2118,9 @@ export function WasmTool({
+         } else {
+           // iS1: a board is shown and edited without its document; everything that hangs on one follows it.
+           const late = tool === "pcbnew" && !readOnly && !session && !!targetPath && (await import("@/wasm/collab/is1-late-start"));
+-          if (late && late.canBeLate(win as never)) {
++          const beLate = !!late && late.canBeLate(win as never);
++          if (!beLate) await askedAheadRef.current?.end();
++          if (late && beLate) {
+             const started = await late.startLateBoard({
+               win: win as never,
+               slug,
+@@ -2130,6 +2143,7 @@ export function WasmTool({
+               unchanged: () => !/^\s*\*/.test(win.document.title),
+               notOpened: hostIsUnopened,
+               touched: hostBoardTouched,
++              asked: askedAheadRef.current,
+             });
+             if (gone()) return started.stop();
+             lateBoardRef.current = started;
+diff --git a/web/standalone/src/wasm/collab/is1-late-start.test.ts b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+index ea2dd45..088b037 100644
+--- a/web/standalone/src/wasm/collab/is1-late-start.test.ts
++++ b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+@@ -9,9 +9,12 @@ class Fake {
+   /** Its page is asleep: it hears everything when it wakes. */
+   static asleep = new Map<Fake, (() => void)[]>();
+   static wake() { const all = [...Fake.asleep.values()].flat(); Fake.asleep.clear(); for (const hear of all) hear(); }
++  /** Told of each message once it is on its way. */
++  static sent: ((m: unknown) => void) | null = null;
+   constructor(readonly name: string) { open.add(this); }
+   postMessage(m: unknown) {
+     for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); setTimeout(() => { const hear = () => open.has(c) && c.onmessage?.({ data }); Fake.asleep.has(c) ? Fake.asleep.get(c)!.push(hear) : hear(); }, 0); }
++    Fake.sent?.(m);
+   }
+   close() { open.delete(this); }
+ }
+@@ -37,12 +40,16 @@ const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}
+ const segment = (n: number, width = 0.2) => `(segment (start ${n} 0) (end ${n} 5) (width ${width}) (layer "F.Cu") (net "GND") (uuid "${U(n)}"))`;
+ const file = (items: string[], title = "t") => `(kicad_pcb (version 20260206) (generator "pcbnew") (title_block (title "${title}")) (layers (0 "F.Cu" signal)) ${items.join(" ")})`;
+ const PATH = "b.kicad_pcb";
++/** The other windows are asked while KiCad opens the board (`askAhead`), not after. */
++let early = false;
+ 
++const sum = async (text: string) => [...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)))].map((b) => b.toString(16).padStart(2, "0")).join("");
++let versions: Record<string, string> = {};
+ /** A page with the board open: KiCad's items, its reports, and the module as WasmTool calls it. */
+-async function page(text: string, o: { hangs?: boolean; twice?: string; title?: string; setup?: boolean; settings?: string; broken?: boolean; edited?: boolean; cancelled?: boolean } = {}) {
++async function page(text: string, o: { hangs?: boolean; twice?: string; title?: string; setup?: boolean; settings?: string; broken?: boolean; edited?: boolean; cancelled?: boolean; /** What happens while KiCad opens the board. */ opening?: () => unknown } = {}) {
+   vi.resetModules();
+   const files = await import("./is1-room-files");
+-  const { startLateBoard } = await import("./is1-late-start");
++  const { askAhead, startLateBoard } = await import("./is1-late-start");
+   const items: Record<string, KicadItem> = o.cancelled ? {} : { ...fileToDoc(text).items }; // Cancel in KiCad's question: an empty board
+   const bytes = new TextEncoder().encode(text);
+   files.openRoomFiles([PATH]);
+@@ -70,7 +77,11 @@ async function page(text: string, o: { hangs?: boolean; twice?: string; title?:
+   const said: string[] = [];
+   let doc: import("yjs").Doc | null = null;
+   let handle: { destroy(): void } | null = null;
++  const asked = early ? askAhead({ win: win as never, scopeId: "local", projectId: "p", targetPath: PATH }) : null;
++  if (early || o.opening) await later(5);
++  await o.opening?.();
+   const board: LateBoard = await startLateBoard({
++    asked,
+     win: win as never, slug: "p", scopeId: "local", projectId: "p", targetPath: PATH,
+     log: () => undefined, onStatus: () => undefined, attached: (h) => { if (o.broken) throw new Error("no presence"); doc = h.doc; handle = h; }, changed: () => undefined, unchanged: () => !o.edited, notOpened: () => !!o.cancelled, notShared: (why, of) => said.push([why, ...Object.values(of ?? {})].join(" ")), touched: () => undefined,
+   });
+@@ -78,6 +89,8 @@ async function page(text: string, o: { hangs?: boolean; twice?: string; title?:
+   const save = files.notingSaves(async (_path: string, _bytes: Uint8Array, _signal: AbortSignal) => ({ kind: "committed" }));
+   return {
+     board, said,
++    /** The contents this window says it works on: V1, V2, or another. */
++    contents: async () => { const now = await files.roomFile(`local:p:${PATH}`)!.contents(); for (const [n, v] of Object.entries(versions)) if (now === await sum(v)) return n; return now; },
+     /** The window is closed. */
+     close: () => { board.stop(); handle?.destroy(); },
+     /** KiCad reports its changes (its snapshot was taken). */
+@@ -91,10 +104,11 @@ async function page(text: string, o: { hangs?: boolean; twice?: string; title?:
+   };
+ }
+ beforeEach(() => { vi.stubGlobal("BroadcastChannel", Fake); vi.stubGlobal("navigator", { locks }); });
+-afterEach(() => { Fake.asleep.clear(); open.clear(); held = new Map(); vi.unstubAllGlobals(); });
++afterEach(() => { Fake.sent = null; Fake.asleep.clear(); open.clear(); held = new Map(); vi.unstubAllGlobals(); });
+ const V1 = file([segment(1), segment(2)]);
+ 
+-describe("a board opened without its document, in several windows", () => {
++describe.each([["once it is open", false], ["while it opens", true]])("a board opened without its document, in several windows, which are asked %s", (_when, ahead) => {
++  beforeEach(() => void (early = ahead));
+   it("one: none until it is needed; then with every change from before", async () => {
+     const a = await page(V1);
+     a.edit(3); a.remove(1);
+@@ -301,6 +315,144 @@ describe("a board opened without its document, in several windows", () => {
+     for (const c of its) Fake.asleep.set(c, []);
+     return shows;
+   }
++  it("KiCad takes longer to open the board than the others to answer: no wait after it, and what they answered is there", async () => {
++    const slow = () => later(450);
++    let t0 = 0;
++    const alone = await page(V1, { opening: async () => { await slow(); t0 = performance.now(); } }), after = performance.now() - t0;
++    expect(alone.board.state()).toBe("none");
++    if (ahead) expect(after).toBeLessThan(200);
++    else expect(after).toBeGreaterThan(250);
++    alone.close();
++    await later();
++    const a = await page(V1), shows = await viewer(V1);
++    a.edit(3);
++    await later(80);
++    a.close();
++    const c = await page(V1, { opening: slow });
++    expect([c.kicad(), c.document(), c.said]).toEqual(["1 2 3", "1 2 3", []]);
++    c.edit(4);
++    await later(80);
++    expect(shows()).toBe("1 2 3 4");
++  });
++  it("KiCad holds the page while it opens the board, past the time for an answer: the answer that lies there is taken before the board is shown", async () => {
++    const a = await page(V1);
++    await viewer(V1);
++    a.edit(3);
++    await later(80);
++    a.close();
++    await later();
++    // Right after the question went out: nobody has heard it yet.
++    Fake.sent = (m) => { if ((m as { t?: string }).t !== "query") return; Fake.sent = null; for (const until = performance.now() + 450; performance.now() < until; ); };
++    const c = await page(V1);
++    expect([c.board.state(), c.kicad(), c.document(), c.said]).toEqual(["ready", "1 2 3", "1 2 3", []]);
++  });
++  /** A window that has version 1 and its document, and another one that opens version 1 while the first saves (`saves` times) and closes. */
++  async function savesMeanwhile(saves: number, how: { document: boolean; answers?: "late" } = { document: true }) {
++    versions = { V1, V2: file([segment(1), segment(2), segment(3)]), V3: file([segment(1), segment(2), segment(3), segment(4)]) };
++    const a = await page(V1);
++    if (how.document) await a.board.need();
++    const b = await page(V1, { opening: async () => {
++      if (how.answers !== "late") await later(330);
++      for (let n = 0; n < saves; n++) { a.edit(3 + n); await later(); await a.save(Object.values(versions)[n + 1]!); }
++      await later();
++      a.close();
++      await later();
++    } });
++    await later();
++    return b;
++  }
++  it.each([1, 2])("another window saves %s time(s) while KiCad opens the board here, and closes; it had a document: this window has what was saved, and says so to the next", async (saves) => {
++    const b = await savesMeanwhile(saves), now = saves === 1 ? "1 2 3" : "1 2 3 4", version = `V${saves + 1}`;
++    if (ahead) expect([b.kicad(), b.document(), b.said, await b.contents()]).toEqual([now, now, [], version]);
++    else expect([b.kicad(), await b.contents()]).toEqual(["1 2", "V1"]); // asked too late: the old board, by its own name
++    // The first one opens the saved version again: never the old board over it.
++    const c = await page(versions[version]!);
++    await later();
++    if (ahead) { b.edit(9); await later(); }
++    expect([c.kicad(), await c.contents()]).toEqual([ahead ? `${now} 9` : now, version]);
++    expect(c.said).toEqual(ahead ? [] : ["not-shared"]);
++  });
++  it("it had no document: this board stays the old one, by its own name, and the user is told; the next window has what was saved", async () => {
++    const b = await savesMeanwhile(1, { document: false });
++    expect([b.kicad(), b.board.state(), await b.contents()]).toEqual(["1 2", "none", "V1"]);
++    expect(b.said).toEqual(ahead ? ["old-state"] : []);
++    const c = await page(versions.V2!);
++    await b.board.need().catch(() => undefined);
++    await later(80);
++    expect([c.kicad(), await c.contents(), await b.contents()]).toEqual(["1 2 3", "V2", "V1"]);
++  });
++  it("the save comes before the answer: the same", async () => {
++    const b = await savesMeanwhile(1, { document: true, answers: "late" });
++    expect([b.kicad() === "1 2 3" ? "V2" : "V1", b.kicad() === "1 2" || b.document() === "1 2 3"]).toEqual([await b.contents(), true]);
++    const c = await page(versions.V2!);
++    await later(80);
++    expect([c.kicad(), await c.contents()]).toEqual(["1 2 3", "V2"]);
++  });
++  it("a third window on the version before, and one on the saved one, ask while it still opens: neither is given a board under a name it doesn't have", async () => {
++    versions = { V1, V2: file([segment(1), segment(2), segment(3)]) };
++    const a = await page(V1);
++    await a.board.need();
++    let old!: Awaited<ReturnType<typeof viewer>>, saved!: Awaited<ReturnType<typeof viewer>>, meanwhile: unknown[] = [];
++    const b = await page(V1, { opening: async () => {
++      await later(330);
++      a.edit(3); await later();
++      await a.save(versions.V2!);
++      await later();
++      a.close();
++      await later();
++      const was = early;
++      old = await viewer(V1); saved = await viewer(versions.V2!);
++      early = was;
++      await later(80);
++      meanwhile = [old(), saved()];
++    } });
++    // Until KiCad shows it here, this window vouches for neither of the two versions.
++    expect(meanwhile).toEqual([null, null]);
++    await later(80);
++    expect(old() ?? "1 2").toBe("1 2");
++    expect([null, "1 2 3"]).toContain(saved());
++    if (ahead) expect([b.kicad(), await b.contents()]).toEqual(["1 2 3", "V2"]);
++  });
++  it("the seat is another window's by then: the question at the door is about the opened contents, whatever was saved meanwhile", async () => {
++    versions = { V1, V2: file([segment(1), segment(2), segment(3)]) };
++    const a = await page(V1);
++    await a.board.need();
++    const b = await page(V1, { opening: async () => { await later(330); a.edit(3); await later(); await a.save(versions.V2!); await later(); } });
++    await later();
++    // Still open there, with another version: said, as ever.
++    expect([b.kicad(), await b.contents(), b.said]).toEqual(["1 2", "V1", ["not-shared"]]);
++    a.edit(5); await later();
++    expect([b.kicad(), await b.contents()]).toEqual(["1 2", "V1"]);
++  });
++  it("the window that edits closes while KiCad opens the board here: its document is taken over with its last change, or the read-only one's is", async () => {
++    const a = await page(V1), shows = await viewer(V1);
++    a.edit(3);
++    await later(80);
++    const c = await page(V1, { opening: async () => { await later(320); a.edit(4); await later(); a.close(); await later(); } });
++    expect([c.kicad(), c.document(), c.said]).toEqual(["1 2 3 4", "1 2 3 4", []]);
++    c.edit(5);
++    await later(80);
++    expect(shows()).toBe("1 2 3 4 5");
++  });
++  it("it wakes up while KiCad opens the board, after the time for an answer: taken over all the same", async () => {
++    const shows = await asleep(), c = await page(V1, { opening: async () => { await later(400); Fake.wake(); await later(80); } });
++    await later(80);
++    expect([c.kicad(), c.document(), c.said]).toEqual(["1 2 3", "1 2 3", []]);
++    c.edit(4);
++    await later(80);
++    expect(shows()).toBe("1 2 3 4");
++  });
++  it("the seat is another window's once the board is open: the answer that came before is dropped, and nothing stays connected twice", async () => {
++    let a!: Awaited<ReturnType<typeof page>>;
++    const c = await page(V1, { opening: async () => { const was = early; a = await page(V1); a.edit(3); await a.board.need(); early = was; await later(); } });
++    await later();
++    c.edit(4); a.edit(5);
++    await later(80);
++    for (const w of [a, c]) expect([w.kicad(), w.document(), w.said]).toEqual(["1 2 3 4 5", "1 2 3 4 5", []]);
++    a.close(); c.close();
++    await later();
++    expect(open.size).toBe(0);
++  });
+   it("it is asleep and never answers: the board opens without, and doesn't wait for it", async () => {
+     await asleep();
+     const t0 = performance.now(), c = await page(V1);
+@@ -345,6 +497,17 @@ describe("a board opened without its document, in several windows", () => {
+     await later(80);
+     expect([c.document(), shows()]).toEqual(["1 2 3 4", "1 2 3 4"]);
+   });
++  it("it answers late while KiCad is busy, and this window saves in that wait: nothing is mixed, and it is said", async () => {
++    const shows = await asleep(), o = { hangs: false }, c = await page(V1, o);
++    o.hangs = true;
++    Fake.wake();
++    await later(60);
++    c.edit(4);
++    await c.save(file([segment(1), segment(2), segment(4)])); // so KiCad marks nothing as unsaved here
++    o.hangs = false;
++    await later(250);
++    expect([c.kicad(), c.said, shows()]).toEqual(["1 2 4", ["apart"], "1 2 3"]);
++  });
+   it.each(["at once", "late"])("it answers %s, and its document can't be taken over: said, and the board goes on", async (when) => {
+     await asleep();
+     if (when === "at once") Fake.wake();
+@@ -484,3 +647,39 @@ describe("a board opened without its document, in several windows", () => {
+     expect([others.kicad(), others.document()]).toEqual([had, had]);
+   });
+ });
++
++describe("the question sent while KiCad opens the board", () => {
++  const ask = async (text: string) => {
++    vi.resetModules();
++    const files = await import("./is1-room-files"), { askAhead } = await import("./is1-late-start");
++    files.openRoomFiles([PATH]);
++    files.roomFileOpened(PATH, new TextEncoder().encode(text));
++    return { asked: askAhead({ win: { location: { search: "" } } as never, scopeId: "local", projectId: "p", targetPath: PATH })!, opened: await sum(text) };
++  };
++  it("the board isn't opened, or the page goes: whatever comes is dropped, before the answer and after it", async () => {
++    early = false;
++    for (const wait of [0, 20, 450]) {
++      const { asked } = await ask(V1);
++      await later(wait);
++      await asked.end();
++      await later();
++      expect([open.size, await asked.take(await sum(V1))]).toEqual([0, null]);
++    }
++  });
++  it("asked about other contents than the ones the window works on now: not used, and asked again", async () => {
++    const { asked } = await ask(V1);
++    expect(await asked.take("another")).toBe(null);
++    await later();
++    expect(open.size).toBe(0);
++  });
++  it("taken once; ending it afterwards leaves the taken one alone", async () => {
++    const { asked, opened } = await ask(V1), got = await asked.take(opened);
++    expect(got).not.toBe(null);
++    await asked.end();
++    await later();
++    expect([open.size > 0, await asked.take(opened)]).toEqual([true, null]);
++    got!.drop();
++    await later();
++    expect(open.size).toBe(0);
++  });
++});
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index 5f819ca..500afe4 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -75,6 +75,8 @@ export interface DriveOptions {
+   targetPath?: string;
+   /** iS1: open-flow.ts. */
+   onNotOpened?: () => void;
++  /** iS1: the project's files are in the editor's memory; KiCad opens the target now. */
++  onStaged?: () => void;
+   fetchBytes: (relPath: string) => Promise<Uint8Array>;
+   projectSync?: ProjectSyncConfig | null;
+   /**
+@@ -597,6 +599,7 @@ export async function driveProjectIntoTool(
+   onStatus("Loading project files…");
+   await syncProjectToMemfs(win, opts);
+   log(mark("stage:done", `${opts.files.length} file(s)`));
++  opts.onStaged?.();
+   synthesizeProjectFile(win, opts);
+ 
+   let result: "programmatic" | "ui" | "failed" | "none" = "none";

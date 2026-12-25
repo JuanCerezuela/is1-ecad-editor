@@ -98,6 +98,39 @@ test("two windows at the same place are told by their titles; a window that move
   assert.equal(p.order, "(main) b (b) a (a)");
 });
 
+test("two windows open at the same place, and wx has no titles of them (Footprint Editor and 3D viewer, is1.42): told by the order they were made in", () => {
+  const p = new Page(), at = [0, 0, 1280, 720], bare = () => p.elements.forEach((e) => (e.label = ""));
+  const settle = p.settle.bind(p);
+  p.settle = () => (bare(), settle());
+  p.area("main");
+  p.window("footprints", 1, at);
+  p.window("3d", 1, at);
+  assert.equal(p.order, "(main) footprints (footprints) 3d (3d)");
+  p.raise("footprints");
+  assert.equal(p.order, "(main) 3d (3d) footprints (footprints)");
+  p.raise("3d");
+  assert.equal(p.order, "(main) footprints (footprints) 3d (3d)");
+  p.window("symbols", 1, at);
+  p.raise("footprints");
+  assert.equal(p.order, "(main) 3d (3d) symbols (symbols) footprints (footprints)");
+});
+
+test("a new window whose box isn't at its place yet, where an older one lies: the older one isn't taken for its window for good", () => {
+  const p = new Page(), at = [50, 60, 300, 200];
+  p.area("main");
+  p.window("a", 1, at);
+  p.window("b", 0, at);
+  const b = p.boxes[1]!, left = b.style.left;
+  b.style.left = "0px";
+  p.area("b");
+  p.settle();
+  b.style.left = left;
+  p.raise("b");
+  assert.equal(p.order, "(main) a (a) b (b)");
+  p.raise("a");
+  assert.equal(p.order, "(main) b (b) a (a)");
+});
+
 test("a drawing area is shown whose window can't be told: no number is changed, so a message raised then lies above it as wx.js has it", () => {
   const p = new Page();
   p.area("main");

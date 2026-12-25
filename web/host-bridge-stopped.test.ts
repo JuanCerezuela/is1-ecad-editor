@@ -15,7 +15,7 @@ Object.assign(globalThis, { window: { parent }, location: { origin: "https://pdm
 /** The module as each load of the editor has it: from the start. */
 async function load() {
   const dir = mkdtempSync(path.join(tmpdir(), "is1-host-bridge-"));
-  for (const [from, to] of [["host-bridge", "host-bridge"], ["save-failure", "is1-save-failure"], ["project-file-sync", "is1-project-file-sync"], ["demo-lock", "is1-demo-lock"], ["engine-settled", "is1-engine-settled"]]) copyFileSync(path.join(here, `${from}.ts`), path.join(dir, `${to}.ts`));
+  for (const [from, to] of [["host-bridge", "host-bridge"], ["agent-safety", "agent-safety"], ["save-failure", "is1-save-failure"], ["project-file-sync", "is1-project-file-sync"], ["demo-lock", "is1-demo-lock"], ["engine-settled", "is1-engine-settled"]]) copyFileSync(path.join(here, `${from}.ts`), path.join(dir, `${to}.ts`));
   writeFileSync(path.join(dir, "error-reporting.ts"), 'export const currentRoute = () => ({ app: "pcbnew", file: "a.kicad_pcb" });\n');
   sent.length = 0;
   return import(pathToFileURL(path.join(dir, "host-bridge.ts")).href);

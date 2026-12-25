@@ -1,0 +1,529 @@
+iS1: the design rules check's worker has the project's other boards, the files' real names and the drawing sheet
+
+The worker checked /tmp/is1_drc_N.kicad_pcb with its project and its rules, nothing else. So a signal chain's part on another board counted 0 mm,
+a text with ${FILENAME}, ${FILEPATH} or ${PROJECTNAME} was measured with the copy's name, and a variable that nothing resolves in the drawing
+sheet was not reported. Now the check has a folder of its own under the editor's paths, with the boards its chains go on to and their projects,
+and the editor's drawing sheet. It is removed however the check ends; a cancelled one ends the worker with its memory.
+The request says `files`: an engine without this has no such key.
+
+diff --git a/wasm/bindings/is1_agent_pcb.h b/wasm/bindings/is1_agent_pcb.h
+index dee1732..c657e10 100644
+--- a/wasm/bindings/is1_agent_pcb.h
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -1238,7 +1238,8 @@ inline std::string call( std::string aJson )
+     {
+         const int asked = begin();
+         finish( asked, done( json{ { "drc", { { "background", background }, { "cancel", background }, { "progress", background } } },
+-                                   { "settings", true } } ) );
++                                   { "settings", true },
++                                   { "chains_whole", true } } ) );      // kicad/0037: a net with this board's own name counts
+         return dump( json{ { "ok", true }, { "operation", asked } } );
+     }
+ 
+@@ -1251,7 +1252,19 @@ inline std::string call( std::string aJson )
+     const int         id = begin();
+ 
+     if( op == "drc" )
+-        onMain( fr, id, [fr, req, id]() { return drc( fr, req, id ); } );
++    {
++        onMain( fr, id, [fr, req, id]()
++                {
++                    // Asked for without the worker: the page looks after chains it can't measure (web/drc-boards.ts).
++                    struct PAGE_REPORTS
++                    {
++                        PAGE_REPORTS() { SIGNAL_CHAINS::ReportUnmeasured( false ); }
++                        ~PAGE_REPORTS() { SIGNAL_CHAINS::ReportUnmeasured( true ); }
++                    } pageReports;
++
++                    return drc( fr, req, id );
++                } );
++    }
+     else if( op == "board_stats" )
+         onMain( fr, id, [fr, req]() { return boardStats( fr, req ); } );
+     else if( op == "net_lengths" )
+diff --git a/wasm/bindings/is1_drc_worker.h b/wasm/bindings/is1_drc_worker.h
+index 519ccca..5868883 100644
+--- a/wasm/bindings/is1_drc_worker.h
++++ b/wasm/bindings/is1_drc_worker.h
+@@ -3,36 +3,58 @@
+  * Included by is1_agent_pcb.h after drcReport(). The page keeps drawing, and the board may be changed.
+  *
+  *   start()   main stack: hand over what is still queued for the shared document, copy, start the worker
+  *   event()   from the page: progress, or the end; only stores or queues, never works on the page's stack
+  *   apply()   main stack: the markers on the board, the libraries' comparison, the report
+  *
+  * One run at a time. A run ended by drc_cancel leaves the board as it is and is never a result.
+  */
+ #pragma once
+ 
+ #include <board.h>
+ #include <confirm.h>
++#include <drawing_sheet/ds_data_model.h>
++#include <drawing_sheet/ds_proxy_view_item.h>
++#include <signal_chains.h>
++#include <regex>
++#include <set>
+ #include <utility>
+ #include <widgets/progress_reporter_base.h>
+ #include <wx/wasm/private/yieldwait.h>
+ 
+ EM_JS( int, is1DrcStart, ( int aRun, const char* aBoardPath, const char* aRequest ), {
+     const worker = globalThis.is1DrcWorker;
+ 
+     if( !worker )
+         return 0;
+ 
+     const board = FS.readFile( UTF8ToString( aBoardPath ) );
+     const request = JSON.parse( UTF8ToString( aRequest ) );
++    request.files = {};
++
++    // The other boards signal chains go on to. One that isn't here is left out: the check says so.
++    for( const path of request.beside ?? [] )
++    {
++        try
++        {
++            request.files[path] = FS.readFile( path );
++        }
++        catch( e )
++        {
++            if( !( e instanceof FS.ErrnoError ) )
++                throw e;
++        }
++    }
++
++    delete request.beside;
+     worker.start( aRun, board, request, ( event ) => Module.is1PcbDrcEvent( aRun, JSON.stringify( event ) ) );
+     return 1;
+ } );
+ 
+ EM_JS( void, is1DrcStop, ( int aRun ), {
+     globalThis.is1DrcWorker?.cancel( aRun );
+ } );
+ 
+ EM_JS( int, is1DrcHasWorker, (), {
+     return globalThis.is1DrcWorker ? 1 : 0;
+ } );
+ 
+@@ -140,24 +162,60 @@ inline void drcProgress( const json& aEvent )
+     finish( r.id, s );
+     r.phase = s["phase"];
+     r.index = s["phase_index"];
+     r.percent = s.value( "percent", -1.0 );
+     drcWake();
+ }
+ 
+ inline std::string fileText( const wxString& aPath )
+ {
+     return wxFileName::FileExists( aPath ) ? readText( aPath ) : std::string();
+ }
+ 
++// The project's other boards that a signal chain with something to check goes on to, each with its project
++// (its tuning profiles: delays), by their paths here. Custom rules about lengths are for every chain.
++inline json drcBeside( BOARD* aBoard, const std::string& aRules )
++{
++    static const std::regex lengths( "\\(\\s*constraint\\s+(length|skew)\\b" );
++    const bool              all = std::regex_search( aRules, lengths );
++    std::set<wxString>      files;
++
++    for( const SIGNAL_CHAIN& chain : aBoard->GetDesignSettings().m_SignalChains )
++    {
++        if( !all && chain.m_Min <= 0 && chain.m_Max <= 0 && chain.m_Group.IsEmpty() )
++            continue;
++
++        for( const wxString& net : chain.m_Nets )
++        {
++            wxString file, name;
++
++            if( !aBoard->FindNet( net ) && SIGNAL_CHAINS::SplitRemoteNet( net, file, name ) )
++                files.insert( file );
++        }
++    }
++
++    const wxString folder = wxFileName( aBoard->GetFileName() ).GetPath();
++    json           paths = json::array();
++
++    for( const wxString& file : files )
++    {
++        wxFileName fn( folder, file );
++        paths.push_back( u8( fn.GetFullPath() ) );
++        fn.SetExt( wxS( "kicad_pro" ) );
++        paths.push_back( u8( fn.GetFullPath() ) );
++    }
++
++    return paths;
++}
++
+ inline void drcStart( PCB_EDIT_FRAME* fr )
+ {
+     DRC_RUN& r = drcRun();
+     BOARD*   board = fr->GetBoard();
+     json     ask{ { "allTrackErrors", r.request.value( "all_track_errors", false ) } };
+ 
+     drcProgress( { { "phase", "Loading the board" }, { "index", 0 } } );
+ 
+     if( r.request.value( "refill_zones", false ) )
+     {
+         if( PCBJAM_READ_ONLY::IsReadOnly() )
+             return drcEnd( fail( "READ_ONLY", "Zones cannot be refilled in a read-only session: run without refill_zones" ) );
+@@ -191,33 +249,56 @@ inline void drcStart( PCB_EDIT_FRAME* fr )
+     ask["parity"] = r.parity;
+ 
+     if( g_flushScheduled )
+         flushDiff();
+ 
+     board->RecordDRCExclusions();
+     board->AddListener( &r.changes );
+     r.board = board;
+     r.changes.count = 0;
+     r.settings = settingsState();
+ 
+     const wxString path = wxS( "/tmp/is1_drc_copy.kicad_pcb" );
++
++    // The copy goes, also when it can't be written whole or the worker doesn't start.
++    struct REMOVE
++    {
++        const wxString& file;
++        ~REMOVE()
++        {
++            if( wxFileName::FileExists( file ) )
++                wxRemoveFile( file );
++        }
++    } removeCopy{ path };
++
+     PCB_IO_KICAD_SEXPR().SaveBoard( path, board );
+     r.copiedAt = nowMs();
+     ask["project"] = fr->Prj().GetProjectFile().SerializeToString();
+     ask["rules"] = fileText( fr->GetDesignRulesPath() );
++    ask["paths"] = { { "board", u8( board->GetFileName() ) },
++                     { "project", u8( fr->Prj().GetProjectFullName() ) },
++                     { "rules", u8( fr->GetDesignRulesPath() ) } };
++    ask["beside"] = drcBeside( board, ask["rules"].get_ref<const std::string&>() );
++
++    if( DS_PROXY_VIEW_ITEM* sheet = fr->GetCanvas()->GetDrawingSheet() )
++    {
++        wxString layout;
++        DS_DATA_MODEL::GetTheInstance().SaveInString( &layout );
++        ask["drawingSheet"] = u8( layout );
++        ask["drawingSheetId"] = u8( sheet->m_Uuid.AsString() );
++    }
+ 
+     drcProgress( { { "phase", "Loading the board" }, { "index", 0 } } );      // with copied_at now
+ 
+     const bool started = is1DrcStart( r.id, path.utf8_str(), dump( ask ).c_str() );
+-    wxRemoveFile( path );
+ 
+     if( !started )
+         drcEnd( fail( "FAILED", "The background check could not be started" ) );
+ }
+ 
+ inline void drcApply( PCB_EDIT_FRAME* fr, const json& aMarkers )
+ {
+     DRC_RUN& r = drcRun();
+     BOARD*   board = fr->GetBoard();
+ 
+     if( board != r.board )
+         return drcEnd( fail( "CLOSED", "Another board was opened during the check" ) );
+diff --git a/wasm/occ-service/is1_drc_folder.h b/wasm/occ-service/is1_drc_folder.h
+new file mode 100644
+index 0000000..54040fc
+--- /dev/null
++++ b/wasm/occ-service/is1_drc_folder.h
+@@ -0,0 +1,91 @@
++/*
++ * iS1: the files of one design rules check in the worker (is1_occ_drc.h), under the very names they have
++ * in the editor: a text such as ${FILEPATH} is as long as it is there, and the project's other boards lie
++ * beside the board. All of it goes with this object, whatever way the check ends. (A cancelled check ends
++ * the worker, and its whole memory file system with it.)
++ *
++ * Only the standard library: tested without KiCad (scripts/is1-ecad/engine-tests/drc_folder_test.cpp).
++ */
++#pragma once
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <string>
++#include <system_error>
++#include <vector>
++
++class IS1_DRC_FOLDER
++{
++public:
++    IS1_DRC_FOLDER() = default;
++    IS1_DRC_FOLDER( const IS1_DRC_FOLDER& ) = delete;
++    IS1_DRC_FOLDER& operator=( const IS1_DRC_FOLDER& ) = delete;
++    ~IS1_DRC_FOLDER() { Remove(); }
++
++    /**
++     * Writes a file, and the folders it needs.
++     * @return false when it can't be written, or when the place isn't this check's own: a folder that was
++     *         there before, whose files would be mixed with these and couldn't be removed afterwards.
++     */
++    bool Put( const std::string& aPath, const char* aData, size_t aSize )
++    {
++        namespace fs = std::filesystem;
++        const fs::path path = fs::path( aPath ).lexically_normal();
++
++        if( !path.is_absolute() || !path.has_filename() || !own( path.parent_path() ) )
++            return false;
++
++        std::ofstream file( path, std::ios::binary | std::ios::trunc );
++        file.write( aData, static_cast<std::streamsize>( aSize ) );
++        file.close();
++        return file.good();
++    }
++
++    /// Removes the folders made here with everything in them, also what KiCad wrote beside the files.
++    void Remove()
++    {
++        std::error_code ignored;
++
++        for( auto it = m_made.rbegin(); it != m_made.rend(); ++it )
++            std::filesystem::remove_all( *it, ignored );
++
++        m_made.clear();
++    }
++
++private:
++    bool own( const std::filesystem::path& aFolder )
++    {
++        namespace fs = std::filesystem;
++
++        for( fs::path p = aFolder; p != p.root_path(); p = p.parent_path() )
++        {
++            if( std::find( m_made.begin(), m_made.end(), p ) != m_made.end() )
++            {
++                std::error_code error;
++                fs::create_directories( aFolder, error );
++                return !error;
++            }
++        }
++
++        std::error_code error;
++
++        if( fs::exists( fs::symlink_status( aFolder, error ) ) || error == std::errc::permission_denied )
++            return false;
++
++        // The uppermost folder that isn't there yet is the one to remove.
++        fs::path top = aFolder;
++
++        while( top.has_parent_path() && !fs::exists( top.parent_path(), error ) && !error )
++            top = top.parent_path();
++
++        if( error )
++            return false;
++
++        m_made.push_back( top );
++        fs::create_directories( aFolder, error );
++        return !error;
++    }
++
++    std::vector<std::filesystem::path> m_made;
++};
+diff --git a/wasm/occ-service/is1_occ_drc.h b/wasm/occ-service/is1_occ_drc.h
+index baa5f56..0566d64 100644
+--- a/wasm/occ-service/is1_occ_drc.h
++++ b/wasm/occ-service/is1_occ_drc.h
+@@ -2,9 +2,15 @@
+  * iS1: KiCad's design rules check in the 3D service's worker, so the page never stands still for it.
+  * Included by occ_service_main.cpp (its helpers writeFile/readFile and the headless PGM).
+  *
+- *   occDrc({ board, project, rules, netlist, units, allTrackErrors, parity, phases })
++ *   occDrc({ board, project, rules, netlist, units, allTrackErrors, parity, phases,
++ *            paths, files, drawingSheet, drawingSheetId })
+  *       -> { ok, report, markers }   markers: JSON text, see below
+  *
++ * paths: { board, project, rules }, where these files are in the editor. files: { <path>: bytes }, the
++ * project's other boards that signal chains go on to, and their projects. The check works under the same
++ * paths (is1_drc_folder.h): a text with ${FILENAME} or ${FILEPATH} is as long as in the editor, and a
++ * chain finds the other board beside this one.
++ *
+  * The board is a copy: nothing here can change the page's. The page puts the markers on its own board
+  * (is1_drc_worker.h) and compares the footprints with their libraries itself: the libraries live there.
+  * Progress: postMessage({ drc: { phase, index, percent } }) from inside the running check, at most 10
+@@ -29,6 +35,11 @@
+ #include <netlist_reader/netlist_reader.h>
+ #include <netlist_reader/pcb_netlist.h>
+ #include <richio.h>
++#include <drawing_sheet/ds_data_model.h>
++#include <drawing_sheet/ds_proxy_view_item.h>
++#include <signal_chains.h>
++
++#include "is1_drc_folder.h"
+ 
+ EM_JS( void, is1DrcPost, ( const char* aPhase, int aIndex, int aPercent ), {
+     postMessage( { drc: { phase: UTF8ToString( aPhase ), index: aIndex, percent: aPercent < 0 ? undefined : aPercent } } );
+@@ -77,6 +88,32 @@ private:
+ };
+ 
+ 
++// One check's files, project and board. They go in this order, whatever way the check ends: the board
++// lets go of its project, the project is unloaded (KiCad keeps a loaded one, and the next check under the
++// same name would run with its settings), then the folder.
++struct IS1_DRC_COPY
++{
++    IS1_DRC_FOLDER                      folder;
++    PROJECT*                            project = nullptr;
++    std::unique_ptr<DS_PROXY_VIEW_ITEM> sheet;
++    std::unique_ptr<BOARD>              board;
++
++    ~IS1_DRC_COPY()
++    {
++        SIGNAL_CHAINS::ForgetBoards();
++        sheet.reset();
++
++        if( board && board->GetProject() )
++            board->ClearProject();
++
++        board.reset();
++
++        if( project )
++            Pgm().GetSettingsManager().UnloadProject( project, false );
++    }
++};
++
++
+ emscripten::val occDrc( emscripten::val aReq )
+ {
+     emscripten::val ret = emscripten::val::object();
+@@ -93,30 +130,70 @@ emscripten::val occDrc( emscripten::val aReq )
+         return v.isTrue();
+     };
+ 
+-    // A name of its own for every check: KiCad keeps a loaded project, so a second check under the
+-    // same name would run with the first one's settings.
+-    static int        s_run = 0;
+-    const wxString    base = wxString::Format( wxT( "/tmp/is1_drc_%d" ), ++s_run );
+-    const std::string board = text( "board" ), project = text( "project" ), rules = text( "rules" );
+-    const wxString    dru = base + wxT( ".kicad_dru" );
++    const emscripten::val paths = aReq["paths"];
+ 
+-    if( !writeFile( base + wxT( ".kicad_pcb" ), board.data(), board.size() )
+-        || !writeFile( base + wxT( ".kicad_pro" ), project.data(), project.size() )
+-        || ( !rules.empty() && !writeFile( dru, rules.data(), rules.size() ) ) )
++    // (A board that was never saved has no path: any name does.)
++    auto pathOf = [&]( const char* aKey, const char* aElse )
+     {
+-        ret.set( "report", std::string( "the board could not be handed to the check" ) );
+-        return ret;
+-    }
++        const emscripten::val v = paths.isUndefined() || paths.isNull() ? paths : paths[aKey];
++        const std::string     path = v.isString() ? v.as<std::string>() : std::string();
++        return path.starts_with( "/" ) ? path : std::string( aElse );
++    };
+ 
+-    SETTINGS_MANAGER&      mgr = Pgm().GetSettingsManager();
+-    std::unique_ptr<BOARD> brd;
++    IS1_DRC_COPY            copy;
++    std::unique_ptr<BOARD>& brd = copy.board;
++    SETTINGS_MANAGER&       mgr = Pgm().GetSettingsManager();
+ 
+     try
+     {
+-        mgr.LoadProject( base + wxT( ".kicad_pro" ), false );
+-        PROJECT* prj = mgr.GetProject( base + wxT( ".kicad_pro" ) );
++        const std::string boardPath = pathOf( "board", "/tmp/is1_drc/board.kicad_pcb" );
++        const std::string projectPath = pathOf( "project", "/tmp/is1_drc/board.kicad_pro" );
++        const std::string rulesPath = pathOf( "rules", "/tmp/is1_drc/board.kicad_dru" );
++        const wxString    pcb = wxString::FromUTF8( boardPath ), pro = wxString::FromUTF8( projectPath );
++        const wxString    dru = wxString::FromUTF8( rulesPath );
++        const std::string rules = text( "rules" );
+ 
+-        brd.reset( PCB_IO_MGR::Load( PCB_IO_MGR::KICAD_SEXP, base + wxT( ".kicad_pcb" ) ) );
++        // A project of this name that is open here would be used instead of the copy.
++        if( mgr.GetProject( pro ) )
++            throw std::runtime_error( "a project of this name is open already" );
++
++        {
++            const std::string board = text( "board" ), project = text( "project" );
++
++            if( !copy.folder.Put( boardPath, board.data(), board.size() )
++                || !copy.folder.Put( projectPath, project.data(), project.size() )
++                || ( !rules.empty() && !copy.folder.Put( rulesPath, rules.data(), rules.size() ) ) )
++            {
++                throw std::runtime_error( "the board could not be handed to the check" );
++            }
++        }
++
++        if( emscripten::val files = aReq["files"]; !files.isUndefined() && !files.isNull() )
++        {
++            const emscripten::val names = emscripten::val::global( "Object" ).call<emscripten::val>( "keys", files );
++            const int             count = names["length"].as<int>();
++
++            for( int i = 0; i < count; ++i )
++            {
++                const std::string          path = names[i].as<std::string>();
++                const std::vector<uint8_t> bytes = emscripten::convertJSArrayToNumberVector<uint8_t>( files[path] );
++                files.set( path, emscripten::val::null() );     // it is in the file system now
++
++                // (One of the three above is what the editor holds, not what was saved last.)
++                if( path == boardPath || path == projectPath || path == rulesPath )
++                    continue;
++
++                if( !copy.folder.Put( path, reinterpret_cast<const char*>( bytes.data() ), bytes.size() ) )
++                    throw std::runtime_error( "another board of the project could not be handed to the check" );
++            }
++        }
++
++        SIGNAL_CHAINS::MeasureRemoteDelays( true );     // the other boards' projects are this check's own, too
++
++        mgr.LoadProject( pro, false );
++        PROJECT* prj = copy.project = mgr.GetProject( pro );
++
++        brd.reset( PCB_IO_MGR::Load( PCB_IO_MGR::KICAD_SEXP, pcb ) );
+ 
+         if( !brd || !prj )
+             throw std::runtime_error( "board or project not loaded" );
+@@ -162,6 +239,19 @@ emscripten::val occDrc( emscripten::val aReq )
+         std::mutex       lock;      // providers report from the pool's threads too
+         IS1_DRC_PROGRESS progress;
+ 
++        // The drawing sheet as the editor has it: a variable in it that nothing resolves is reported. Its
++        // markers name the editor's sheet, not this one.
++        std::string sheetHere, sheetThere = text( "drawingSheetId" );
++
++        if( const std::string layout = text( "drawingSheet" ); !layout.empty() )
++        {
++            DS_DATA_MODEL::GetTheInstance().SetPageLayout( layout.c_str() );
++            copy.sheet = std::make_unique<DS_PROXY_VIEW_ITEM>( pcbIUScale, &brd->GetPageSettings(), prj,
++                                                               &brd->GetTitleBlock(), &brd->GetProperties() );
++            sheetHere = copy.sheet->m_Uuid.AsString().ToStdString();
++            bds.m_DRCEngine->SetDrawingSheet( copy.sheet.get() );
++        }
++
+         bds.m_DRCEngine->SetProgressReporter( &progress );
+         bds.m_DRCEngine->SetViolationHandler(
+                 [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
+@@ -172,7 +262,10 @@ emscripten::val occDrc( emscripten::val aReq )
+                     nlohmann::json ids = nlohmann::json::array();
+ 
+                     for( const KIID& id : aItem->GetIDs() )
+-                        ids.push_back( id.AsString().ToStdString() );
++                    {
++                        const std::string s = id.AsString().ToStdString();
++                        ids.push_back( !sheetHere.empty() && s == sheetHere ? sheetThere : s );
++                    }
+ 
+                     std::lock_guard<std::mutex> guard( lock );
+                     markers.push_back( { { "code", aItem->GetErrorCode() },
+@@ -188,6 +281,7 @@ emscripten::val occDrc( emscripten::val aReq )
+                                    flag( "allTrackErrors" ), parity );
+         bds.m_DRCEngine->ClearViolationHandler();
+         bds.m_DRCEngine->SetProgressReporter( nullptr );
++        bds.m_DRCEngine->SetDrawingSheet( nullptr );
+ 
+         ret.set( "markers", markers.dump() );
+         ret.set( "ok", true );
+diff --git a/web/standalone/src/wasm/is1-drc-worker.ts b/web/standalone/src/wasm/is1-drc-worker.ts
+index b75829a..71b0ab2 100644
+--- a/web/standalone/src/wasm/is1-drc-worker.ts
++++ b/web/standalone/src/wasm/is1-drc-worker.ts
+@@ -60,5 +60,7 @@ export function installDrcWorker(log: (msg: string) => void): void {
+           if (over) return;
+           const data = e.data ?? {};
+-          if (data.ready) worker!.postMessage({ id: run, req: { kind: "drc", board, options } }, [board.buffer]);
++          // (Handed over, not copied: a large board's text is there once, in the worker.)
++          const files = Object.values((options as { files?: Record<string, Uint8Array> }).files ?? {}).map((f) => f.buffer);
++          if (data.ready) worker!.postMessage({ id: run, req: { kind: "drc", board, options } }, [board.buffer, ...files]);
+           else if (data.bootError) failed(String(data.bootError));
+           else if (data.drc) onEvent(data.drc);

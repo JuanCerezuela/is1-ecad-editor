@@ -50,7 +50,7 @@ def strip_mac(body: str) -> str:
     for line in body.splitlines():
         s = line.strip()
         if s.startswith("#if"):
-            stack.append("mac" if "__WXMAC__" in s and "!" not in s else "other")
+            stack.append("mac" if re.search(r"__WX(OSX_)?MAC__|__APPLE__", s) and "!" not in s and not s.startswith("#ifndef") else "other")
             continue
         if s.startswith("#else"):
             if stack:

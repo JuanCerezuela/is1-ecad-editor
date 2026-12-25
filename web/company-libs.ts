@@ -232,9 +232,9 @@ export function withCompanyLibs(
     async syncState(kind) {
       return official?.syncState ? official.syncState(kind) : null;
     },
-    async enableRealtime(libNames: string[]): Promise<void> {
-      await official?.enableRealtime?.(libNames);
-    },
+    // Only where KiCad's own libraries have it: whoever asks searches the whole board for library names first (WasmTool.tsx, before "ready"),
+    // and with the libraries of our build (cdn-source.ts) nobody would hear of it.
+    ...(official?.enableRealtime ? { enableRealtime: (libNames: string[]) => official.enableRealtime!(libNames) } : {}),
     dispose(): void {
       official?.dispose?.();
     },

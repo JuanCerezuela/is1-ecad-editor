@@ -1,0 +1,390 @@
+iS1: a file that KiCad hasn't opened is nobody's: not saved, not shared, and said
+
+What was wrong: KiCad's question while it opens a board ("Undefined Layers
+Warning", Rescue or Cancel) answered with Cancel, or a file it can't read,
+leaves an empty board without a name. The engine says so (false), and nobody
+listened: the editor was "ready", the empty board could become the shared
+document of the file and empty it in another window, and Ctrl+S asked for a
+file's name in the project's folder.
+
+Now the engine's word is taken, also when it comes long after the page went
+on (a dialog of the load): nothing KiCad writes is sent, what is shared is let
+go, and the page around the editor is told (host-bridge.ts `not-opened`).
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index aa4e9af..8df58d2 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1,7 +1,7 @@
+ import { withBase } from "@/lib/base-path";
+ import { settingsHeard, settingsWritten } from "@/lib/is1-settings-save";
+ import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
+-import { hostBoardTouched, hostDocument, hostNotice, hostNotSaved } from "@/lib/host-bridge";
++import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved } from "@/lib/host-bridge";
+ import type { LateBoard } from "@/wasm/collab/is1-late-start";
+ import * as React from "react";
+ import {
+@@ -1747,6 +1747,7 @@ export function WasmTool({
+           // iS1: the project's settings and rules always go to the server too (is1-settings-save.ts); their
+           // room only shows them in another window at once.
+           uploadPolicy: (relPath) => (roomBacked.has(relPath) ? "room" : "upload"),
++          notOpened: hostIsUnopened, // iS1
+           log: append,
+           onStatus: setStatus,
+           ...(readOnly
+@@ -1803,6 +1804,11 @@ export function WasmTool({
+         pendingDocSessionRef.current = session ?? null;
+         const projectUrl = `${API_BASE_URL}/api/scopes/${encodeURIComponent(currentScope())}/projects/${encodeURIComponent(slug)}`;
+         const openResult = await driveProjectIntoTool(win, {
++          // iS1: an empty board or sheet stands there: nothing of it is saved or shared, and the page says so.
++          onNotOpened: () => {
++            hostNotOpened(targetPath ?? "");
++            teardownCollab();
++          },
+           tool,
+           slug,
+           files,
+@@ -1910,7 +1916,7 @@ export function WasmTool({
+                 append(`[sidecar-room] ${p}: peer change applied`);
+               },
+             }).then((handle) => {
+-              if (disposedRef.current) handle.destroy();
++              if (disposedRef.current || hostIsUnopened()) handle.destroy();
+               else sidecarRoomsRef.current = handle;
+             });
+           }
+@@ -1977,7 +1983,10 @@ export function WasmTool({
+         // the open chain settled (openResult) — calling them while the
+         // kicadOpenFile activation is still parked mid-load walks a
+         // half-built model and traps ("indirect call signature mismatch").
++        // iS1: over as well when KiCad has not opened the file (it can say so while this waits for something).
++        const gone = () => disposedRef.current || hostIsUnopened();
+         const attachCollabAndPresence = async () => {
++        if (gone()) return;
+         // Drift detection: while a sheet is collaboratively edited, periodically (every N
+         // edits + at session end) compare the WASM serialization to the Y.Doc and report
+         // divergence. Gated on a real collab session; re-targeted per active sheet below.
+@@ -1994,7 +2003,7 @@ export function WasmTool({
+         // startComments below must see it (0001), else it would bind the
+         // legacy single-doc shape for the whole session.
+         const commentsDocSession = (await commentsDocReady) ?? null;
+-        if (disposedRef.current) {
++        if (gone()) {
+           // Unmounted while awaiting — cleanup already ran; adopting now would
+           // leak a live socket behind a dead component (findings C-1).
+           crossAppHandle?.destroy();
+@@ -2056,7 +2065,7 @@ export function WasmTool({
+             // tears it down with every other warm room).
+             pendingDocSessionRef.current = null;
+           }
+-          if (disposedRef.current) {
++          if (gone()) {
+             // Late handoff after unmount (findings C-1): cleanup already ran.
+             sheetManagerRef.current?.destroy();
+             sheetManagerRef.current = null;
+@@ -2082,7 +2091,7 @@ export function WasmTool({
+                 (win.Module as { kicadSchReloadDrawingSheet?: () => boolean } | undefined)
+                   ?.kicadSchReloadDrawingSheet?.(),
+             }).then((handle) => {
+-              if (disposedRef.current) {
++              if (gone()) {
+                 handle?.destroy();
+                 return;
+               }
+@@ -2102,7 +2111,7 @@ export function WasmTool({
+               log: append,
+               onStatus: setStatus,
+               attached: (handle) => {
+-                if (disposedRef.current) return handle.destroy();
++                if (gone()) return handle.destroy();
+                 try {
+                   attachRoom(handle);
+                 } catch (e) {
+@@ -2113,9 +2122,10 @@ export function WasmTool({
+               changed: () => lateBoardRef.current && hostDocument(lateBoardRef.current),
+               notShared: hostNotice,
+               unchanged: () => !/^\s*\*/.test(win.document.title),
++              notOpened: hostIsUnopened,
+               touched: hostBoardTouched,
+             });
+-            if (disposedRef.current) return started.stop();
++            if (gone()) return started.stop();
+             lateBoardRef.current = started;
+             hostDocument(started);
+             // The schematic of the project beside it (another window, or the page's other editor): selections go both ways.
+@@ -2136,15 +2146,15 @@ export function WasmTool({
+             log: append,
+             onStatus: setStatus,
+           }));
+-          if (tool === "pcbnew" && readOnly && targetPath && !disposedRef.current) lookRef.current = (await import("@/wasm/collab/is1-late-start")).lookAtBoard({ scopeId, projectId, targetPath });
+-          if (disposedRef.current) lookRef.current?.();
++          if (tool === "pcbnew" && readOnly && targetPath && !gone()) lookRef.current = (await import("@/wasm/collab/is1-late-start")).lookAtBoard({ scopeId, projectId, targetPath });
++          if (gone()) lookRef.current?.();
+           function attachRoom(collabHandle: KicadCollabHandle | undefined) {
+           if (collabHandle) {
+             // The handle owns the session now (destroy() covers binding +
+             // provider + doc).
+             pendingDocSessionRef.current = null;
+           }
+-          if (disposedRef.current) {
++          if (gone()) {
+             // Late handoff after unmount (findings C-1): cleanup already ran.
+             collabHandle?.destroy();
+             return;
+@@ -2171,7 +2181,7 @@ export function WasmTool({
+           // unmount, so the cleanup check runs inside the callback too.
+           if (tool === "pcbnew" && collabHandle && !readOnly) {
+             const startRestageIdle = () => {
+-              if (disposedRef.current) return;
++              if (gone()) return;
+               void startSiblingRestage({
+                 win,
+                 slug,
+@@ -2192,7 +2202,7 @@ export function WasmTool({
+                     ?.kicadPcbReloadDrawingSheet?.();
+                 },
+               }).then((handle) => {
+-                if (disposedRef.current) {
++                if (gone()) {
+                   handle?.destroy();
+                   return;
+                 }
+@@ -2296,7 +2306,7 @@ export function WasmTool({
+             log: append,
+           }).then((handle) => {
+             if (!handle) return;
+-            if (disposedRef.current) handle.destroy();
++            if (gone()) handle.destroy();
+             else filesWatchRef.current = handle;
+           });
+         }
+diff --git a/web/standalone/src/wasm/collab/is1-late-start.test.ts b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+index dd63bd2..ea2dd45 100644
+--- a/web/standalone/src/wasm/collab/is1-late-start.test.ts
++++ b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+@@ -39,11 +39,11 @@ const file = (items: string[], title = "t") => `(kicad_pcb (version 20260206) (g
+ const PATH = "b.kicad_pcb";
+ 
+ /** A page with the board open: KiCad's items, its reports, and the module as WasmTool calls it. */
+-async function page(text: string, o: { hangs?: boolean; twice?: string; title?: string; setup?: boolean; settings?: string; broken?: boolean; edited?: boolean } = {}) {
++async function page(text: string, o: { hangs?: boolean; twice?: string; title?: string; setup?: boolean; settings?: string; broken?: boolean; edited?: boolean; cancelled?: boolean } = {}) {
+   vi.resetModules();
+   const files = await import("./is1-room-files");
+   const { startLateBoard } = await import("./is1-late-start");
+-  const items: Record<string, KicadItem> = { ...fileToDoc(text).items };
++  const items: Record<string, KicadItem> = o.cancelled ? {} : { ...fileToDoc(text).items }; // Cancel in KiCad's question: an empty board
+   const bytes = new TextEncoder().encode(text);
+   files.openRoomFiles([PATH]);
+   files.roomFileOpened(PATH, bytes);
+@@ -72,7 +72,7 @@ async function page(text: string, o: { hangs?: boolean; twice?: string; title?:
+   let handle: { destroy(): void } | null = null;
+   const board: LateBoard = await startLateBoard({
+     win: win as never, slug: "p", scopeId: "local", projectId: "p", targetPath: PATH,
+-    log: () => undefined, onStatus: () => undefined, attached: (h) => { if (o.broken) throw new Error("no presence"); doc = h.doc; handle = h; }, changed: () => undefined, unchanged: () => !o.edited, notShared: (why, of) => said.push([why, ...Object.values(of ?? {})].join(" ")), touched: () => undefined,
++    log: () => undefined, onStatus: () => undefined, attached: (h) => { if (o.broken) throw new Error("no presence"); doc = h.doc; handle = h; }, changed: () => undefined, unchanged: () => !o.edited, notOpened: () => !!o.cancelled, notShared: (why, of) => said.push([why, ...Object.values(of ?? {})].join(" ")), touched: () => undefined,
+   });
+   const report = (json: object) => on && win.kicadCollab.onItems?.(JSON.stringify({ added: [], changed: [], removed: [], ...json }));
+   const save = files.notingSaves(async (_path: string, _bytes: Uint8Array, _signal: AbortSignal) => ({ kind: "committed" }));
+@@ -141,6 +141,38 @@ describe("a board opened without its document, in several windows", () => {
+     expect([a.kicad(), b.kicad(), b.document()]).toEqual(["1 2 3", "1 8 9", null]);
+   });
+ 
++  it("KiCad's question answered with Cancel in the first: its empty board is no document of the file, and a second window keeps its items", async () => {
++    const a = await page(V1, { cancelled: true });
++    await expect(a.board.need()).rejects.toThrow(/hasn't opened the board/);
++    expect([a.document(), a.reports()]).toEqual([null, false]);
++    a.board.stop(); // WasmTool, as soon as KiCad said it
++    const b = await page(V1);
++    await later();
++    b.edit(3);
++    await b.board.need();
++    expect([b.kicad(), b.document(), a.document()]).toEqual(["1 2 3", "1 2 3", null]);
++  });
++
++  it("the second opens while the first still shows the question: Cancel then empties nothing in the second", async () => {
++    const o = { hangs: true, cancelled: true }, a = await page(V1, o);
++    const opening = page(V1);
++    await later(150);
++    o.hangs = false;
++    a.board.stop();
++    const b = await opening;
++    b.edit(3);
++    await b.board.need().catch((e) => b.said.push(String(e)));
++    expect([b.kicad(), b.document(), b.said, a.document()]).toEqual(["1 2 3", "1 2 3", [], null]);
++  }, 60_000);
++
++  it("the other way round: the board that wasn't opened takes over nobody's document", async () => {
++    const b = await page(V1);
++    await b.board.need();
++    const a = await page(V1, { cancelled: true });
++    await later();
++    expect([a.kicad(), a.document(), b.kicad(), b.document()]).toEqual(["", null, "1 2", "1 2"]);
++  });
++
+   it("the title block is changed while the document is made: it is in it", async () => {
+     const o = { title: "before" }, a = await page(V1, o);
+     const made = a.board.need();
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index a662947..222290b 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -72,6 +72,8 @@ export interface DriveOptions {
+   slug: string;
+   files: ToolFile[];
+   targetPath?: string;
++  /** iS1: open-flow.ts. */
++  onNotOpened?: () => void;
+   fetchBytes: (relPath: string) => Promise<Uint8Array>;
+   projectSync?: ProjectSyncConfig | null;
+   /**
+@@ -610,7 +612,7 @@ export async function driveProjectIntoTool(
+     // timer re-arms every 100 ms until first paint. Bracketing it is what lets a
+     // crash report be placed inside or outside that window.
+     log(mark("open:start", opts.targetPath));
+-    result = await openFileInTool(win, abs, { log, onStatus });
++    result = await openFileInTool(win, abs, { log, onStatus, onNotOpened: opts.onNotOpened });
+     log(mark("open:settled", `result=${result}`));
+     log(`[open] result: ${result}`);
+   }
+diff --git a/web/standalone/src/wasm/open-flow.test.ts b/web/standalone/src/wasm/open-flow.test.ts
+index 6885fac..7367e0b 100644
+--- a/web/standalone/src/wasm/open-flow.test.ts
++++ b/web/standalone/src/wasm/open-flow.test.ts
+@@ -116,6 +116,45 @@ describe("openFileInTool settle gate", () => {
+   });
+ });
+ 
++describe("KiCad has not opened the file", () => {
++  /** The engine's call: a Promise of whether it was opened; `dialog` is up until it is answered. */
++  function opening(dialog = false) {
++    let answer!: (ok: unknown) => void, fail!: (e: unknown) => void, busy = true;
++    const done = new Promise<unknown>((ok, no) => { answer = ok; fail = no; });
++    const told = vi.fn();
++    const { win } = makeWin({ busy: () => busy, elements: () => [makeElement({ typeName: "PCB_EDIT_FRAME" }), ...(dialog && busy ? [makeElement({ typeName: "wxMessageDialog" })] : [])] });
++    (win.Module as unknown as { kicadOpenFile: () => unknown }).kicadOpenFile = () => done;
++    const result = openFileInTool(win, "/p/board.kicad_pcb", { log, onNotOpened: told });
++    return { told, result, ends: (ok: unknown) => { busy = false; answer(ok); }, breaks: () => { busy = false; fail(new Error("trap")); } };
++  }
++  it("said at once when it can't be read: told, and the open failed", async () => {
++    const o = opening();
++    setTimeout(() => o.ends(false), 50);
++    expect([await o.result, o.told.mock.calls.length]).toEqual(["failed", 1]);
++  });
++  it("Cancel in KiCad's question, long after the page went on: told then", async () => {
++    const o = opening(true);
++    expect([await o.result, o.told.mock.calls.length]).toEqual(["programmatic", 0]);
++    o.ends(false);
++    await new Promise((r) => setTimeout(r, 0));
++    expect(o.told).toHaveBeenCalledTimes(1);
++  });
++  it("opened, also after a question: nothing is told; broken off: told", async () => {
++    const o = opening(true);
++    await o.result;
++    o.ends(true);
++    await new Promise((r) => setTimeout(r, 0));
++    expect(o.told).not.toHaveBeenCalled();
++    const b = opening();
++    setTimeout(b.breaks, 50);
++    expect([await b.result, b.told.mock.calls.length]).toEqual(["failed", 1]);
++  });
++  it("an engine that returns without a Promise: its value says nothing", async () => {
++    const told = vi.fn(), { win } = makeWin({ busy: () => false });
++    expect([await openFileInTool(win, "/p/board.kicad_pcb", { log, onNotOpened: told }), told.mock.calls.length]).toEqual(["programmatic", 0]);
++  });
++});
++
+ describe("is1WatchInputDialog", () => {
+   it("tells of KiCad's message once when it comes and once when it goes; a progress window is none; the end takes it back", () => {
+     vi.useFakeTimers();
+diff --git a/web/standalone/src/wasm/open-flow.ts b/web/standalone/src/wasm/open-flow.ts
+index 7ea44d1..d12fdfc 100644
+--- a/web/standalone/src/wasm/open-flow.ts
++++ b/web/standalone/src/wasm/open-flow.ts
+@@ -30,6 +30,12 @@ export interface OpenFlowOptions {
+    * open call's Promise (JSPI embind async) — the flow contains its rejection.
+    */
+   open?: () => unknown;
++  /**
++   * iS1: KiCad has not opened the file: its question was answered with Cancel, it can't read the file, or it broke off. It shows an empty board or
++   * sheet then, without a name. Can come long after this returned: a dialog of the load is answered by the user.
++   * Only for tools whose frame opens a file itself (pcbnew, eeschema): KIWAY_PLAYER's own OpenProjectFiles answers false always (FILELESS_TOOLS).
++   */
++  onNotOpened?: () => void;
+ }
+ 
+ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+@@ -312,9 +318,24 @@ export async function openFileInTool(
+     // JSPI: contain the load Promise's rejection — a failed open clears the
+     // busy gate (RAII) and reports through the settle path like it always
+     // has; it must not ALSO surface as an unhandled rejection.
+-    Promise.resolve(ret).catch((e) => log(`[open] open chain rejected: ${e}`));
++    // iS1: only a Promise's word counts. A call that suspends without one returns before KiCad has decided anything.
++    let not = false;
++    const notOpened = () => {
++      not = true;
++      log("[open] KiCad has not opened the file");
++      opts.onNotOpened?.();
++    };
++    if (ret && typeof (ret as Promise<unknown>).then === "function") {
++      (ret as Promise<unknown>).then(
++        (ok) => void (ok === false && notOpened()),
++        (e) => {
++          log(`[open] open chain rejected: ${e}`);
++          notOpened();
++        },
++      );
++    }
+     const settled = await waitForOpenSettled(win, log, timeoutMs, opts.settleTimeoutMs);
+-    return settled ? "programmatic" : "failed";
++    return settled && !not ? "programmatic" : "failed";
+   }
+ 
+   // Strategy 2: UI automation fallback (EXPERIMENTAL, fragile). Only when the
+diff --git a/web/standalone/src/wasm/save-flow.test.ts b/web/standalone/src/wasm/save-flow.test.ts
+index 737c8b7..d6b93b2 100644
+--- a/web/standalone/src/wasm/save-flow.test.ts
++++ b/web/standalone/src/wasm/save-flow.test.ts
+@@ -40,6 +40,19 @@ function setup() {
+ }
+ 
+ describe("registerSaveHook path routing", () => {
++  it("KiCad has not opened the project's file: whatever the empty one is saved as goes nowhere, not into a room either", () => {
++    let not = false;
++    const saveBytes = vi.fn(async () => SAVE_COMMITTED), onSaved = vi.fn(), onSavedText = vi.fn(), onNotSaved = vi.fn();
++    const win: SaveHookWindow = { FS: { readFile: () => new Uint8Array([1]) } as unknown as SaveHookWindow["FS"], kicadCollab: {} };
++    registerSaveHook(win, { slug: SLUG, saveBytes, onSaved, onSavedText, onNotSaved, log: () => {}, onStatus: () => {}, notOpened: () => not });
++    not = true;
++    for (const f of ["board.kicad_pcb", "untitled.kicad_pcb", "board.kicad_pro"]) win.kicadCollab!.onSave!(`${PROJ}/${f}`);
++    expect([saveBytes, onSaved, onSavedText, onNotSaved].map((f) => f.mock.calls.length)).toEqual([0, 0, 0, 0]);
++    not = false;
++    win.kicadCollab!.onSave!(`${PROJ}/board.kicad_pcb`);
++    expect(saveBytes).toHaveBeenCalledTimes(1);
++  });
++
+   it("routes a file in the project's own folder with its full relative path", () => {
+     const { fire, saveBytes, onSaved } = setup();
+     fire(`${PROJ}/sub/sheet.kicad_sch`);
+diff --git a/web/standalone/src/wasm/save-flow.ts b/web/standalone/src/wasm/save-flow.ts
+index 62b3222..d3718aa 100644
+--- a/web/standalone/src/wasm/save-flow.ts
++++ b/web/standalone/src/wasm/save-flow.ts
+@@ -135,6 +135,8 @@ export function registerSaveHook(
+      * iS1: never of a project's settings and rules, whose room only this browser has.
+      */
+     uploadPolicy?: (relPath: string) => "upload" | "room";
++    /** iS1: KiCad has not opened the file, and shows an empty one: whatever it writes goes nowhere. */
++    notOpened?: () => boolean;
+   },
+ ): SaveHookHandle {
+   const maxRetainedBytes = opts.maxRetainedBytes ?? MAX_RETAINED_SAVE_BYTES;
+@@ -329,6 +331,10 @@ export function registerSaveHook(
+       opts.log(`[save] ignoring save outside project dir: ${absPath}`);
+       return;
+     }
++    if (opts.notOpened?.()) {
++      opts.log(`[save] ${relPath} isn't sent: the project's file wasn't opened`);
++      return;
++    }
+ 
+     opts.onSaved?.(relPath);
+ 

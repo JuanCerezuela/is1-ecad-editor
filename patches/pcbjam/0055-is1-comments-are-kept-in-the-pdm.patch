@@ -1,0 +1,293 @@
+iS1: the comments pinned in the editor are kept in iS1 PDM
+
+PCBJam keeps comments in a shared document on its server, which iS1 PDM doesn't have: here they went between the windows of one browser and were
+gone with the last one (B-204). Now the comment layer is given our own controller (scripts/is1-ecad/web/stored-comments.ts, stored-comments-bind.ts):
+the comments are the design's review comments in iS1 PDM, for everybody who may read the project, and what isn't stored yet says so and is sent again.
+They don't need the board's shared document, so a large board and a read-only view have them, too.
+
+Not offered: emoji reactions and "report", which nothing would keep. Edit and delete follow what the server allows for each message. A comment made
+under Review at a place the editor can't tell is in the list without a pin.
+
+diff --git a/web/standalone/src/components/CommentLayer.tsx b/web/standalone/src/components/CommentLayer.tsx
+--- a/web/standalone/src/components/CommentLayer.tsx
++++ b/web/standalone/src/components/CommentLayer.tsx
+@@ -92,6 +92,7 @@
+ }
+ 
+ const DRAG_THRESHOLD_PX = 4;
++const hasPlace = (t: ResolvedThread) => Number.isFinite(t.world.x) && Number.isFinite(t.world.y);
+ const DRAG_SYNC_MS = 60;
+ 
+ const PANEL_OPEN_KEY = "pcbjam:comments-panel-open";
+@@ -311,6 +312,8 @@
+     const d = dragRef.current;
+     if (!d) return;
+     if (!d.moved) {
++      const pin = threads.find((t) => t.id === d.id);
++      if (pin && controller.canMoveThread?.(pin) === false) return;
+       if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < DRAG_THRESHOLD_PX) return;
+       d.moved = true;
+       setOpenId(null);
+@@ -364,7 +367,7 @@
+   const open = openId ? threads.find((t) => t.id === openId) : undefined;
+   // A thread opened from the panel may sit off-screen (jump-to clamps at the
+   // view bounds) — fall back to a centered popover rather than rendering none.
+-  const openAnchorCss = open ? toCss(open.world) : null;
++  const openAnchorCss = open && hasPlace(open) ? toCss(open.world) : null;
+   const openCss = open
+     ? (openAnchorCss ? toBodyCss(openAnchorCss) : { x: window.innerWidth / 2 - 150, y: 120 })
+     : null;
+@@ -373,7 +376,8 @@
+   // the main list; the panel lists them under "Not on this revision" and the
+   // toggle draws their pins at the stored position. The DOM hit targets
+   // mirror the GAL dots the controller pushes.
+-  const pinThreads = hidden ? [] : visibleThreads.filter((t) => detachedPins || !t.detached);
++  // iS1: one made under Review at a place the editor can't tell is listed only.
++  const pinThreads = hidden ? [] : visibleThreads.filter((t) => hasPlace(t) && (detachedPins || !t.detached));
+ 
+   // Comment toolbar + list panel: portaled into the overlay menu's comments
+   // slot (0010) while the menu is open — in-flow there, not absolute.
+@@ -531,7 +535,7 @@
+         const bubbleD = 2 * pinR * cssRatio + 4;
+         const hitD = Math.max(26, bubbleD + 8);
+         return (
+-          <Tip content={`${authorLabel(t).text}: ${t.messages[0]?.body ?? ""}${t.detached ? " (detached)" : ""} - drag to move`} key={t.id}>
++          <Tip content={`${authorLabel(t).text}: ${t.messages[0]?.body ?? ""}${t.detached ? " (detached)" : ""}${controller.canMoveThread?.(t) === false ? "" : " - drag to move"}`} key={t.id}>
+             <Button
+               data-testid="comment-pin"
+               data-thread-id={t.id}
+@@ -715,6 +719,7 @@
+         <span className="text-neutral-500 dark:text-white/50">
+           {timeAgo(lastActivity(t))} ago
+           {t.resolved ? " · resolved" : ""}
++          {t.messages.some((m) => controller.notSaved?.(m.id)) ? " · not saved" : ""}
+           {t.messages.length > 1 ? ` · ${t.messages.length - 1} repl${t.messages.length === 2 ? "y" : "ies"}` : ""}
+         </span>
+         {threadUnreadCount(t, currentUser) > 0 && (
+@@ -1269,7 +1274,13 @@
+               <span className="text-[10px] text-neutral-400 dark:text-white/40">
+                 {timeAgo(m.createdAt)} ago{m.editedAt ? " · edited" : ""}
+               </span>
+-              {!controller.canEditMessage(thread, m.id) &&
++              {controller.notSaved?.(m.id) && (
++                <span data-testid="comment-not-saved" className="text-[10px] font-medium text-amber-600 dark:text-amber-300">
++                  {controller.notSaved(m.id)}
++                </span>
++              )}
++              {!controller.stored &&
++                !controller.canEditMessage(thread, m.id) &&
+                 controller.mode() !== "read" &&
+                 !m.moderation &&
+                 m.author !== currentUser && (
+@@ -1292,9 +1303,9 @@
+                     </Tip>
+                   </span>
+                 )}
+-              {controller.canEditMessage(thread, m.id) && (
++              {(controller.canEditMessage(thread, m.id) || controller.canRemoveMessage?.(thread, m.id)) && (
+                 <span className="ml-auto hidden gap-1 group-hover:flex">
+-                  <Button
++                  {controller.canEditMessage(thread, m.id) && <Button
+                     data-testid="comment-edit"
+                     onClick={() => setEditing({ id: m.id, body: m.body })}
+                     variant="link"
+@@ -1302,7 +1313,7 @@
+                     className="text-[10px] text-muted-foreground hover:text-foreground"
+                   >
+                     edit
+-                  </Button>
++                  </Button>}
+                   <Button
+                     data-testid="comment-remove"
+                     onClick={() => {
+@@ -1346,7 +1357,7 @@
+             ) : (
+               <MentionBody body={m.body} mentions={m.mentions} currentUser={currentUser} />
+             )}
+-            <MessageReactions
++            {!controller.stored && <MessageReactions
+               reactions={thread.reactions?.[m.id]}
+               currentUser={currentUser}
+               onToggle={(emoji) => {
+@@ -1354,7 +1365,7 @@
+                 controller.toggleReaction(thread.id, m.id, emoji);
+                 noteEmojiUsed(emoji);
+               }}
+-            />
++            />}
+           </div>
+         ))}
+       </div>
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1,4 +1,5 @@
+ import { withBase } from "@/lib/base-path";
++import { type BoundComments, bindStoredComments } from "@/wasm/collab/is1-stored-comments-bind";
+ import { settingsHeard, settingsWritten } from "@/lib/is1-settings-save";
+ import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
+ import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved } from "@/lib/host-bridge";
+@@ -271,6 +272,9 @@
+  *  viewer layout of a fork-offer session (toolbars, menu bar and status bar; side panels closed). */
+ type ChromeLayout = "full" | "hidden" | "viewer";
+ 
++/** iS1: PCBJam's server keeps its room of comments; iS1 PDM has none. */
++const KEPT_BY_PCBJAM: boolean = false;
++
+ export function WasmTool({
+   tool,
+   slug,
+@@ -663,7 +667,7 @@
+   // CommentLayer portals its bar/panel into; null while the menu is closed.
+   const [commentsSlot, setCommentsSlot] = React.useState<HTMLDivElement | null>(null);
+   const [viewportState, setViewportState] = React.useState<ViewportState | null>(null);
+-  const commentsRef = React.useRef<CommentsController | null>(null);
++  const commentsRef = React.useRef<BoundComments | null>(null);
+   const startCommentsRef = React.useRef<
+     ((doc: import("yjs").Doc | undefined, docPath: string) => void) | null
+   >(null);
+@@ -1294,80 +1298,32 @@
+     // presence — eeschema rebinds per active sheet.
+     const startComments = (doc: import("yjs").Doc | undefined, docPath: string) => {
+       lastCommentsDocRef.current = { doc, docPath };
+-      const stop = () => {
+-        commentsRef.current?.destroy();
+-        commentsRef.current = null;
+-        setCommentsCtl(null);
+-      };
+-      // Comment capability (comments-ux 0003 §4.5): editors write into the
+-      // ydoc; commenters (read-only frame) through the REST comment-op route;
+-      // plain readers only behind the "Show comments" opt-in. A writer who
+-      // locked their own frame (mobile 0002 "comment only") keeps the ydoc
+-      // path: their socket is a write socket, only the frame is locked.
+-      const access: CommentAccess = commentAccess ?? (readOnly ? "none" : "write");
+-      const cmode: CommentsMode = !readOnly
+-        ? "write"
+-        : access === "comment"
+-          ? "comment"
+-          : access === "write"
+-            ? "write"
+-            : "read";
+-      if (cmode === "read" && !readerCommentsRef.current) return stop();
+-      if (!doc || (tool !== "pcbnew" && tool !== "eeschema") || !hasCommentsBridge(win.Module)) {
+-        return stop();
+-      }
+-      // Project comments document (git-integration 0001): threads come from
+-      // the project room, anchors resolve against the bound file doc. Without
+-      // the project room (provider "none", connect failure) the controller
+-      // falls back to the legacy single-doc shape so comments keep working.
+-      const commentsDoc = commentsDocRef.current?.doc;
+-      if (commentsDoc && cmode === "write") {
+-        // Lazy lift (design-comments §8, C-D9): a file doc still carrying its
+-        // pre-0001 threads moves them into the project document once. The
+-        // closed backend lifts at boot too — the helper is idempotent by id
+-        // and both converge. Read/comment sessions never write the file doc.
+-        try {
+-          if (!commentsLiftedMarker(doc) && listThreads(doc).length > 0) {
+-            const r = liftLegacyComments(doc, commentsDoc, docPath);
+-            append(`[comments] lifted ${r.moved} legacy thread(s) of ${docPath} into the project document`);
+-          }
+-        } catch (err) {
+-          append(`[comments] legacy lift failed: ${String(err)}`);
+-        }
+-      }
+-      const existing = commentsRef.current;
+-      if (existing && commentsDoc && existing.mode() === cmode && existing.document()) {
+-        // Sheet switch (eeschema): rebind items + filter, keep the controller.
+-        existing.setDocument(doc, docPath);
+-        return;
+-      }
+-      stop();
+-      const ctl = createComments({
+-        doc: commentsDoc ?? doc,
+-        ...(commentsDoc ? { itemsDoc: doc, filePath: docPath } : {}),
+-        mod: win.Module,
+-        user: commentAuthor(),
+-        tool,
+-        // Author colors follow the live nth-in-room assignment when the
+-        // author is present; offline authors fall back to the name hash.
+-        colorFor: (id) => presenceRef.current?.colorOf(id),
+-        mode: cmode,
+-        rest: { apiBase: API_BASE_URL, scope: currentScope(), project: slug, docPath },
++      // iS1: kept in iS1 PDM as the design's review comments, for a board without its shared document and a read-only view as well.
++      if ((tool !== "pcbnew" && tool !== "eeschema") || !docPath || !hasCommentsBridge(win.Module)) return;
++      if (commentsRef.current) return commentsRef.current.rebind(doc, docPath);
++      const mod = win.Module;
++      const ctl = bindStoredComments({
++        mod, tool, project: slug, file: docPath, doc,
++        // Shown once the server has said whose they are; not for a demo visitor, nor while somebody else is signed in.
++        available: (yes) => setCommentsCtl(yes ? ctl : null),
+       });
+       commentsRef.current = ctl;
+-      setCommentsCtl(ctl);
+-      // Test/debug handle (mirrors window.kicadCollab): lets the e2e reset
+-      // persisted threads deterministically without driving the whole UI.
++      // Test/debug handle (mirrors window.kicadCollab).
+       (win as { __pcbjamComments?: CommentsController }).__pcbjamComments = ctl;
+-      // Seed the transform (pushes only happen on input events after this).
++      // The view's place, for the pins' places on the page: presence tells it where there is one, else the engine directly.
++      const seen = (vp: ViewportState) => {
++        setViewportState(vp);
++        publishViewport(vp);
++      };
++      if (!presenceBridgeRef.current) {
++        const w = win as unknown as PresenceKicadWindow;
++        w.kicadCollab = { ...w.kicadCollab, onViewport: (cx, cy, scale, vw, vh) => seen({ cx, cy, scale, w: vw, h: vh }) };
++      }
+       try {
+-        const vp = JSON.parse(win.Module.kicadCollabGetViewport() || "null");
+-        if (vp && vp.w > 0) {
+-          setViewportState(vp);
+-          publishViewport(vp);
+-        }
++        const vp = JSON.parse(mod.kicadCollabGetViewport() || "null") as ViewportState | null;
++        if (vp && vp.w > 0) seen(vp);
+       } catch {
+-        /* frame not up yet — the first input push seeds it */
++        /* frame not up yet: the first input push seeds it */
+       }
+     };
+ 
+@@ -1636,7 +1592,8 @@
+         // gateway drops any doc write from a read-only subscription). Never
+         // rejects: without it the controller falls back to the file doc.
+         const commentsDocReady: Promise<KicadDocSession | undefined> =
+-          (tool === "pcbnew" || tool === "eeschema") && !collabOptOut
++          // iS1: nobody keeps that room; the comments are iS1 PDM's (startComments).
++          KEPT_BY_PCBJAM && (tool === "pcbnew" || tool === "eeschema") && !collabOptOut
+             ? (async () => {
+                 try {
+                   await identityReady;
+@@ -2354,6 +2311,8 @@
+         } else {
+           try {
+             await attachCollabAndPresence();
++            // iS1: comments also where nothing is shared (a large board, ?collab=0).
++            if (!gone() && !commentsRef.current) startComments(undefined, targetPath ?? "");
+           } catch (err) {
+             // Version-skew refusal must still surface as the boot error.
+             if ((err as { name?: string } | undefined)?.name === "SexprVersionError") throw err;
+@@ -3028,7 +2987,7 @@
+           hasComments={commentsCtl !== null}
+           commentAccess={commentAccess ?? (readOnly ? "none" : "write")}
+           readerComments={readerComments}
+-          onToggleReaderComments={readOnly ? toggleReaderComments : undefined}
++          onToggleReaderComments={undefined}
+           onChangeMobileMode={onChangeMobileMode}
+           onUseMobileLayout={onUseMobileLayout}
+           reviewerSelections={reviewerSelections}
+diff --git a/web/standalone/src/wasm/collab/comments.ts b/web/standalone/src/wasm/collab/comments.ts
+--- a/web/standalone/src/wasm/collab/comments.ts
++++ b/web/standalone/src/wasm/collab/comments.ts
+@@ -117,6 +117,11 @@
+ export type CommentsMode = "write" | "comment" | "read";
+ 
+ export interface CommentsController {
++  /** iS1: kept in iS1 PDM (is1-stored-comments.ts): no reactions and no reports, and rights for each message as the server says. */
++  stored?: true;
++  notSaved?(messageId: string): string | null;
++  canRemoveMessage?(thread: CommentThread, messageId: string): boolean;
++  canMoveThread?(thread: CommentThread): boolean;
+   /** The session's comment capability — the UI gates its affordances on it. */
+   mode(): CommentsMode;
+   /** May the current user edit/delete this message? (own, and not a reader) */

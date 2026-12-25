@@ -72,6 +72,8 @@ export interface CheckEvent {
   cancelling?: true;
   /** The check stands still, and a window of KiCad's is open: it waits for an answer there. */
   dialog?: true;
+  /** It runs on the page's own thread, which stands still until it is over: a signal chain goes on to another board (drc-boards.ts). */
+  on_page?: true;
 }
 export type RunEnd =
   /** `from`: when the copy was taken: later changes aren't in it. `outdated`: there were some. */
@@ -90,6 +92,10 @@ export interface RunsDeps {
   tell: (e: CheckEvent) => void;
   /** KiCad waits in a window of its own. */
   dialog?: () => boolean;
+  /** The same check on the page, not in the worker: asked when that has declined with `declined` in its error. */
+  here?: { declined: string; call: (request: J) => J };
+  /** What the engine's result doesn't say goes into it (drc-boards.ts: chains that couldn't be checked). */
+  finish?: (r: J) => Promise<J>;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -153,26 +159,31 @@ export class BackgroundRuns {
 
   private async follow(run: Run, args: J): Promise<RunEnd> {
     this.tell({ run: run.id, state: "running", started: run.started });
-    const ask = () => this.d.call({ op: "drc", ...args });
-    let receipt = ask();
-    while (receipt.ok !== true && receipt.code === "BUSY" && this.now() - run.started < BUSY_MS) {
-      await this.sleep(LOOK_MS);
-      if (this.cancelled.has(run.id)) return { status: "cancelled" };
-      receipt = ask();
-    }
+    const begin = async (call: (request: J) => J): Promise<J | null> => {
+      const since = this.now();
+      for (;;) {
+        const receipt = call({ op: "drc", ...args });
+        if (receipt.ok === true || receipt.code !== "BUSY" || this.now() - since >= BUSY_MS) return receipt;
+        await this.sleep(LOOK_MS);
+        if (this.cancelled.has(run.id)) return null;
+      }
+    };
+    let receipt = await begin((r) => this.d.call(r));
+    if (!receipt) return { status: "cancelled" };
+    let here: number | null = null;
     if (receipt.ok !== true || typeof receipt.operation !== "number") return { status: "failed", code: String(receipt.code ?? "FAILED"), error: String(receipt.error ?? "The editor refused the check") };
     this.engineIds.set(run.id, receipt.run_id);
     let copied: number | null = null;
     let was = "", since = this.now();
     for (;;) {
       await this.sleep(LOOK_MS);
-      const s = this.d.status(receipt.operation);
+      const s = this.d.status(receipt.operation as number);
       const now = JSON.stringify([s.status, s.phase, s.phase_index, s.percent]);
       if (now !== was || !this.d.dialog?.()) { was = now; since = this.now(); }
       const stuck = this.now() - since >= (copied === null ? DIALOG_MS : DIALOG_LATER_MS) ? { dialog: true as const } : {};
       if (typeof s.copied_at === "number") copied = s.copied_at;
       if (s.status === "queued") {
-        if (stuck.dialog || this.last?.dialog) this.tell({ run: run.id, state: "running", started: run.started, ...stuck });
+        if (stuck.dialog || this.last?.dialog) this.tell({ run: run.id, state: "running", started: run.started, ...(here === null ? {} : { on_page: true as const }), ...stuck });
         continue;
       }
       if (s.status === "running") {
@@ -187,11 +198,24 @@ export class BackgroundRuns {
       }
       // It has stopped, however: what was cancelled is no result, even if it had just come to its end.
       if (s.status === "cancelled" || this.cancelled.has(run.id)) return { status: "cancelled" };
+      if (s.status === "error" && here === null && this.d.here && String(s.error).includes(this.d.here.declined)) {
+        // Said first, and drawn: then nothing moves on the page until the check is over.
+        this.engineIds.delete(run.id);
+        this.tell({ run: run.id, state: "running", started: run.started, on_page: true });
+        await this.sleep(LOOK_MS);
+        if (this.cancelled.has(run.id)) return { status: "cancelled" };
+        here = this.now();
+        receipt = await begin(this.d.here.call);
+        if (!receipt) return { status: "cancelled" };
+        if (receipt.ok !== true || typeof receipt.operation !== "number") return { status: "failed", code: String(receipt.code ?? "FAILED"), error: String(receipt.error ?? "The editor refused the check") };
+        continue;
+      }
       if (s.status === "error") return { status: "failed", code: String(s.code ?? "FAILED"), error: String(s.error ?? "KiCad's check failed") };
       if (s.status !== "done") return { status: "failed", code: "LOST", error: "The result of the check was lost; run it again" };
       // Without the moment of the copy nothing says what is in it: as from the start, and any change since then counts.
-      const from = copied ?? run.started;
-      return { status: "done", from, at: this.now(), outdated: s.outdated === true || this.d.changedAt() > from, r: s };
+      const from = here ?? copied ?? run.started;
+      const outdated = s.outdated === true || this.d.changedAt() > from;
+      return { status: "done", from, at: this.now(), outdated, r: this.d.finish ? await this.d.finish(s) : s };
     }
   }
 }

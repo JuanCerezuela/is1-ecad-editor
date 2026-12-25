@@ -615,3 +615,14 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     A read-only window that gets the document after it opened compares it with its own board and takes only what differs (`kicad-binding.ts`):
     all of it, item by item, held the page for minutes on a board of 90,000 tracks (seen in a browser).
     So a document is shared whole or not at all. If KiCad's board can't be read then, the window says that it shows an old state, and tries again.
+73. **A window's drawing area moves with the window** (2026-12-24; for the next build, web part; `gl-follow.ts`, B-061). A drawing area is a canvas of
+    its own beside the windows' boxes, and the wx port places it when wx gives it a size. A window that is only moved gives its panel the place and
+    size it had, so the canvas stayed where the window had been, over everything: Symbol and Footprint Editor, library browsers, previews in dialogs
+    (not the 3D viewer: its canvas is in the frame's own layout). wx tells the page where each of its windows is (`wxElementRegistry`); the canvas is
+    put there after each move, and when a panel moves within its window (Choose Symbol opened again). Tests: `gl-follow.test.ts`, `e2e/ecad-window-moved.e2e.ts`.
+74. **Every drawing area is painted** (2026-12-24; for the next build, web part; `gl-share.ts`, B-061). Symbol Editor and the previews in dialogs (Choose
+    Symbol) were black: each drawing area has a WebGL context of its own, but KiCad's WebGL code makes the rectangle that copies the picture to the
+    screen and the bitmap font's texture once, in the first one, and the browser refuses them in every other ("object does not belong to this
+    context"). A context that is given another one's gets a copy of its own, read once and kept, for the window that made it can be closed. That goes
+    for the first context, too: on a board it is the Design Blocks preview's, not the main drawing's. For the next engine
+    build: `GetFullscreenQuad` and `g_fontTexture` per context. Tests: `gl-share.test.ts`, `e2e/ecad-window-moved.e2e.ts`.

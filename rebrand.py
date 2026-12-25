@@ -242,6 +242,10 @@ if need(f'{SA}/src/wasm/boot.ts'):
 # (web/menu-fixes.ts, 29-36), started after the host bridge.
 write(f'{SA}/src/lib/is1-languages.ts', ours('languages.ts'), "KiCad's translations, fetched when chosen (new)")
 write(f'{SA}/src/lib/is1-menu-fixes.ts', ours('menu-fixes.ts'), 'KiCad menu entries made to work in the browser (new)')
+# A window's drawing area moves with the window (web/gl-follow.ts, CHANGES-IS1-ECAD.md 73).
+write(f'{SA}/src/lib/is1-gl-follow.ts', ours('gl-follow.ts'), "a moved window's drawing area moves with it (new)")
+# Every drawing area is painted, not only the first one (web/gl-share.ts, 74); before KiCad makes its first.
+write(f'{SA}/src/lib/is1-gl-share.ts', ours('gl-share.ts'), "what KiCad's drawing areas share by mistake, copied for each (new)")
 sub(f'{SA}/src/wasm/boot.ts', 'import { loadEditorScript } from "@/lib/is1-fetch-retry";\n',
     'import { loadEditorScript } from "@/lib/is1-fetch-retry";\nimport { is1LanguageEnv, is1LanguageFetch, is1LanguagePreRun, is1LanguageReady } from "@/lib/is1-languages";\n',
     'translations import')
@@ -280,9 +284,9 @@ sub(f'{SA}/src/components/wasm-tool/quit-hook.ts', '''    setTimeout(() => {
       win.location.assign(opts.exitUrl);
     }, 0);
 ''', "the calculator's Close closes its tab")
-sub(f'{SA}/src/main.tsx', '\ninitHostBridge();\n', '\ninitHostBridge();\ninitMenuFixes();\n', 'menu fixes started')
+sub(f'{SA}/src/main.tsx', '\ninitHostBridge();\n', '\ninitHostBridge();\ninitMenuFixes();\ninitGlShare();\ninitGlFollow();\n', 'menu fixes and the drawing areas that move with their windows started')
 sub(f'{SA}/src/main.tsx', 'import { initHostBridge } from "./lib/host-bridge";\n',
-    'import { initHostBridge } from "./lib/host-bridge";\nimport { initMenuFixes } from "./lib/is1-menu-fixes";\n', 'menu fixes import')
+    'import { initHostBridge } from "./lib/host-bridge";\nimport { initMenuFixes } from "./lib/is1-menu-fixes";\nimport { initGlFollow } from "./lib/is1-gl-follow";\nimport { initGlShare } from "./lib/is1-gl-share";\n', 'menu fixes and drawing areas import')
 sub(f'{SA}/src/pages/ToolPage.tsx', """      <div className="container py-10 text-destructive">
         {(error as Error)?.message ?? "project not found"}
       </div>""", """      <div

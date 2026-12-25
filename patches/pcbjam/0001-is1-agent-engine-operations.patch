@@ -1,0 +1,2524 @@
+diff --git a/wasm/bindings/eeschema_embind.cpp b/wasm/bindings/eeschema_embind.cpp
+index 33cfff1..5cb6a8c 100644
+--- a/wasm/bindings/eeschema_embind.cpp
++++ b/wasm/bindings/eeschema_embind.cpp
+@@ -4395,4 +4395,8 @@ EMSCRIPTEN_BINDINGS(eeschema) {
+     function("kicadUpdateFromLibrary", &schUpdateFromLibraryShim);
+ #endif // !KICAD_MERGED_EMBIND
+ }
++
++// iS1 ECAD Editor: the agent's schematic operations (is1Pcb/is1Sch AgentCall); after the
++// bindings above, so this TU's helpers are in scope.
++#include "is1_agent_sch.h"
+ #endif
+diff --git a/wasm/bindings/is1_agent_common.h b/wasm/bindings/is1_agent_common.h
+new file mode 100644
+index 0000000..fcc610f
+--- /dev/null
++++ b/wasm/bindings/is1_agent_common.h
+@@ -0,0 +1,332 @@
++/*
++ * iS1 ECAD Editor (iS1 PDM Web): the engine side of the agent's tools that the shared document
++ * cannot answer (DRC, ERC, connectivity, other sheets, flips, footprint exchange, annotation,
++ * zone fills, board setup, library adds, outputs). Part of iS1's changes to PCBJam
++ * (GPL-3.0-or-later), kept as a patch in the iS1 PDM Web repository
++ * (scripts/is1-ecad/patches/pcbjam/) and published with the source archive.
++ *
++ * Shape of every call, as the existing receipts (update_pcb.h, plugin_edits.h):
++ *   is1PcbAgentCall(json) / is1SchAgentCall(json)  ->  {"ok":true,"operation":N}
++ *                                                      or {"ok":false,"code","error"}
++ *   is1PcbAgentStatus(N) / is1SchAgentStatus(N)    ->  {"status":"queued"} until done, then
++ *                                                      {"status":"done", ...} or
++ *                                                      {"status":"error","code","error"}
++ * The request is {"op": "<name>", ...arguments}. Reads and exports run on the event loop's main
++ * stack (as KiCad's DRC/ERC dialogs and Update PCB do), after any collab apply or file open;
++ * changes run on the apply coroutine (as PCBJam's plugin edits and library updates do: library
++ * loads suspend there) and are one KiCad commit each (one undo step), refused while the session
++ * is read-only or a tool is active.
++ *
++ * Header-only, included at the end of pcbnew_embind.cpp (is1_agent_pcb.h) and
++ * eeschema_embind.cpp (is1_agent_sch.h), so those TUs' helpers (pcbFrame, schFrame,
++ * fetchNetlist, flushDiff, pluginHeld, ...) are in scope. Every JS name is registered once.
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <climits>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <functional>
++#include <map>
++#include <optional>
++#include <set>
++#include <sstream>
++#include <string>
++#include <unordered_set>
++#include <vector>
++
++#include <nlohmann/json.hpp>
++#include <wx/dir.h>
++#include <wx/filename.h>
++#include <wx/string.h>
++
++#include <build_version.h>
++#include <ki_exception.h>
++#include <pcbjam_read_only.h>
++#include <reporter.h>
++
++#include "collab_common.h"
++#include "open_gate.h"
++
++namespace is1_agent
++{
++using json = nlohmann::json;
++
++inline int version() { return 1; }
++
++inline std::string u8( const wxString& aText ) { return std::string( aText.utf8_str() ); }
++inline wxString    wx( const std::string& aText ) { return wxString::FromUTF8( aText.c_str() ); }
++
++// ── Receipts: one table for both editors (ids are unique), the last 32 kept ─────────────────
++struct STORE
++{
++    int                        next = 0;
++    std::map<int, std::string> results;
++};
++
++inline STORE& store()
++{
++    static STORE s;
++    return s;
++}
++
++inline std::string dump( const json& aValue )
++{
++    return aValue.dump( -1, ' ', false, json::error_handler_t::replace );
++}
++
++inline int begin()
++{
++    STORE& s = store();
++
++    if( s.next == INT_MAX )
++        s.next = 0;
++
++    const int id = ++s.next;
++    s.results[id] = R"({"status":"queued"})";
++
++    while( s.results.size() > 32 )
++        s.results.erase( s.results.begin() );
++
++    return id;
++}
++
++inline void finish( int aId, const json& aResult )
++{
++    auto it = store().results.find( aId );
++
++    if( it != store().results.end() )
++        it->second = dump( aResult );
++}
++
++inline std::string status( int aId )
++{
++    auto it = store().results.find( aId );
++    return it != store().results.end() ? it->second : std::string( R"({"status":"expired"})" );
++}
++
++inline json fail( const char* aCode, const std::string& aMessage )
++{
++    return json{ { "status", "error" }, { "code", aCode }, { "error", aMessage } };
++}
++
++inline json refuse( const char* aCode, const std::string& aMessage )
++{
++    return json{ { "ok", false }, { "code", aCode }, { "error", aMessage } };
++}
++
++// A finished answer: the data, its status and the KiCad that made it (for the PDM's reports).
++inline json done( json aData )
++{
++    if( !aData.is_object() )
++        aData = json{ { "value", aData } };
++
++    aData["status"] = "done";
++    aData["kicad_version"] = u8( GetBuildVersion() );
++    return aData;
++}
++
++inline json run( const std::function<json()>& aBody )
++{
++    try
++    {
++        return aBody();
++    }
++    catch( const IO_ERROR& e )
++    {
++        return fail( "FAILED", u8( e.What() ) );
++    }
++    catch( const std::exception& e )
++    {
++        return fail( "FAILED", e.what() );
++    }
++    catch( ... )
++    {
++        return fail( "FAILED", "KiCad failed on this request" );
++    }
++}
++
++// On the event loop's main stack, never in the middle of a collab apply or a file open: waits
++// for them up to 30 s (as runUpdatePcb in pcbnew_embind.cpp).
++template <typename FRAME>
++inline void onMain( FRAME* aFrame, int aOperation, std::function<json()> aBody,
++                    std::chrono::steady_clock::time_point aSince = std::chrono::steady_clock::now() )
++{
++    aFrame->CallAfter(
++            [aFrame, aOperation, aBody, aSince]()
++            {
++                if( pcbjam_collab::applyBusy() || pcbjam_open::busy() )
++                {
++                    if( std::chrono::steady_clock::now() - aSince > std::chrono::seconds( 30 ) )
++                        finish( aOperation, fail( "BUSY", "The editor stayed busy: try again in a moment" ) );
++                    else
++                        onMain( aFrame, aOperation, aBody, aSince );
++
++                    return;
++                }
++
++                finish( aOperation, run( aBody ) );
++            } );
++}
++
++// On the apply coroutine (serialized with collab applies and plugin edits; library loads may
++// suspend there), as pcbUpdateFromLibrary does.
++template <typename FRAME>
++inline void onCoroutine( FRAME* aFrame, int aOperation, std::function<json()> aBody )
++{
++    pcbjam_collab::runOnCoroutine( aFrame,
++                                   [aOperation, aBody]()
++                                   {
++                                       finish( aOperation, run( aBody ) );
++                                   } );
++}
++
++// The guards every change passes, as doPluginEdit's: null when the change may run.
++template <typename FRAME>
++inline json changeRefused( FRAME* aFrame )
++{
++    if( pcbjam_open::busy() )
++        return fail( "BUSY", "The editor is opening a file: try again in a moment" );
++
++    if( PCBJAM_READ_ONLY::IsReadOnly() )
++        return fail( "READ_ONLY", "This session is read-only: the user cannot change this project" );
++
++    if( !aFrame->ToolStackIsEmpty() )
++        return fail( "TOOL_ACTIVE", "The user is in the middle of a tool: ask them to finish or press Esc" );
++
++    return nullptr;
++}
++
++// ── Files: exports land in MEMFS under /tmp/is1-agent/<operation>/, the page reads them back
++//    (window.FS.readFile) and removes them; older runs are removed here first.
++inline wxString outDir( int aOperation )
++{
++    const wxString root = wxS( "/tmp/is1-agent" );
++
++    if( wxFileName::DirExists( root ) )
++        wxFileName::Rmdir( root, wxPATH_RMDIR_RECURSIVE );
++
++    const wxString dir = root + wxString::Format( wxS( "/%d" ), aOperation );
++    wxFileName::Mkdir( dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL );
++    return dir;
++}
++
++inline json listFiles( const wxString& aDir )
++{
++    json          files = json::array();
++    wxArrayString names;
++    wxDir::GetAllFiles( aDir, &names );
++    names.Sort();
++
++    for( const wxString& path : names )
++    {
++        wxFileName fn( path );
++        files.push_back( { { "name", u8( path.Mid( aDir.length() + 1 ) ) },
++                           { "path", u8( path ) },
++                           { "size", (long long) fn.GetSize().GetValue() } } );
++    }
++
++    return files;
++}
++
++inline std::string readText( const wxString& aPath )
++{
++    std::ifstream in( aPath.utf8_string(), std::ios::binary );
++    std::stringstream ss;
++    ss << in.rdbuf();
++    return ss.str();
++}
++
++// KiCad's reports, line by line with their severity (as JSON_REPORTER in pcbnew_embind.cpp).
++class LINE_REPORTER : public REPORTER
++{
++public:
++    using REPORTER::Report;
++
++    REPORTER& Report( const wxString& aText, SEVERITY aSeverity = RPT_SEVERITY_UNDEFINED ) override
++    {
++        REPORTER::Report( aText, aSeverity );
++
++        if( aText.IsEmpty() || m_lines.size() >= 500 )
++            return *this;
++
++        const char* severity = aSeverity == RPT_SEVERITY_ERROR     ? "error"
++                               : aSeverity == RPT_SEVERITY_WARNING ? "warning"
++                               : aSeverity == RPT_SEVERITY_ACTION  ? "action"
++                                                                   : "info";
++        m_lines.push_back( json{ { "severity", severity }, { "text", u8( aText ) } } );
++        return *this;
++    }
++
++    json m_lines = json::array();
++};
++
++// Wildcard match (* and ?), case-insensitive, as the agent tools' patterns.
++inline bool matches( const wxString& aPattern, const wxString& aText )
++{
++    return aPattern.IsEmpty() || aText.Lower().Matches( aPattern.Lower() );
++}
++
++inline std::vector<std::string> strings( const json& aValue )
++{
++    std::vector<std::string> out;
++
++    if( aValue.is_array() )
++    {
++        for( const json& v : aValue )
++        {
++            if( v.is_string() )
++                out.push_back( v.get<std::string>() );
++        }
++    }
++
++    return out;
++}
++
++// The summary every check result carries (the PDM stores it as a report).
++inline json summary( int aErrors, int aWarnings, int aExcluded = 0 )
++{
++    return json{ { "errors", aErrors }, { "warnings", aWarnings }, { "excluded", aExcluded },
++                 { "pass", aErrors == 0 } };
++}
++
++// Counts a kicad-cli JSON report's violations by severity (DRC_REPORT / ERC_REPORT format).
++inline void countViolations( const json& aList, int& aErrors, int& aWarnings, int& aExcluded )
++{
++    if( !aList.is_array() )
++        return;
++
++    for( const json& v : aList )
++    {
++        if( v.value( "excluded", false ) )
++            aExcluded++;
++        else if( v.value( "severity", "" ) == "error" )
++            aErrors++;
++        else if( v.value( "severity", "" ) == "warning" )
++            aWarnings++;
++    }
++}
++
++// Caps a list for the model: at most aMax entries, with the total.
++inline json capList( const json& aList, size_t aMax )
++{
++    if( !aList.is_array() || aList.size() <= aMax )
++        return aList;
++
++    json out = json::array();
++
++    for( size_t i = 0; i < aMax; i++ )
++        out.push_back( aList[i] );
++
++    return out;
++}
++
++} // namespace is1_agent
++
++#endif // __EMSCRIPTEN__
+diff --git a/wasm/bindings/is1_agent_pcb.h b/wasm/bindings/is1_agent_pcb.h
+new file mode 100644
+index 0000000..9a5f90e
+--- /dev/null
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -0,0 +1,1187 @@
++/*
++ * iS1 ECAD Editor: the board editor's agent operations (is1_agent_common.h says how they run).
++ * Included at the end of pcbnew_embind.cpp: pcbFrame(), fetchNetlist(), pluginHeld(),
++ * flushDiff() and g_flushScheduled are that TU's.
++ *
++ * Operations ({"op": ...}):
++ *   drc            {parity=true, refill_zones=false, all_track_errors=false}: KiCad's DRC as the
++ *                  dialog runs it (markers on the board, exclusions kept), schematic parity
++ *                  through the in-process schematic (as Update PCB), report in kicad-cli's JSON
++ *   board_stats    KiCad's Board Statistics (ComputeBoardStatistics + FormatBoardStatisticsJson)
++ *   net_lengths    {nets?: [patterns]}: the Net Inspector's lengths (LENGTH_DELAY_CALCULATION),
++ *                  differential pairs (DRC_ENGINE::IsNetADiffPair) with skew
++ *   zones          the zones, filled or not, with area
++ *   board_setup    the design rules, track/via/diff-pair lists, net classes and patterns,
++ *                  layers and stackup
++ *   footprint_info {footprint: "LIB:NAME"}: a library footprint (pads, description, keywords)
++ *   flip           {refs, force=false}            change: EDIT_TOOL::Flip's body, one commit
++ *   change_footprint {refs, footprint?, keep_texts=true...}  change: DIALOG_EXCHANGE_FOOTPRINTS'
++ *                  processFootprint (no footprint: update from its own library footprint)
++ *   add_footprint  {footprint, ref, value?, x, y, rotation=0, side="top", fields?}  change:
++ *                  BOARD_EDITOR_CONTROL::PlaceFootprint's body, at a given place
++ *   fill_zones     {unfill=false}                 change: ZONE_FILLER_TOOL FillAllZones /
++ *                  ZoneUnfillAll
++ *   board_setup_set {...}                         change (settings: no undo, as Board Setup):
++ *                  rules, lists, net classes, patterns, thickness; then what Board Setup's OK does
++ *   export         {kind: pdf|svg|positions|ipc2581|odbpp|step_board, layers?, options?}
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include "is1_agent_common.h"
++
++#include <board.h>
++#include <board_commit.h>
++#include <board_design_settings.h>
++#include <board_stackup_manager/board_stackup.h>
++#include <board_statistics_report.h>
++#include <drc/drc_engine.h>
++#include <drc/drc_item.h>
++#include <drc/drc_report.h>
++#include <exporters/place_file_exporter.h>
++#include <footprint.h>
++#include <io/io_mgr.h>
++#include <jobs/job_export_pcb_3d.h>
++#include <jobs/job_export_pcb_pdf.h>
++#include <jobs/job_export_pcb_svg.h>
++#include <length_delay_calculation/length_delay_calculation.h>
++#include <lib_id.h>
++#include <netclass.h>
++#include <netinfo.h>
++#include <pad.h>
++#include <pcb_field.h>
++#include <pcb_io/pcb_io_mgr.h>
++#include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
++#include <pcb_plot_params.h>
++#include <pcb_plotter.h>
++#include <pcb_track.h>
++#include <pcbnew_settings.h>
++#include <project/net_settings.h>
++#include <tools/drc_tool.h>
++#include <tools/zone_filler_tool.h>
++#include <units_provider.h>
++#include <zone.h>
++
++namespace is1_agent
++{
++namespace pcb
++{
++inline double mm( long long aIU ) { return pcbIUScale.IUTomm( aIU ); }
++inline int    iu( double aMm ) { return pcbIUScale.mmToIU( aMm ); }
++
++inline json footprintBrief( FOOTPRINT* aFp )
++{
++    const VECTOR2I pos = aFp->GetPosition();
++    return json{ { "ref", u8( aFp->GetReference() ) },
++                 { "value", u8( aFp->GetValue() ) },
++                 { "footprint", u8( aFp->GetFPIDAsString() ) },
++                 { "uuid", u8( aFp->m_Uuid.AsString() ) },
++                 { "x", mm( pos.x ) },
++                 { "y", mm( pos.y ) },
++                 { "rotation", aFp->GetOrientation().AsDegrees() },
++                 { "side", aFp->GetLayer() == B_Cu ? "bottom" : "top" },
++                 { "locked", aFp->IsLocked() } };
++}
++
++// Footprints by reference; unknown references are listed in aMissing.
++inline std::vector<FOOTPRINT*> byRefs( BOARD* aBoard, const std::vector<std::string>& aRefs, json& aMissing )
++{
++    std::vector<FOOTPRINT*> out;
++
++    for( const std::string& ref : aRefs )
++    {
++        bool found = false;
++
++        for( FOOTPRINT* fp : aBoard->Footprints() )
++        {
++            if( fp->GetReference() == wx( ref ) )
++            {
++                out.push_back( fp );
++                found = true;
++            }
++        }
++
++        if( !found )
++            aMissing.push_back( ref );
++    }
++
++    return out;
++}
++
++inline LSEQ layers( BOARD* aBoard, const json& aNames, json& aUnknown )
++{
++    LSEQ seq;
++
++    for( const std::string& name : strings( aNames ) )
++    {
++        PCB_LAYER_ID id = aBoard->GetLayerID( wx( name ) );
++
++        if( id == UNDEFINED_LAYER )
++            aUnknown.push_back( name );
++        else
++            seq.push_back( id );
++    }
++
++    return seq;
++}
++
++// ── reads ──────────────────────────────────────────────────────────────────────────────────
++
++// DRC as DRC_TOOL::RunTests and PCBNEW_JOBS_HANDLER::JobExportDrc run it.
++inline json drc( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    BOARD*        board = fr->GetBoard();
++    TOOL_MANAGER* tm = fr->GetToolManager();
++    DRC_TOOL*     drcTool = tm->GetTool<DRC_TOOL>();
++
++    if( drcTool && drcTool->IsDRCRunning() )
++        return fail( "BUSY", "KiCad's DRC is already running: wait for it" );
++
++    if( aReq.value( "refill_zones", false ) )
++    {
++        if( PCBJAM_READ_ONLY::IsReadOnly() )
++            return fail( "READ_ONLY", "Zones cannot be refilled in a read-only session: run without refill_zones" );
++
++        if( ZONE_FILLER_TOOL* filler = tm->GetTool<ZONE_FILLER_TOOL>() )
++            filler->FillAllZones( fr );
++    }
++
++    std::shared_ptr<DRC_ENGINE> engine = board->GetDesignSettings().m_DRCEngine;
++    NETLIST                     netlist;
++    bool                        parity = aReq.value( "parity", true );
++    json                        parityProblem;
++
++    engine->SetDrawingSheet( fr->GetCanvas()->GetDrawingSheet() );
++
++    if( parity )
++    {
++        // The schematic's netlist as Update PCB gets it (fetchNetlist, pcbnew_embind.cpp).
++        parityProblem = fetchNetlist( fr, netlist );
++        parity = parityProblem.is_null();
++        engine->SetSchematicNetlist( parity ? &netlist : nullptr );
++    }
++    else
++    {
++        engine->SetSchematicNetlist( nullptr );
++    }
++
++    BOARD_COMMIT commit( fr );
++
++    engine->SetProgressReporter( nullptr );
++    engine->SetViolationHandler(
++            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
++                 const std::function<void( PCB_MARKER* )>& aPathGenerator )
++            {
++                PCB_MARKER* marker = new PCB_MARKER( aItem, aPos, aLayer );
++                aPathGenerator( marker );
++                commit.Add( marker );
++            } );
++
++    board->RecordDRCExclusions();
++    board->DeleteMARKERs( true, true );
++    engine->RunTests( EDA_UNITS::MM, aReq.value( "all_track_errors", false ), parity, &commit );
++    engine->ClearViolationHandler();
++    engine->SetSchematicNetlist( nullptr );     // `netlist` ends with this call
++
++    commit.Push( _( "DRC" ), SKIP_UNDO | SKIP_SET_DIRTY );
++    fr->ResolveDRCExclusions( false );
++    fr->GetCanvas()->Refresh();
++
++    const int severities = RPT_SEVERITY_ERROR | RPT_SEVERITY_WARNING | RPT_SEVERITY_EXCLUSION;
++    auto markers = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_DRC,
++                                                         MARKER_BASE::MARKER_DRAWING_SHEET );
++    auto ratsnest = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_RATSNEST );
++    auto parityItems = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_PARITY );
++    markers->SetSeverities( severities );
++    ratsnest->SetSeverities( severities );
++    parityItems->SetSeverities( severities );
++
++    const wxString path = outDir( aOperation ) + wxS( "/drc.json" );
++    DRC_REPORT     writer( board, EDA_UNITS::MM, markers, ratsnest, parityItems );
++
++    if( !writer.WriteJsonReport( path ) )
++        return fail( "FAILED", "KiCad could not write the DRC report" );
++
++    json report = json::parse( readText( path ), nullptr, false );
++
++    if( report.is_discarded() )
++        return fail( "FAILED", "KiCad's DRC report could not be read" );
++
++    int errors = 0, warnings = 0, excluded = 0;
++
++    for( const char* key : { "violations", "unconnected_items", "schematic_parity" } )
++        countViolations( report.value( key, json::array() ), errors, warnings, excluded );
++
++    json out{ { "kind", "drc" },
++              { "summary", summary( errors, warnings, excluded ) },
++              { "counts", { { "violations", report.value( "violations", json::array() ).size() },
++                            { "unconnected_items", report.value( "unconnected_items", json::array() ).size() },
++                            { "schematic_parity", report.value( "schematic_parity", json::array() ).size() } } },
++              { "parity_checked", parity },
++              { "report", report } };
++
++    if( !parityProblem.is_null() )
++        out["parity_problem"] = parityProblem.value( "error", "" );
++
++    return done( out );
++}
++
++inline json boardStats( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    BOARD*                   board = fr->GetBoard();
++    BOARD_STATISTICS_DATA    data;
++    BOARD_STATISTICS_OPTIONS options;
++    options.excludeFootprintsWithoutPads = aReq.value( "exclude_footprints_without_pads", false );
++    options.subtractHolesFromBoardArea = aReq.value( "subtract_holes_from_board_area", false );
++    options.subtractHolesFromCopperAreas = aReq.value( "subtract_holes_from_copper_areas", false );
++
++    InitializeBoardStatisticsData( data );
++    ComputeBoardStatistics( board, options, data );
++
++    UNITS_PROVIDER units( pcbIUScale, EDA_UNITS::MM );
++    wxFileName     boardFile( board->GetFileName() );
++    const wxString text = FormatBoardStatisticsJson( data, board, units, fr->Prj().GetProjectName(),
++                                                     boardFile.GetName() );
++    json stats = json::parse( u8( text ), nullptr, false );
++
++    if( stats.is_discarded() )
++        return fail( "FAILED", "KiCad's board statistics could not be read" );
++
++    return done( json{ { "kind", "board_stats" }, { "stats", stats } } );
++}
++
++// The Net Inspector's numbers (PCB_NET_INSPECTOR_PANEL::calculateNets), one net after the other.
++inline json netLengths( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    BOARD*                    board = fr->GetBoard();
++    LENGTH_DELAY_CALCULATION* calc = board->GetLengthCalculation();
++    std::vector<std::string>  patterns = strings( aReq.value( "nets", json::array() ) );
++
++    std::map<int, std::vector<LENGTH_DELAY_CALCULATION_ITEM>> items;
++
++    auto take = [&]( BOARD_CONNECTED_ITEM* aItem )
++    {
++        if( aItem->GetNetCode() <= 0 )
++            return;
++
++        LENGTH_DELAY_CALCULATION_ITEM item = calc->GetLengthCalculationItem( aItem );
++
++        if( item.Type() != LENGTH_DELAY_CALCULATION_ITEM::TYPE::UNKNOWN )
++            items[aItem->GetNetCode()].emplace_back( std::move( item ) );
++    };
++
++    for( PCB_TRACK* track : board->Tracks() )
++        take( track );
++
++    for( FOOTPRINT* fp : board->Footprints() )
++    {
++        for( PAD* pad : fp->Pads() )
++            take( pad );
++    }
++
++    constexpr PATH_OPTIMISATIONS opts = { .OptimiseVias = true,
++                                          .MergeTracks = true,
++                                          .OptimiseTracesInPads = true,
++                                          .InferViaInPad = false };
++
++    std::map<int, double> totals;
++    json                  nets = json::array();
++
++    for( auto& [netCode, netItems] : items )
++    {
++        NETINFO_ITEM* net = board->FindNet( netCode );
++
++        if( !net )
++            continue;
++
++        bool wanted = patterns.empty();
++
++        for( const std::string& p : patterns )
++            wanted = wanted || matches( wx( p ), net->GetNetname() );
++
++        if( !wanted )
++            continue;
++
++        LENGTH_DELAY_STATS stats = calc->CalculateLengthDetails( netItems, opts, nullptr, nullptr,
++                                                                 LENGTH_DELAY_LAYER_OPT::WITH_LAYER_DETAIL,
++                                                                 LENGTH_DELAY_DOMAIN_OPT::NO_DELAY_DETAIL );
++        json perLayer = json::object();
++
++        if( stats.LayerLengths )
++        {
++            for( const auto& [layer, length] : *stats.LayerLengths )
++                perLayer[u8( board->GetLayerName( layer ) )] = mm( length );
++        }
++
++        totals[netCode] = mm( stats.TotalLength() );
++        nets.push_back( { { "net", u8( net->GetNetname() ) },
++                          { "netclass", u8( net->GetNetClass() ? net->GetNetClass()->GetName() : wxString() ) },
++                          { "pads", stats.NumPads },
++                          { "vias", stats.NumVias },
++                          { "track_mm", mm( stats.TrackLength ) },
++                          { "via_mm", mm( stats.ViaLength ) },
++                          { "pad_to_die_mm", mm( stats.PadToDieLength ) },
++                          { "total_mm", mm( stats.TotalLength() ) },
++                          { "layers_mm", perLayer } } );
++    }
++
++    json             pairs = json::array();
++    std::set<int>    seen;
++
++    for( auto& [netCode, total] : totals )
++    {
++        NETINFO_ITEM* net = board->FindNet( netCode );
++        int           p = 0, n = 0;
++
++        if( !net || seen.count( netCode ) || !DRC_ENGINE::IsNetADiffPair( board, net, p, n ) )
++            continue;
++
++        seen.insert( p );
++        seen.insert( n );
++
++        if( !totals.count( p ) || !totals.count( n ) )
++            continue;
++
++        pairs.push_back( { { "positive", u8( board->FindNet( p )->GetNetname() ) },
++                           { "negative", u8( board->FindNet( n )->GetNetname() ) },
++                           { "positive_mm", totals[p] },
++                           { "negative_mm", totals[n] },
++                           { "skew_mm", std::abs( totals[p] - totals[n] ) } } );
++    }
++
++    return done( json{ { "kind", "net_lengths" }, { "count", nets.size() }, { "nets", nets },
++                       { "diff_pairs", pairs } } );
++}
++
++inline json zones( PCB_EDIT_FRAME* fr )
++{
++    BOARD* board = fr->GetBoard();
++    json   out = json::array();
++
++    for( ZONE* zone : board->Zones() )
++    {
++        json layerNames = json::array();
++
++        for( PCB_LAYER_ID layer : zone->GetLayerSet().Seq() )
++            layerNames.push_back( u8( board->GetLayerName( layer ) ) );
++
++        out.push_back( { { "uuid", u8( zone->m_Uuid.AsString() ) },
++                         { "name", u8( zone->GetZoneName() ) },
++                         { "net", u8( zone->GetNetname() ) },
++                         { "layers", layerNames },
++                         { "rule_area", zone->GetIsRuleArea() },
++                         { "filled", zone->IsFilled() },
++                         { "priority", (int) zone->GetAssignedPriority() },
++                         { "outline_area_mm2", zone->GetOutlineArea() / ( pcbIUScale.IU_PER_MM * pcbIUScale.IU_PER_MM ) },
++                         { "filled_area_mm2", zone->GetFilledArea() / ( pcbIUScale.IU_PER_MM * pcbIUScale.IU_PER_MM ) } } );
++    }
++
++    return done( json{ { "kind", "zones" }, { "zones", out }, { "fills_dirty", fr->m_ZoneFillsDirty } } );
++}
++
++inline json netclassJson( const std::shared_ptr<NETCLASS>& aClass )
++{
++    auto opt = [&]( bool aHas, int aValue ) -> json { return aHas ? json( mm( aValue ) ) : json(); };
++    return json{ { "description", u8( aClass->GetDescription() ) },
++                 { "clearance", opt( aClass->HasClearance(), aClass->GetClearance() ) },
++                 { "track_width", opt( aClass->HasTrackWidth(), aClass->GetTrackWidth() ) },
++                 { "via_diameter", opt( aClass->HasViaDiameter(), aClass->GetViaDiameter() ) },
++                 { "via_drill", opt( aClass->HasViaDrill(), aClass->GetViaDrill() ) },
++                 { "uvia_diameter", opt( aClass->HasuViaDiameter(), aClass->GetuViaDiameter() ) },
++                 { "uvia_drill", opt( aClass->HasuViaDrill(), aClass->GetuViaDrill() ) },
++                 { "dp_width", opt( aClass->HasDiffPairWidth(), aClass->GetDiffPairWidth() ) },
++                 { "dp_gap", opt( aClass->HasDiffPairGap(), aClass->GetDiffPairGap() ) },
++                 { "dp_via_gap", opt( aClass->HasDiffPairViaGap(), aClass->GetDiffPairViaGap() ) } };
++}
++
++// The rule fields board_setup reads and board_setup_set writes (mm), Board Setup > Constraints.
++inline std::vector<std::pair<const char*, int BOARD_DESIGN_SETTINGS::*>> ruleFields()
++{
++    return { { "min_clearance", &BOARD_DESIGN_SETTINGS::m_MinClearance },
++             { "min_connection", &BOARD_DESIGN_SETTINGS::m_MinConn },
++             { "min_track_width", &BOARD_DESIGN_SETTINGS::m_TrackMinWidth },
++             { "min_via_annular_width", &BOARD_DESIGN_SETTINGS::m_ViasMinAnnularWidth },
++             { "min_via_diameter", &BOARD_DESIGN_SETTINGS::m_ViasMinSize },
++             { "min_through_hole", &BOARD_DESIGN_SETTINGS::m_MinThroughDrill },
++             { "min_uvia_diameter", &BOARD_DESIGN_SETTINGS::m_MicroViasMinSize },
++             { "min_uvia_drill", &BOARD_DESIGN_SETTINGS::m_MicroViasMinDrill },
++             { "copper_edge_clearance", &BOARD_DESIGN_SETTINGS::m_CopperEdgeClearance },
++             { "hole_clearance", &BOARD_DESIGN_SETTINGS::m_HoleClearance },
++             { "hole_to_hole", &BOARD_DESIGN_SETTINGS::m_HoleToHoleMin },
++             { "silk_clearance", &BOARD_DESIGN_SETTINGS::m_SilkClearance },
++             { "min_silk_text_height", &BOARD_DESIGN_SETTINGS::m_MinSilkTextHeight },
++             { "min_silk_text_thickness", &BOARD_DESIGN_SETTINGS::m_MinSilkTextThickness },
++             { "solder_mask_expansion", &BOARD_DESIGN_SETTINGS::m_SolderMaskExpansion },
++             { "solder_mask_min_width", &BOARD_DESIGN_SETTINGS::m_SolderMaskMinWidth },
++             { "solder_mask_to_copper", &BOARD_DESIGN_SETTINGS::m_SolderMaskToCopperClearance },
++             { "solder_paste_margin", &BOARD_DESIGN_SETTINGS::m_SolderPasteMargin } };
++}
++
++inline json boardSetup( PCB_EDIT_FRAME* fr )
++{
++    BOARD*                 board = fr->GetBoard();
++    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
++    json                   rules = json::object();
++
++    for( const auto& [name, field] : ruleFields() )
++        rules[name] = mm( bds.*field );
++
++    // The first entry of each list is the netclass value (board_design_settings.h): left out.
++    json tracks = json::array(), vias = json::array(), pairs = json::array();
++
++    for( size_t i = 1; i < bds.m_TrackWidthList.size(); i++ )
++        tracks.push_back( mm( bds.m_TrackWidthList[i] ) );
++
++    for( size_t i = 1; i < bds.m_ViasDimensionsList.size(); i++ )
++        vias.push_back( { { "diameter", mm( bds.m_ViasDimensionsList[i].m_Diameter ) },
++                          { "drill", mm( bds.m_ViasDimensionsList[i].m_Drill ) } } );
++
++    for( size_t i = 1; i < bds.m_DiffPairDimensionsList.size(); i++ )
++        pairs.push_back( { { "width", mm( bds.m_DiffPairDimensionsList[i].m_Width ) },
++                           { "gap", mm( bds.m_DiffPairDimensionsList[i].m_Gap ) },
++                           { "via_gap", mm( bds.m_DiffPairDimensionsList[i].m_ViaGap ) } } );
++
++    std::shared_ptr<NET_SETTINGS> ns = bds.m_NetSettings;
++    json classes = json::object(), patterns = json::array();
++    classes["Default"] = netclassJson( ns->GetDefaultNetclass() );
++
++    for( const auto& [name, nc] : ns->GetNetclasses() )
++        classes[u8( name )] = netclassJson( nc );
++
++    for( const auto& [matcher, className] : ns->GetNetclassPatternAssignments() )
++        patterns.push_back( { { "pattern", u8( matcher->GetPattern() ) }, { "netclass", u8( className ) } } );
++
++    json layersOut = json::array();
++
++    for( PCB_LAYER_ID layer : board->GetEnabledLayers().UIOrder() )
++        layersOut.push_back( { { "id", u8( LayerName( layer ) ) }, { "name", u8( board->GetLayerName( layer ) ) } } );
++
++    json stack = json::array();
++
++    for( BOARD_STACKUP_ITEM* item : bds.GetStackupDescriptor().GetList() )
++    {
++        stack.push_back( { { "type", u8( item->GetTypeName() ) },
++                           { "layer", item->GetBrdLayerId() != UNDEFINED_LAYER
++                                              ? u8( board->GetLayerName( item->GetBrdLayerId() ) ) : "" },
++                           { "thickness_mm", mm( item->GetThickness() ) },
++                           { "material", u8( item->GetMaterial() ) },
++                           { "epsilon_r", item->GetEpsilonR() } } );
++    }
++
++    return done( json{ { "kind", "board_setup" },
++                       { "rules_mm", rules },
++                       { "track_widths_mm", tracks },
++                       { "vias_mm", vias },
++                       { "diff_pairs_mm", pairs },
++                       { "netclasses_mm", classes },
++                       { "netclass_patterns", patterns },
++                       { "copper_layers", board->GetCopperLayerCount() },
++                       { "board_thickness_mm", mm( bds.GetBoardThickness() ) },
++                       { "layers", layersOut },
++                       { "stackup", stack },
++                       { "note", "Edit with board_setup_set; the layer count and stackup are changed in Board Setup by the user" } } );
++}
++
++// ── changes ────────────────────────────────────────────────────────────────────────────────
++
++inline void beforeChange()
++{
++    // Local intent from before this change reaches the shared document as its own diff first
++    // (as doPluginEdit).
++    if( g_flushScheduled )
++        flushDiff();
++}
++
++inline json footprintInfo( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    LIB_ID id;
++
++    if( id.Parse( wx( aReq.value( "footprint", "" ) ) ) >= 0 || !id.IsValid() )
++        return fail( "INVALID", "Give the footprint as LIBRARY:FOOTPRINT" );
++
++    std::unique_ptr<FOOTPRINT> fp( fr->LoadFootprint( id ) );
++
++    if( !fp )
++        return fail( "NOT_FOUND", "No footprint " + aReq.value( "footprint", "" ) + " in the libraries" );
++
++    json pads = json::array();
++
++    for( PAD* pad : fp->Pads() )
++    {
++        if( pads.size() < 400 )
++            pads.push_back( { { "number", u8( pad->GetNumber() ) },
++                              { "x", mm( pad->GetFPRelativePosition().x ) },
++                              { "y", mm( pad->GetFPRelativePosition().y ) } } );
++    }
++
++    return done( json{ { "kind", "footprint_info" },
++                       { "footprint", u8( id.Format() ) },
++                       { "description", u8( fp->GetLibDescription() ) },
++                       { "keywords", u8( fp->GetKeywords() ) },
++                       { "pad_count", fp->GetPadCount() },
++                       { "unique_pads", fp->GetUniquePadCount() },
++                       { "smd", ( fp->GetAttributes() & FP_SMD ) != 0 },
++                       { "through_hole", ( fp->GetAttributes() & FP_THROUGH_HOLE ) != 0 },
++                       { "pads", pads } } );
++}
++
++// EDIT_TOOL::Flip on footprints, each around its own anchor (a single-item flip there).
++inline json flip( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    BOARD*                  board = fr->GetBoard();
++    json                    missing = json::array(), held = json::array(), locked = json::array();
++    std::vector<FOOTPRINT*> fps = byRefs( board, strings( aReq.value( "refs", json::array() ) ), missing );
++
++    for( FOOTPRINT* fp : fps )
++    {
++        if( pluginHeld( fp ) )
++            held.push_back( u8( fp->GetReference() ) );
++        else if( fp->IsLocked() && !aReq.value( "force", false ) )
++            locked.push_back( u8( fp->GetReference() ) );
++    }
++
++    if( !missing.empty() )
++        return fail( "MISSING", "Not on the board: " + missing.dump() );
++
++    if( !held.empty() )
++        return fail( "HELD", "A collaborator is editing " + held.dump() + ": ask them, or leave these" );
++
++    if( !locked.empty() )
++        return fail( "LOCKED", "Locked footprints " + locked.dump() + ": ask the user, or pass force: true" );
++
++    if( fps.empty() )
++        return fail( "INVALID", "Give refs" );
++
++    const FLIP_DIRECTION direction = fr->GetPcbNewSettings()->m_FlipDirection;
++    BOARD_COMMIT         commit( fr );
++    json                 flipped = json::array();
++
++    for( FOOTPRINT* fp : fps )
++    {
++        commit.Modify( fp, nullptr, RECURSE_MODE::RECURSE );
++        fp->Flip( fp->GetPosition(), direction );
++        fp->Normalize();
++        fp->InvalidateComponentClassCache();
++        flipped.push_back( footprintBrief( fp ) );
++    }
++
++    commit.Push( _( "Change Side / Flip" ) );
++    fr->GetCanvas()->Refresh();
++    return done( json{ { "kind", "flip" }, { "footprints", flipped } } );
++}
++
++// DIALOG_EXCHANGE_FOOTPRINTS::processFootprint for each footprint, as pcbUpdateFromLibrary does.
++inline json changeFootprint( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    BOARD* board = fr->GetBoard();
++    LIB_ID newId;
++    const std::string given = aReq.value( "footprint", "" );
++
++    if( !given.empty() && ( newId.Parse( wx( given ) ) >= 0 || !newId.IsValid() ) )
++        return fail( "INVALID", "Give the footprint as LIBRARY:FOOTPRINT" );
++
++    json                    missing = json::array(), held = json::array();
++    std::vector<FOOTPRINT*> fps = byRefs( board, strings( aReq.value( "refs", json::array() ) ), missing );
++
++    for( FOOTPRINT* fp : fps )
++    {
++        if( pluginHeld( fp ) )
++            held.push_back( u8( fp->GetReference() ) );
++    }
++
++    if( !missing.empty() )
++        return fail( "MISSING", "Not on the board: " + missing.dump() );
++
++    if( !held.empty() )
++        return fail( "HELD", "A collaborator is editing " + held.dump() + ": ask them, or leave these" );
++
++    if( fps.empty() )
++        return fail( "INVALID", "Give refs" );
++
++    // The dialog's options; defaults as the dialog's (reset everything to the library's).
++    const bool removeExtra = aReq.value( "remove_extra_texts", true );
++    const bool resetLayers = aReq.value( "reset_text_layers", true );
++    const bool resetEffects = aReq.value( "reset_text_effects", true );
++    const bool resetPositions = aReq.value( "reset_text_positions", true );
++    const bool resetContent = aReq.value( "reset_text_content", true );
++    const bool resetFab = aReq.value( "reset_fabrication_attrs", true );
++    const bool resetClearance = aReq.value( "reset_clearance_overrides", true );
++    const bool reset3D = aReq.value( "reset_3d_models", true );
++
++    BOARD_COMMIT commit( fr );
++    json         changed = json::array(), unchanged = json::array(), notFound = json::array();
++
++    // Reverse: ExchangeFootprint appends the replacement at the end of the list (as
++    // pcbUpdateFromLibrary).
++    for( auto it = fps.rbegin(); it != fps.rend(); ++it )
++    {
++        FOOTPRINT*   fp = *it;
++        const LIB_ID id = given.empty() ? fp->GetFPID() : newId;
++        const std::string ref = u8( fp->GetReference() );
++        FOOTPRINT*   fresh = fr->LoadFootprint( id );
++
++        if( !fresh )
++        {
++            notFound.push_back( ref + ": " + u8( id.Format() ) );
++            continue;
++        }
++
++        bool updated = !given.empty() || fp->FootprintNeedsUpdate( fresh );
++        fr->ExchangeFootprint( fp, fresh, commit, removeExtra, resetLayers, resetEffects, resetPositions,
++                               resetContent, resetFab, resetClearance, reset3D, &updated );
++        ( updated ? changed : unchanged ).push_back( ref );
++    }
++
++    if( changed.empty() && unchanged.empty() )
++    {
++        commit.Revert();
++        return fail( "NOT_FOUND", "No library footprint found: " + notFound.dump() );
++    }
++
++    commit.Push( given.empty() ? _( "Update Footprint" ) : _( "Change Footprint" ) );
++    fr->GetCanvas()->Refresh();
++    return done( json{ { "kind", "change_footprint" },
++                       { "changed", changed },
++                       { "unchanged", unchanged },
++                       { "not_found", notFound },
++                       { "footprint", given } } );
++}
++
++// BOARD_EDITOR_CONTROL::PlaceFootprint's body, at a given place instead of the cursor.
++inline json addFootprint( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    BOARD* board = fr->GetBoard();
++    LIB_ID id;
++
++    if( id.Parse( wx( aReq.value( "footprint", "" ) ) ) >= 0 || !id.IsValid() )
++        return fail( "INVALID", "Give the footprint as LIBRARY:FOOTPRINT" );
++
++    if( !aReq.contains( "x" ) || !aReq.contains( "y" ) || !aReq["x"].is_number() || !aReq["y"].is_number() )
++        return fail( "INVALID", "Give x and y in mm" );
++
++    FOOTPRINT* fp = fr->LoadFootprint( id );
++
++    if( !fp )
++        return fail( "NOT_FOUND", "No footprint " + aReq.value( "footprint", "" ) + " in the libraries" );
++
++    fp->SetLink( niluuid );
++    fp->SetParent( board );
++    board->UpdateUserUnits( fp, fr->GetCanvas()->GetView() );
++
++    for( PAD* pad : fp->Pads() )
++    {
++        pad->SetLocalRatsnestVisible( fr->GetPcbNewSettings()->m_Display.m_ShowGlobalRatsnest );
++        pad->SetNetCode( 0 );   // pads in the library have orphaned nets
++    }
++
++    const FLIP_DIRECTION direction = fr->GetPcbNewSettings()->m_FlipDirection;
++
++    if( fp->IsFlipped() )
++        fp->Flip( fp->GetPosition(), direction );
++
++    fp->SetOrientation( ANGLE_0 );
++    fp->SetPosition( VECTOR2I( iu( aReq["x"].get<double>() ), iu( aReq["y"].get<double>() ) ) );
++
++    if( aReq.contains( "ref" ) && aReq["ref"].is_string() )
++        fp->SetReference( wx( aReq["ref"].get<std::string>() ) );
++
++    if( aReq.contains( "value" ) && aReq["value"].is_string() )
++        fp->SetValue( wx( aReq["value"].get<std::string>() ) );
++
++    if( aReq.contains( "fields" ) && aReq["fields"].is_object() )
++    {
++        for( const auto& [name, value] : aReq["fields"].items() )
++        {
++            if( !value.is_string() )
++                continue;
++
++            if( PCB_FIELD* field = fp->GetField( wx( name ) ) )
++            {
++                field->SetText( wx( value.get<std::string>() ) );
++            }
++            else
++            {
++                PCB_FIELD* added = new PCB_FIELD( fp, FIELD_T::USER, wx( name ) );
++                added->SetText( wx( value.get<std::string>() ) );
++                added->SetVisible( false );
++                added->SetLayer( fp->Value().GetLayer() );
++                added->SetPosition( fp->Value().GetPosition() );
++                fp->Add( added );
++            }
++        }
++    }
++
++    if( aReq.value( "rotation", 0.0 ) != 0.0 )
++        fp->SetOrientation( EDA_ANGLE( aReq.value( "rotation", 0.0 ), DEGREES_T ) );
++
++    if( aReq.value( "side", "top" ) == "bottom" )
++        fp->Flip( fp->GetPosition(), direction );
++
++    BOARD_COMMIT commit( fr );
++    commit.Add( fp );
++    commit.Push( _( "Place Footprint" ) );
++    fr->GetCanvas()->Refresh();
++
++    return done( json{ { "kind", "add_footprint" }, { "footprint", footprintBrief( fp ) },
++                       { "note", "Not connected to the schematic: its pads have no nets until Update PCB from Schematic links a symbol with this reference" } } );
++}
++
++inline json fillZones( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    ZONE_FILLER_TOOL* filler = fr->GetToolManager()->GetTool<ZONE_FILLER_TOOL>();
++
++    if( !filler )
++        return fail( "FAILED", "The zone filler is not available" );
++
++    if( filler->IsBusy() )
++        return fail( "BUSY", "Zones are being filled already" );
++
++    if( aReq.value( "unfill", false ) )
++    {
++        // ZONE_FILLER_TOOL::ZoneUnfillAll's body.
++        BOARD_COMMIT commit( fr );
++
++        for( ZONE* zone : fr->GetBoard()->Zones() )
++        {
++            commit.Modify( zone );
++            zone->UnFill();
++        }
++
++        commit.Push( _( "Unfill All Zones" ), ZONE_FILL_OP );
++        fr->GetCanvas()->Refresh();
++    }
++    else
++    {
++        filler->FillAllZones( fr );
++    }
++
++    json out = zones( fr );
++    out["kind"] = aReq.value( "unfill", false ) ? "unfill_zones" : "fill_zones";
++    return out;
++}
++
++inline bool setNetclassValue( const std::shared_ptr<NETCLASS>& aClass, const std::string& aKey, const json& aValue )
++{
++    // null clears an override (the Default class's values cannot be cleared).
++    std::optional<int> v;
++
++    if( aValue.is_number() )
++        v = iu( aValue.get<double>() );
++    else if( !aValue.is_null() )
++        return false;
++
++    if( aKey == "clearance" ) aClass->SetClearance( v );
++    else if( aKey == "track_width" ) aClass->SetTrackWidth( v );
++    else if( aKey == "via_diameter" ) aClass->SetViaDiameter( v );
++    else if( aKey == "via_drill" ) aClass->SetViaDrill( v );
++    else if( aKey == "uvia_diameter" ) aClass->SetuViaDiameter( v );
++    else if( aKey == "uvia_drill" ) aClass->SetuViaDrill( v );
++    else if( aKey == "dp_width" ) aClass->SetDiffPairWidth( v );
++    else if( aKey == "dp_gap" ) aClass->SetDiffPairGap( v );
++    else if( aKey == "dp_via_gap" ) aClass->SetDiffPairViaGap( v );
++    else if( aKey == "description" && aValue.is_string() ) aClass->SetDescription( wx( aValue.get<std::string>() ) );
++    else return false;
++
++    return true;
++}
++
++// Board Setup's changes without its dialog, then what ShowBoardSetupDialog does after OK.
++// Settings are not board items: no undo step (as Board Setup). OnModify() makes PCBJam's bridge
++// send the board header and the project settings to collaborators and to the project file.
++inline json boardSetupSet( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    BOARD*                 board = fr->GetBoard();
++    BOARD_DESIGN_SETTINGS& bds = board->GetDesignSettings();
++    json                   unknown = json::array();
++    std::vector<std::string> changes;
++
++    if( aReq.contains( "rules" ) && aReq["rules"].is_object() )
++    {
++        for( const auto& [key, value] : aReq["rules"].items() )
++        {
++            bool known = false;
++
++            for( const auto& [name, field] : ruleFields() )
++            {
++                if( key == name && value.is_number() )
++                {
++                    bds.*field = iu( value.get<double>() );
++                    known = true;
++                    changes.push_back( key );
++                }
++            }
++
++            if( !known )
++                unknown.push_back( "rules." + key );
++        }
++    }
++
++    if( aReq.contains( "track_widths" ) && aReq["track_widths"].is_array() )
++    {
++        std::vector<int> list{ bds.m_TrackWidthList.empty() ? 0 : bds.m_TrackWidthList[0] };
++
++        for( const json& w : aReq["track_widths"] )
++        {
++            if( w.is_number() )
++                list.push_back( iu( w.get<double>() ) );
++        }
++
++        std::sort( list.begin() + 1, list.end() );
++        bds.m_TrackWidthList = list;
++        changes.push_back( "track_widths" );
++    }
++
++    if( aReq.contains( "vias" ) && aReq["vias"].is_array() )
++    {
++        std::vector<VIA_DIMENSION> list;
++        list.push_back( bds.m_ViasDimensionsList.empty() ? VIA_DIMENSION() : bds.m_ViasDimensionsList[0] );
++
++        for( const json& v : aReq["vias"] )
++        {
++            if( v.is_object() && v.value( "diameter", json() ).is_number() && v.value( "drill", json() ).is_number() )
++                list.emplace_back( iu( v["diameter"].get<double>() ), iu( v["drill"].get<double>() ) );
++        }
++
++        std::sort( list.begin() + 1, list.end() );
++        bds.m_ViasDimensionsList = list;
++        changes.push_back( "vias" );
++    }
++
++    if( aReq.contains( "diff_pairs" ) && aReq["diff_pairs"].is_array() )
++    {
++        std::vector<DIFF_PAIR_DIMENSION> list;
++        list.push_back( bds.m_DiffPairDimensionsList.empty() ? DIFF_PAIR_DIMENSION() : bds.m_DiffPairDimensionsList[0] );
++
++        for( const json& d : aReq["diff_pairs"] )
++        {
++            if( d.is_object() && d.value( "width", json() ).is_number() && d.value( "gap", json() ).is_number() )
++                list.emplace_back( iu( d["width"].get<double>() ), iu( d["gap"].get<double>() ),
++                                   d.value( "via_gap", json() ).is_number() ? iu( d["via_gap"].get<double>() ) : 0 );
++        }
++
++        std::sort( list.begin() + 1, list.end() );
++        bds.m_DiffPairDimensionsList = list;
++        changes.push_back( "diff_pairs" );
++    }
++
++    std::shared_ptr<NET_SETTINGS> ns = bds.m_NetSettings;
++
++    for( const std::string& name : strings( aReq.value( "remove_netclasses", json::array() ) ) )
++    {
++        std::map<wxString, std::shared_ptr<NETCLASS>> classes = ns->GetNetclasses();
++
++        if( classes.erase( wx( name ) ) )
++        {
++            ns->SetNetclasses( classes );
++            changes.push_back( "remove " + name );
++        }
++    }
++
++    if( aReq.contains( "netclasses" ) && aReq["netclasses"].is_object() )
++    {
++        for( const auto& [name, values] : aReq["netclasses"].items() )
++        {
++            if( !values.is_object() )
++                continue;
++
++            std::shared_ptr<NETCLASS> nc;
++
++            if( name == "Default" )
++            {
++                nc = ns->GetDefaultNetclass();
++            }
++            else if( ns->HasNetclass( wx( name ) ) )
++            {
++                nc = ns->GetNetClassByName( wx( name ) );
++            }
++            else
++            {
++                nc = std::make_shared<NETCLASS>( wx( name ) );
++                ns->SetNetclass( wx( name ), nc );
++            }
++
++            for( const auto& [key, value] : values.items() )
++            {
++                if( name == "Default" && value.is_null() )
++                    unknown.push_back( "netclasses.Default." + key + " (the Default class needs a value)" );
++                else if( !setNetclassValue( nc, key, value ) )
++                    unknown.push_back( "netclasses." + name + "." + key );
++            }
++
++            changes.push_back( "netclass " + name );
++        }
++    }
++
++    if( aReq.contains( "netclass_patterns" ) && aReq["netclass_patterns"].is_array() )
++    {
++        ns->ClearNetclassPatternAssignments();
++
++        for( const json& p : aReq["netclass_patterns"] )
++        {
++            if( p.is_object() && p.value( "pattern", json() ).is_string() && p.value( "netclass", json() ).is_string() )
++                ns->SetNetclassPatternAssignment( wx( p["pattern"].get<std::string>() ), wx( p["netclass"].get<std::string>() ) );
++        }
++
++        changes.push_back( "netclass_patterns" );
++    }
++
++    if( aReq.contains( "board_thickness" ) && aReq["board_thickness"].is_number() )
++    {
++        bds.SetBoardThickness( iu( aReq["board_thickness"].get<double>() ) );
++        changes.push_back( "board_thickness" );
++    }
++
++    if( changes.empty() )
++        return fail( "INVALID", "Nothing to change: give rules, track_widths, vias, diff_pairs, netclasses, netclass_patterns, remove_netclasses or board_thickness" );
++
++    ns->ClearAllCaches();
++
++    // ShowBoardSetupDialog after OK (pcb_edit_frame.cpp).
++    board->SynchronizeTuningProfileProperties();
++    board->SynchronizeNetsAndNetClasses( true );
++    board->SynchronizeComponentClasses( std::unordered_set<wxString>() );
++    fr->OnModify();
++    fr->Prj().IncrementNetclassesTicker();
++    board->InitializeClearanceCache();
++    fr->GetCanvas()->Refresh();
++    fr->UpdateUserInterface();
++    static_cast<EDA_DRAW_FRAME*>( fr )->ReCreateAuxiliaryToolbar();   // protected in PCB_EDIT_FRAME
++    fr->GetToolManager()->ResetTools( TOOL_BASE::MODEL_RELOAD );
++
++    TOOL_EVENT toolEvent( TC_COMMAND, TA_MODEL_CHANGE, AS_ACTIVE );
++    toolEvent.SetHasPosition( false );
++    fr->GetToolManager()->ProcessEvent( toolEvent );
++
++    json out = boardSetup( fr );
++    out["kind"] = "board_setup_set";
++    out["changed"] = changes;
++
++    if( !unknown.empty() )
++        out["ignored"] = unknown;
++
++    out["note"] = "Board settings have no undo step (as Board Setup); ecad_drc checks the board against them";
++    return out;
++}
++
++// ── outputs ────────────────────────────────────────────────────────────────────────────────
++
++inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    BOARD*            board = fr->GetBoard();
++    const std::string kind = aReq.value( "kind", "" );
++    const wxString    dir = outDir( aOperation );
++    const wxString    stem = wxFileName( board->GetFileName() ).GetName().IsEmpty()
++                                     ? wxString( wxS( "board" ) )
++                                     : wxFileName( board->GetFileName() ).GetName();
++    LINE_REPORTER     reporter;
++    json              unknownLayers = json::array();
++    json              opts = aReq.value( "options", json::object() );
++
++    if( !opts.is_object() )
++        opts = json::object();
++
++    if( kind == "pdf" || kind == "svg" )
++    {
++        LSEQ plotLayers = layers( board, aReq.value( "layers", json::array() ), unknownLayers );
++
++        if( plotLayers.empty() )
++            plotLayers = { F_Cu, B_Cu, F_SilkS, B_SilkS, F_Mask, B_Mask, Edge_Cuts };
++
++        LSEQ common = layers( board, opts.value( "common_layers", json::array() ), unknownLayers );
++
++        if( !unknownLayers.empty() )
++            return fail( "INVALID", "Unknown layers " + unknownLayers.dump() + ": ecad_board_setup lists them" );
++
++        PCB_PLOT_PARAMS plotOpts;
++        const wxString  path = dir + wxS( "/" ) + stem + ( kind == "pdf" ? wxS( ".pdf" ) : wxS( ".svg" ) );
++        bool            ok = false;
++
++        if( kind == "pdf" )
++        {
++            JOB_EXPORT_PCB_PDF job;
++            job.m_plotLayerSequence = plotLayers;
++            job.m_plotOnAllLayersSequence = common;
++            job.m_pdfGenMode = opts.value( "page_per_layer", false )
++                                       ? JOB_EXPORT_PCB_PDF::GEN_MODE::ONE_PAGE_PER_LAYER_ONE_FILE
++                                       : JOB_EXPORT_PCB_PDF::GEN_MODE::ALL_LAYERS_ONE_FILE;
++            job.m_pdfSingle = true;
++            job.m_blackAndWhite = opts.value( "black_and_white", false );
++            job.m_mirror = opts.value( "mirror", false );
++            job.m_plotDrawingSheet = opts.value( "drawing_sheet", true );
++            PCB_PLOTTER::PlotJobToPlotOpts( plotOpts, &job, reporter );
++            PCB_PLOTTER plotter( board, &reporter, plotOpts );
++            ok = plotter.Plot( path, plotLayers, common, false, true );
++        }
++        else
++        {
++            JOB_EXPORT_PCB_SVG job;
++            job.m_plotLayerSequence = plotLayers;
++            job.m_plotOnAllLayersSequence = common;
++            job.m_genMode = JOB_EXPORT_PCB_SVG::GEN_MODE::SINGLE;
++            job.m_blackAndWhite = opts.value( "black_and_white", false );
++            job.m_mirror = opts.value( "mirror", false );
++            job.m_plotDrawingSheet = opts.value( "drawing_sheet", false );
++            job.m_fitPageToBoard = opts.value( "fit_page_to_board", true );
++            PCB_PLOTTER::PlotJobToPlotOpts( plotOpts, &job, reporter );
++            PCB_PLOTTER plotter( board, &reporter, plotOpts );
++            ok = plotter.Plot( path, plotLayers, common, false, true );
++        }
++
++        if( !ok )
++            return fail( "FAILED", "KiCad's plotter failed: " + reporter.m_lines.dump() );
++    }
++    else if( kind == "positions" )
++    {
++        // PLACE_FILE_EXPORTER as the Footprint Position dialog and kicad-cli pos.
++        const bool csv = opts.value( "format", "csv" ) != "ascii";
++        const std::string side = opts.value( "side", "both" );
++        PLACE_FILE_EXPORTER exporter( board, true, opts.value( "smd_only", false ),
++                                      opts.value( "exclude_all_th", false ),
++                                      opts.value( "exclude_dnp", true ), opts.value( "exclude_bom", false ),
++                                      side != "bottom", side != "top", csv,
++                                      opts.value( "use_aux_origin", false ), opts.value( "negate_bottom_x", false ) );
++        const std::string data = exporter.GenPositionData();
++        const wxString    path = dir + wxS( "/" ) + stem + wxS( "-pos" ) + ( csv ? wxS( ".csv" ) : wxS( ".pos" ) );
++        std::ofstream     out( path.utf8_string(), std::ios::binary );
++        out << data;
++    }
++    else if( kind == "ipc2581" || kind == "odbpp" )
++    {
++        // The plugins as DIALOG_EXPORT_2581::GenerateFile / DIALOG_EXPORT_ODBPP use them (here
++        // on this thread: ODB++ is written uncompressed, as a folder).
++        std::map<std::string, UTF8> props;
++        props["units"] = opts.value( "units", "mm" ) == "inch" ? "inch" : "mm";
++        props["sigfig"] = std::to_string( opts.value( "precision", kind == "ipc2581" ? 6 : 2 ) );
++
++        if( kind == "ipc2581" )
++            props["version"] = opts.value( "version", "C" ) == "B" ? "B" : "C";
++
++        const wxString path = kind == "ipc2581" ? dir + wxS( "/" ) + stem + wxS( ".xml" ) : dir + wxS( "/odb" );
++        IO_RELEASER<PCB_IO> pi( PCB_IO_MGR::FindPlugin( kind == "ipc2581" ? PCB_IO_MGR::IPC2581 : PCB_IO_MGR::ODBPP ) );
++
++        if( !pi )
++            return fail( "UNAVAILABLE", "This editor build has no " + kind + " writer" );
++
++        pi->SetReporter( &reporter );
++        pi->SaveBoard( path, board, &props );
++    }
++    else if( kind == "step_board" )
++    {
++        // STEP runs in the OCC worker (wasm/stubs/exporter_step_stub.cpp): the board text and
++        // the official job JSON for the page to hand to globalThis.occService.
++        JOB_EXPORT_PCB_3D job;
++        job.SetStepFormat( EXPORTER_STEP_PARAMS::FORMAT::STEP );
++        job.m_3dparams.m_IncludeUnspecified = opts.value( "include_unspecified", true );
++        job.m_3dparams.m_IncludeDNP = opts.value( "include_dnp", true );
++        job.m_3dparams.m_ExportTracksVias = opts.value( "tracks", false );
++        job.m_3dparams.m_ExportZones = opts.value( "zones", false );
++        job.m_3dparams.m_UseGridOrigin = false;
++        job.m_3dparams.m_UseDrillOrigin = false;
++
++        nlohmann::json j;
++        job.ToJson( j );
++
++        const wxString path = dir + wxS( "/" ) + stem + wxS( ".kicad_pcb" );
++        PCB_IO_KICAD_SEXPR io;
++        io.SaveBoard( path, board );
++
++        return done( json{ { "kind", "export" }, { "export", kind }, { "board_path", u8( path ) },
++                           { "job_json", j.dump() }, { "file_name", u8( stem ) + ".step" } } );
++    }
++    else
++    {
++        return fail( "INVALID", "kind: pdf, svg, positions, ipc2581, odbpp or step_board" );
++    }
++
++    return done( json{ { "kind", "export" }, { "export", kind }, { "dir", u8( dir ) },
++                       { "files", listFiles( dir ) }, { "messages", reporter.m_lines } } );
++}
++
++// ── the entry ──────────────────────────────────────────────────────────────────────────────
++
++inline std::string call( std::string aJson )
++{
++    const json req = json::parse( aJson, nullptr, false );
++
++    if( req.is_discarded() || !req.is_object() || !req.value( "op", json() ).is_string() )
++        return dump( refuse( "INVALID", "The request is {\"op\": ..., arguments}" ) );
++
++    PCB_EDIT_FRAME* fr = pcbFrame();
++
++    if( !fr || !fr->GetBoard() )
++        return dump( refuse( "NO_EDITOR", "The board editor is not open" ) );
++
++    if( pcbjam_open::busy() )
++        return dump( refuse( "BUSY", "The editor is opening a file: try again in a moment" ) );
++
++    const std::string op = req["op"].get<std::string>();
++    const int         id = begin();
++
++    if( op == "drc" )
++        onMain( fr, id, [fr, req, id]() { return drc( fr, req, id ); } );
++    else if( op == "board_stats" )
++        onMain( fr, id, [fr, req]() { return boardStats( fr, req ); } );
++    else if( op == "net_lengths" )
++        onMain( fr, id, [fr, req]() { return netLengths( fr, req ); } );
++    else if( op == "zones" )
++        onMain( fr, id, [fr]() { return zones( fr ); } );
++    else if( op == "board_setup" )
++        onMain( fr, id, [fr]() { return boardSetup( fr ); } );
++    else if( op == "export" )
++        onMain( fr, id, [fr, req, id]() { return exportFiles( fr, req, id ); } );
++    else if( op == "footprint_info" )
++        onCoroutine( fr, id, [fr, req]() { return footprintInfo( fr, req ); } );
++    else if( op == "flip" )
++        onCoroutine( fr, id, [fr, req]() { return flip( fr, req ); } );
++    else if( op == "change_footprint" )
++        onCoroutine( fr, id, [fr, req]() { return changeFootprint( fr, req ); } );
++    else if( op == "add_footprint" )
++        onCoroutine( fr, id, [fr, req]() { return addFootprint( fr, req ); } );
++    else if( op == "fill_zones" )
++        onCoroutine( fr, id, [fr, req]() { return fillZones( fr, req ); } );
++    else if( op == "board_setup_set" )
++        onCoroutine( fr, id, [fr, req]() { return boardSetupSet( fr, req ); } );
++    else
++    {
++        finish( id, fail( "INVALID", "Unknown op " + op ) );
++        return dump( refuse( "INVALID", "Unknown op " + op ) );
++    }
++
++    return dump( json{ { "ok", true }, { "operation", id } } );
++}
++
++} // namespace pcb
++} // namespace is1_agent
++
++EMSCRIPTEN_BINDINGS( is1_agent_pcb )
++{
++    emscripten::function( "is1PcbAgentCall", &is1_agent::pcb::call );
++    emscripten::function( "is1PcbAgentStatus", &is1_agent::status );
++    emscripten::function( "is1PcbAgentVersion", &is1_agent::version );
++}
++
++#endif // __EMSCRIPTEN__
+diff --git a/wasm/bindings/is1_agent_sch.h b/wasm/bindings/is1_agent_sch.h
+new file mode 100644
+index 0000000..00e15e2
+--- /dev/null
++++ b/wasm/bindings/is1_agent_sch.h
+@@ -0,0 +1,961 @@
++/*
++ * iS1 ECAD Editor: the schematic editor's agent operations (is1_agent_common.h says how they
++ * run). Included at the end of eeschema_embind.cpp: schFrame(), pluginHeld(), flushDiff() and
++ * g_flushScheduled are that TU's.
++ *
++ * Operations ({"op": ...}):
++ *   erc            KiCad's ERC as DIALOG_ERC::OnRunERCClick runs it (annotation check, markers,
++ *                  exclusions kept); report in kicad-cli's JSON (ERC_REPORT)
++ *   sheets         every sheet of the hierarchy (path, name, file, page, symbols, current)
++ *   sheet_items    {sheet, types?, ids?, sexpr=false, limit=200}: the items of ANY sheet, with
++ *                  nets; with sexpr the KiCad text of the listed ids (SCH_IO_KICAD_SEXPR::Format)
++ *   symbols        {pattern?}: every symbol of every sheet, fields, pins with their nets
++ *   nets           {pattern?}: the connectivity (CONNECTION_GRAPH net map), as the XML netlist
++ *                  exporter builds it: net, class, nodes {ref, pin, name, type}, sheets, no-connect
++ *   netlist        {format: kicad|xml}: NETLIST_EXPORTER_KICAD / _XML to a file
++ *   bom            {group=true}: SCH_REFERENCE_LIST grouped by value, footprint and library id
++ *   export         {kind: pdf|svg, all=true}: SCH_PLOTTER as the Plot dialog
++ *   sim_directives the SPICE directives drawn on the sheets (.tran, .ac, .include, ...)
++ *   symbol_info    {lib_id}: a library symbol (description, keywords, units, pins, fields)
++ *   annotate       {scope, order, algorithm, start, reset, recursive}  change:
++ *                  SCH_EDIT_FRAME::AnnotateSymbols as DIALOG_ANNOTATE, one commit
++ *   add_symbol     {lib_id, x, y, unit, rotation, mirror, ref?, value?, footprint?, fields?}
++ *                  change: SCH_DRAWING_TOOLS::PlaceSymbol's body on the sheet on screen
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include "is1_agent_common.h"
++
++#include <connection_graph.h>
++#include <eeschema_settings.h>
++#include <erc/erc.h>
++#include <erc/erc_item.h>
++#include <erc/erc_report.h>
++#include <erc/erc_settings.h>
++#include <kiway.h>
++#include <lib_id.h>
++#include <lib_symbol.h>
++#include <netlist_exporters/netlist_exporter_kicad.h>
++#include <netlist_exporters/netlist_exporter_xml.h>
++#include <plotters/plotter.h>
++#include <richio.h>
++#include <sch_commit.h>
++#include <sch_connection.h>
++#include <sch_edit_frame.h>
++#include <sch_field.h>
++#include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
++#include <sch_label.h>
++#include <sch_line.h>
++#include <sch_marker.h>
++#include <sch_pin.h>
++#include <sch_plotter.h>
++#include <sch_reference_list.h>
++#include <sch_render_settings.h>
++#include <sch_screen.h>
++#include <sch_sheet.h>
++#include <sch_sheet_path.h>
++#include <sch_symbol.h>
++#include <sch_text.h>
++#include <sch_textbox.h>
++#include <sch_view.h>
++#include <schematic.h>
++#include <schematic_settings.h>
++#include <settings/color_settings.h>
++#include <string_utils.h>
++#include <tools/sch_selection.h>
++
++namespace is1_agent
++{
++namespace sch
++{
++inline double mm( long long aIU ) { return schIUScale.IUTomm( aIU ); }
++inline int    iu( double aMm ) { return schIUScale.mmToIU( aMm ); }
++
++inline json pos( const VECTOR2I& aPoint ) { return json{ { "x", mm( aPoint.x ) }, { "y", mm( aPoint.y ) } }; }
++
++inline json sheetJson( SCH_EDIT_FRAME* fr, const SCH_SHEET_PATH& aSheet )
++{
++    SCH_SCREEN* screen = aSheet.LastScreen();
++    int         symbols = 0;
++
++    if( screen )
++    {
++        for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
++        {
++            (void) item;
++            symbols++;
++        }
++    }
++
++    return json{ { "path", u8( aSheet.PathHumanReadable( false ) ) },
++                 { "uuid_path", u8( aSheet.PathAsString() ) },
++                 { "name", u8( aSheet.Last()->GetName() ) },
++                 { "file", screen ? u8( wxFileName( screen->GetFileName() ).GetFullName() ) : "" },
++                 { "page", u8( aSheet.GetPageNumber() ) },
++                 { "symbols", symbols },
++                 { "current", aSheet == fr->GetCurrentSheet() } };
++}
++
++// A sheet by its path (/power/), uuid path, name, file name or page number.
++inline bool findSheet( SCH_EDIT_FRAME* fr, const std::string& aWhich, SCH_SHEET_PATH& aOut )
++{
++    if( aWhich.empty() )
++    {
++        aOut = fr->GetCurrentSheet();
++        return true;
++    }
++
++    const wxString which = wx( aWhich );
++
++    for( const SCH_SHEET_PATH& sheet : fr->Schematic().Hierarchy() )
++    {
++        SCH_SCREEN* screen = sheet.LastScreen();
++
++        if( sheet.PathHumanReadable( false ) == which || sheet.PathAsString() == which
++            || sheet.Last()->GetName() == which || sheet.GetPageNumber() == which
++            || ( screen && wxFileName( screen->GetFileName() ).GetFullName() == which ) )
++        {
++            aOut = sheet;
++            return true;
++        }
++    }
++
++    return false;
++}
++
++inline std::string netOf( SCH_ITEM* aItem, const SCH_SHEET_PATH& aSheet )
++{
++    SCH_CONNECTION* c = aItem->Connection( &aSheet );
++    return c ? u8( c->Name() ) : std::string();
++}
++
++inline json fieldsJson( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSheet )
++{
++    std::vector<SCH_FIELD*> fields;
++    aSymbol->GetFields( fields, false );
++    json out = json::object();
++
++    for( SCH_FIELD* f : fields )
++        out[u8( f->GetName() )] = u8( f->GetShownText( &aSheet, false ) );
++
++    return out;
++}
++
++inline json symbolJson( SCH_SYMBOL* aSymbol, const SCH_SHEET_PATH& aSheet, bool aPins )
++{
++    json out{ { "ref", u8( aSymbol->GetRef( &aSheet, true ) ) },
++              { "value", u8( aSymbol->GetValue( true, &aSheet, false ) ) },
++              { "footprint", u8( aSymbol->GetFootprintFieldText( true, &aSheet, false ) ) },
++              { "lib_id", u8( aSymbol->GetLibId().Format() ) },
++              { "uuid", u8( aSymbol->m_Uuid.AsString() ) },
++              { "unit", aSymbol->GetUnitSelection( &aSheet ) },
++              { "sheet", u8( aSheet.PathHumanReadable( false ) ) },
++              { "at", pos( aSymbol->GetPosition() ) },
++              { "fields", fieldsJson( aSymbol, aSheet ) } };
++
++    if( aPins )
++    {
++        json pins = json::array();
++
++        for( SCH_PIN* pin : aSymbol->GetPins( &aSheet ) )
++        {
++            pins.push_back( { { "number", u8( pin->GetShownNumber() ) },
++                              { "name", u8( pin->GetShownName() ) },
++                              { "type", u8( pin->GetCanonicalElectricalTypeName() ) },
++                              { "net", netOf( pin, aSheet ) },
++                              { "at", pos( pin->GetPosition() ) } } );
++        }
++
++        out["pins"] = pins;
++    }
++
++    return out;
++}
++
++inline const char* typeName( SCH_ITEM* aItem )
++{
++    switch( aItem->Type() )
++    {
++    case SCH_SYMBOL_T:           return "symbol";
++    case SCH_LINE_T:             return static_cast<SCH_LINE*>( aItem )->IsWire() ? "wire"
++                                        : static_cast<SCH_LINE*>( aItem )->IsBus() ? "bus" : "polyline";
++    case SCH_JUNCTION_T:         return "junction";
++    case SCH_NO_CONNECT_T:       return "no_connect";
++    case SCH_LABEL_T:            return "label";
++    case SCH_GLOBAL_LABEL_T:     return "global_label";
++    case SCH_HIER_LABEL_T:       return "hierarchical_label";
++    case SCH_DIRECTIVE_LABEL_T:  return "netclass_flag";
++    case SCH_SHEET_T:            return "sheet";
++    case SCH_TEXT_T:             return "text";
++    case SCH_TEXTBOX_T:          return "text_box";
++    case SCH_BUS_WIRE_ENTRY_T:   return "bus_entry";
++    case SCH_BUS_BUS_ENTRY_T:    return "bus_entry";
++    case SCH_SHAPE_T:            return "shape";
++    case SCH_MARKER_T:           return "marker";
++    default:                     return "other";
++    }
++}
++
++// ── reads ──────────────────────────────────────────────────────────────────────────────────
++
++// DIALOG_ERC::OnRunERCClick + testErc without the dialog; the report as kicad-cli writes it.
++inline json erc( SCH_EDIT_FRAME* fr, int aOperation )
++{
++    SCHEMATIC* sch = &fr->Schematic();
++
++    sch->RecordERCExclusions();
++    SCH_SCREENS( sch->Root() ).DeleteAllMarkers( MARKER_BASE::MARKER_ERC, true );
++
++    int unannotated = fr->CheckAnnotate(
++            []( ERCE_T aType, const wxString& aMsg, SCH_REFERENCE* aItemA, SCH_REFERENCE* aItemB )
++            {
++                std::shared_ptr<ERC_ITEM> ercItem = ERC_ITEM::Create( aType );
++                ercItem->SetErrorMessage( aMsg );
++
++                if( aItemB )
++                    ercItem->SetItems( aItemA->GetSymbol(), aItemB->GetSymbol() );
++                else
++                    ercItem->SetItems( aItemA->GetSymbol() );
++
++                SCH_MARKER* marker = new SCH_MARKER( std::move( ercItem ), aItemA->GetSymbol()->GetPosition() );
++                aItemA->GetSheetPath().LastScreen()->Append( marker );
++            },
++            ANNOTATE_ALL, true, SYMBOL_FILTER_NON_POWER );
++
++    ERC_TESTER tester( sch, false );
++    tester.RunTests( fr->GetCanvas()->GetView()->GetDrawingSheet(), fr,
++                     fr->Kiway().KiFACE( KIWAY::FACE_CVPCB ), &fr->Prj(), nullptr );
++
++    // Show the new markers of the sheet on screen (testErc).
++    for( SCH_ITEM* marker : fr->GetScreen()->Items().OfType( SCH_MARKER_T ) )
++    {
++        fr->GetCanvas()->GetView()->Remove( marker );
++        fr->GetCanvas()->GetView()->Add( marker );
++    }
++
++    fr->GetCanvas()->Refresh();
++
++    auto provider = std::make_shared<SHEETLIST_ERC_ITEMS_PROVIDER>( sch );
++    provider->SetSeverities( RPT_SEVERITY_ERROR | RPT_SEVERITY_WARNING | RPT_SEVERITY_EXCLUSION );
++
++    const wxString path = outDir( aOperation ) + wxS( "/erc.json" );
++    ERC_REPORT     writer( sch, EDA_UNITS::MM, provider );
++
++    if( !writer.WriteJsonReport( path ) )
++        return fail( "FAILED", "KiCad could not write the ERC report" );
++
++    json report = json::parse( readText( path ), nullptr, false );
++
++    if( report.is_discarded() )
++        return fail( "FAILED", "KiCad's ERC report could not be read" );
++
++    int errors = 0, warnings = 0, excluded = 0, count = 0;
++
++    for( const json& sheet : report.value( "sheets", json::array() ) )
++    {
++        countViolations( sheet.value( "violations", json::array() ), errors, warnings, excluded );
++        count += (int) sheet.value( "violations", json::array() ).size();
++    }
++
++    return done( json{ { "kind", "erc" },
++                       { "summary", summary( errors, warnings, excluded ) },
++                       { "violations", count },
++                       { "unannotated_symbols", unannotated },
++                       { "report", report } } );
++}
++
++inline json sheets( SCH_EDIT_FRAME* fr )
++{
++    json out = json::array();
++
++    for( const SCH_SHEET_PATH& sheet : fr->Schematic().Hierarchy() )
++        out.push_back( sheetJson( fr, sheet ) );
++
++    return done( json{ { "kind", "sheets" }, { "sheets", out } } );
++}
++
++inline json sheetItems( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    SCH_SHEET_PATH sheet;
++
++    if( !findSheet( fr, aReq.value( "sheet", "" ), sheet ) )
++        return fail( "MISSING", "No sheet " + aReq.value( "sheet", "" ) + ": ecad_sheets lists them (path, name, file or page)" );
++
++    SCH_SCREEN* screen = sheet.LastScreen();
++
++    if( !screen )
++        return fail( "MISSING", "That sheet is not loaded" );
++
++    std::vector<std::string> types = strings( aReq.value( "types", json::array() ) );
++    std::vector<std::string> ids = strings( aReq.value( "ids", json::array() ) );
++    const size_t             limit = std::min<size_t>( std::max( aReq.value( "limit", 200 ), 1 ), 1000 );
++    const size_t             cursor = std::max( aReq.value( "cursor", 0 ), 0 );
++    std::set<std::string>    wantIds( ids.begin(), ids.end() );
++    json                     items = json::array();
++    SCH_SELECTION            selection( screen );
++    size_t                   index = 0, total = 0;
++
++    for( SCH_ITEM* item : screen->Items() )
++    {
++        const char* type = typeName( item );
++
++        if( !strcmp( type, "marker" ) )
++            continue;
++
++        if( !types.empty() && std::find( types.begin(), types.end(), type ) == types.end() )
++            continue;
++
++        const std::string uuid = u8( item->m_Uuid.AsString() );
++
++        if( !wantIds.empty() && !wantIds.count( uuid ) )
++            continue;
++
++        total++;
++
++        if( index++ < cursor || items.size() >= limit )
++            continue;
++
++        json entry{ { "id", uuid }, { "type", type }, { "at", pos( item->GetPosition() ) } };
++
++        if( item->Type() == SCH_SYMBOL_T )
++        {
++            entry.update( symbolJson( static_cast<SCH_SYMBOL*>( item ), sheet, true ) );
++        }
++        else if( item->Type() == SCH_LINE_T )
++        {
++            SCH_LINE* line = static_cast<SCH_LINE*>( item );
++            entry["start"] = pos( line->GetStartPoint() );
++            entry["end"] = pos( line->GetEndPoint() );
++
++            if( line->IsWire() || line->IsBus() )
++                entry["net"] = netOf( line, sheet );
++        }
++        else if( SCH_LABEL_BASE* label = dynamic_cast<SCH_LABEL_BASE*>( item ) )
++        {
++            entry["text"] = u8( label->GetShownText( &sheet, false ) );
++            entry["net"] = netOf( label, sheet );
++        }
++        else if( SCH_TEXT* text = dynamic_cast<SCH_TEXT*>( item ) )
++        {
++            entry["text"] = u8( text->GetShownText( &sheet, false ) );
++        }
++        else if( SCH_TEXTBOX* box = dynamic_cast<SCH_TEXTBOX*>( item ) )
++        {
++            entry["text"] = u8( box->GetShownText( nullptr, &sheet, false ) );
++        }
++        else if( item->Type() == SCH_SHEET_T )
++        {
++            SCH_SHEET* child = static_cast<SCH_SHEET*>( item );
++            entry["name"] = u8( child->GetName() );
++            entry["file"] = u8( child->GetFileName() );
++        }
++
++        if( aReq.value( "sexpr", false ) && selection.GetSize() < 100 )
++            selection.Add( item );
++
++        items.push_back( entry );
++    }
++
++    json out{ { "kind", "sheet_items" },
++              { "sheet", sheetJson( fr, sheet ) },
++              { "total", total },
++              { "items", items },
++              { "next_cursor", cursor + items.size() < total ? json( cursor + items.size() ) : json() } };
++
++    if( aReq.value( "sexpr", false ) && selection.GetSize() )
++    {
++        // As the clipboard writes them (with the library symbols they use).
++        STRING_FORMATTER   formatter;
++        SCH_IO_KICAD_SEXPR io;
++        io.Format( &selection, &sheet, fr->Schematic(), &formatter, true );
++        const std::string& text = formatter.GetString();
++        out["sexpr"] = text.size() > 400000 ? text.substr( 0, 400000 ) + "\n…(truncated: ask for fewer ids)" : text;
++    }
++
++    return done( out );
++}
++
++inline json symbols( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    SCH_REFERENCE_LIST refs;
++    fr->Schematic().Hierarchy().GetSymbols( refs, SYMBOL_FILTER_ALL );
++    refs.SortByReferenceOnly();
++
++    const wxString pattern = wx( aReq.value( "pattern", "" ) );
++    const bool     pins = aReq.value( "pins", true );
++    json           out = json::array();
++
++    for( size_t i = 0; i < refs.GetCount(); i++ )
++    {
++        SCH_REFERENCE& r = refs[i];
++
++        if( !matches( pattern, r.GetFullRef( false ) ) )
++            continue;
++
++        out.push_back( symbolJson( r.GetSymbol(), r.GetSheetPath(), pins ) );
++    }
++
++    return done( json{ { "kind", "symbols" }, { "count", out.size() }, { "symbols", out } } );
++}
++
++// NETLIST_EXPORTER_XML::makeListOfNets' walk over the net map, as JSON.
++inline json nets( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    SCHEMATIC*                    sch = &fr->Schematic();
++    std::shared_ptr<NET_SETTINGS> netSettings = sch->Project().GetProjectFile().NetSettings();
++    const wxString                pattern = wx( aReq.value( "pattern", "" ) );
++    const bool                    withSingles = aReq.value( "include_single_pin", true );
++    std::vector<json>             out;
++
++    for( const auto& [key, subgraphs] : sch->ConnectionGraph()->GetNetMap() )
++    {
++        if( subgraphs.empty() || !matches( pattern, UnescapeString( key.Name ) ) )
++            continue;
++
++        bool                  noConnect = false;
++        std::set<std::string> seen, sheetNames;
++        json                  nodes = json::array();
++
++        for( CONNECTION_SUBGRAPH* subgraph : subgraphs )
++        {
++            const SCH_SHEET_PATH& sheet = subgraph->GetSheet();
++            sheetNames.insert( u8( sheet.PathHumanReadable( false ) ) );
++
++            if( subgraph->GetNoConnect() && subgraph->GetNoConnect()->Type() == SCH_NO_CONNECT_T )
++                noConnect = true;
++
++            for( SCH_ITEM* item : subgraph->GetItems() )
++            {
++                if( item->Type() != SCH_PIN_T )
++                    continue;
++
++                SCH_PIN* pin = static_cast<SCH_PIN*>( item );
++                SYMBOL*  parent = pin->GetParentSymbol();
++
++                if( !parent )
++                    continue;
++
++                const wxString ref = parent->GetRef( &sheet );
++
++                if( ref.StartsWith( wxS( "#" ) ) )   // power and virtual symbols
++                    continue;
++
++                const std::string id = u8( ref ) + "." + u8( pin->GetShownNumber() );
++
++                if( !seen.insert( id ).second )
++                    continue;
++
++                nodes.push_back( { { "ref", u8( ref ) },
++                                   { "pin", u8( pin->GetShownNumber() ) },
++                                   { "name", u8( pin->GetShownName() ) },
++                                   { "type", u8( pin->GetCanonicalElectricalTypeName() ) } } );
++            }
++        }
++
++        if( !withSingles && nodes.size() < 2 )
++            continue;
++
++        std::shared_ptr<NETCLASS> nc = netSettings ? netSettings->GetEffectiveNetClass( key.Name ) : nullptr;
++        out.push_back( { { "net", u8( UnescapeString( key.Name ) ) },
++                         { "class", nc ? u8( UnescapeString( nc->GetName() ) ) : "" },
++                         { "nodes", nodes },
++                         { "sheets", sheetNames },
++                         { "no_connect", noConnect } } );
++    }
++
++    std::sort( out.begin(), out.end(),
++               []( const json& a, const json& b )
++               {
++                   return StrNumCmp( wx( a["net"].get<std::string>() ), wx( b["net"].get<std::string>() ) ) < 0;
++               } );
++
++    return done( json{ { "kind", "nets" }, { "count", out.size() }, { "nets", out } } );
++}
++
++inline json netlist( SCH_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    SCHEMATIC*     sch = &fr->Schematic();
++    const bool     xml = aReq.value( "format", "kicad" ) == "xml";
++    const wxString stem = wxFileName( sch->GetFileName() ).GetName();
++    const wxString path = outDir( aOperation ) + wxS( "/" ) + ( stem.IsEmpty() ? wxString( wxS( "schematic" ) ) : stem )
++                          + ( xml ? wxS( ".xml" ) : wxS( ".net" ) );
++    LINE_REPORTER  reporter;
++    bool           ok = false;
++
++    if( xml )
++        ok = NETLIST_EXPORTER_XML( sch ).WriteNetlist( path, 0, reporter );
++    else
++        ok = NETLIST_EXPORTER_KICAD( sch ).WriteNetlist( path, 0, reporter );
++
++    if( !ok )
++        return fail( "FAILED", "KiCad could not write the netlist: " + reporter.m_lines.dump() );
++
++    return done( json{ { "kind", "netlist" }, { "format", xml ? "xml" : "kicad" },
++                       { "dir", u8( wxFileName( path ).GetPath() ) },
++                       { "files", listFiles( wxFileName( path ).GetPath() ) },
++                       { "messages", reporter.m_lines } } );
++}
++
++inline std::string csvCell( const std::string& aText )
++{
++    std::string out = "\"";
++
++    for( char c : aText )
++        out += c == '"' ? std::string( "\"\"" ) : std::string( 1, c );
++
++    return out + "\"";
++}
++
++inline json bom( SCH_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    SCH_REFERENCE_LIST refs;
++    fr->Schematic().Hierarchy().GetSymbols( refs, SYMBOL_FILTER_NON_POWER );
++    refs.SortByReferenceOnly();
++
++    const bool includeDnp = aReq.value( "include_dnp", false );
++    std::vector<std::string> extra = strings( aReq.value( "fields", json::array( { "MPN", "Manufacturer" } ) ) );
++
++    struct GROUP
++    {
++        std::vector<std::string> refs;
++        json                     row;
++    };
++
++    std::map<std::string, GROUP> groups;
++    std::set<std::string>        counted;
++    int                          dnp = 0, excluded = 0;
++
++    for( size_t i = 0; i < refs.GetCount(); i++ )
++    {
++        SCH_REFERENCE& r = refs[i];
++        const std::string ref = u8( r.GetFullRef( false ) );
++
++        if( !counted.insert( ref ).second )      // one line per symbol, not per unit
++            continue;
++
++        if( r.GetSymbolExcludedFromBOM() )
++        {
++            excluded++;
++            continue;
++        }
++
++        const bool isDnp = r.GetSymbolDNP();
++
++        if( isDnp )
++        {
++            dnp++;
++
++            if( !includeDnp )
++                continue;
++        }
++
++        SCH_SYMBOL* sym = r.GetSymbol();
++        json        fieldValues = fieldsJson( sym, r.GetSheetPath() );
++        json        row{ { "value", u8( r.GetValue() ) },
++                         { "footprint", u8( r.GetFootprint() ) },
++                         { "lib_id", u8( sym->GetLibId().Format() ) },
++                         { "dnp", isDnp } };
++
++        for( const std::string& f : extra )
++            row[f] = fieldValues.value( f, "" );
++
++        std::string key = row.dump();
++        GROUP&      g = groups[key];
++        g.row = row;
++        g.refs.push_back( ref );
++    }
++
++    json lines = json::array();
++    std::string csv = "Refs,Qty,Value,Footprint,Library id,DNP";
++
++    for( const std::string& f : extra )
++        csv += "," + csvCell( f );
++
++    csv += "\n";
++
++    for( auto& [key, g] : groups )
++    {
++        json line = g.row;
++        line["refs"] = g.refs;
++        line["qty"] = g.refs.size();
++        lines.push_back( line );
++
++        std::string refsText;
++
++        for( const std::string& ref : g.refs )
++            refsText += ( refsText.empty() ? "" : " " ) + ref;
++
++        csv += csvCell( refsText ) + "," + std::to_string( g.refs.size() ) + "," + csvCell( line["value"].get<std::string>() ) + ","
++               + csvCell( line["footprint"].get<std::string>() ) + "," + csvCell( line["lib_id"].get<std::string>() ) + "," + ( g.row["dnp"].get<bool>() ? "yes" : "" );
++
++        for( const std::string& f : extra )
++            csv += "," + csvCell( line.value( f, "" ) );
++
++        csv += "\n";
++    }
++
++    const wxString dir = outDir( aOperation );
++    const wxString stem = wxFileName( fr->Schematic().GetFileName() ).GetName();
++    std::ofstream  file( ( dir + wxS( "/" ) + stem + wxS( "-bom.csv" ) ).utf8_string(), std::ios::binary );
++    file << csv;
++    file.close();
++
++    return done( json{ { "kind", "bom" }, { "lines", lines }, { "line_count", lines.size() },
++                       { "dnp", dnp }, { "excluded_from_bom", excluded },
++                       { "dir", u8( dir ) }, { "files", listFiles( dir ) } } );
++}
++
++// SCH_PLOTTER as DIALOG_PLOT_SCHEMATIC::plotSchematic.
++inline json exportPlot( SCH_EDIT_FRAME* fr, const json& aReq, int aOperation )
++{
++    const std::string kind = aReq.value( "kind", "pdf" );
++
++    if( kind != "pdf" && kind != "svg" )
++        return fail( "INVALID", "kind: pdf or svg" );
++
++    const wxString      dir = outDir( aOperation );
++    SCH_RENDER_SETTINGS renderSettings( *fr->GetRenderSettings() );
++    renderSettings.m_ShowHiddenPins = false;
++    renderSettings.m_ShowHiddenFields = false;
++
++    SCH_PLOT_OPTS plotOpts;
++    plotOpts.m_plotDrawingSheet = aReq.value( "drawing_sheet", true );
++    plotOpts.m_plotAll = aReq.value( "all", true );
++    plotOpts.m_blackAndWhite = aReq.value( "black_and_white", false );
++    plotOpts.m_useBackgroundColor = aReq.value( "background", false );
++    plotOpts.m_theme = fr->GetColorSettings()->GetFilename();
++    plotOpts.m_outputDirectory = dir;
++    plotOpts.m_plotHopOver = fr->Schematic().Settings().GetHopOverScale() > 0.0;
++
++    LINE_REPORTER reporter;
++    SCH_PLOTTER   plotter( fr );
++    plotter.Plot( kind == "pdf" ? PLOT_FORMAT::PDF : PLOT_FORMAT::SVG, plotOpts, &renderSettings, &reporter );
++
++    json files = listFiles( dir );
++
++    if( files.empty() )
++        return fail( "FAILED", "KiCad's plotter wrote nothing: " + reporter.m_lines.dump() );
++
++    return done( json{ { "kind", "export" }, { "export", kind }, { "dir", u8( dir ) }, { "files", files },
++                       { "messages", reporter.m_lines } } );
++}
++
++// The SPICE directives drawn on the sheets, as NETLIST_EXPORTER_SPICE::ReadDirectives finds them
++// (text items and text boxes whose lines start with a dot).
++inline json simDirectives( SCH_EDIT_FRAME* fr )
++{
++    json directives = json::array();
++
++    for( const SCH_SHEET_PATH& sheet : fr->Schematic().Hierarchy() )
++    {
++        SCH_SCREEN* screen = sheet.LastScreen();
++
++        if( !screen )
++            continue;
++
++        for( SCH_ITEM* item : screen->Items() )
++        {
++            wxString text;
++
++            if( item->Type() == SCH_TEXT_T )
++                text = static_cast<SCH_TEXT*>( item )->GetShownText( &sheet, false );
++            else if( item->Type() == SCH_TEXTBOX_T )
++                text = static_cast<SCH_TEXTBOX*>( item )->GetShownText( nullptr, &sheet, false );
++            else
++                continue;
++
++            wxString current;
++
++            for( wxString line : wxSplit( text, '\n' ) )
++            {
++                line.Trim( true ).Trim( false );
++
++                if( line.StartsWith( wxS( "+" ) ) && !current.IsEmpty() )
++                {
++                    current += wxS( " " ) + line.Mid( 1 );
++                    continue;
++                }
++
++                if( !current.IsEmpty() )
++                    directives.push_back( { { "text", u8( current ) }, { "sheet", u8( sheet.PathHumanReadable( false ) ) } } );
++
++                current = line.StartsWith( wxS( "." ) ) ? line : wxString();
++            }
++
++            if( !current.IsEmpty() )
++                directives.push_back( { { "text", u8( current ) }, { "sheet", u8( sheet.PathHumanReadable( false ) ) } } );
++        }
++    }
++
++    return done( json{ { "kind", "sim_directives" }, { "directives", directives } } );
++}
++
++inline json symbolInfo( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    LIB_ID id;
++
++    if( id.Parse( wx( aReq.value( "lib_id", "" ) ) ) >= 0 || !id.IsValid() )
++        return fail( "INVALID", "Give lib_id as LIBRARY:SYMBOL, e.g. Device:R" );
++
++    LIB_SYMBOL* lib = fr->GetLibSymbol( id );      // owned by the library cache
++
++    if( !lib )
++        return fail( "NOT_FOUND", "No symbol " + aReq.value( "lib_id", "" ) + " in the libraries" );
++
++    json pins = json::array();
++
++    for( SCH_PIN* pin : lib->GetPins() )
++    {
++        if( pins.size() < 500 )
++            pins.push_back( { { "number", u8( pin->GetNumber() ) },
++                              { "name", u8( pin->GetName() ) },
++                              { "type", u8( pin->GetCanonicalElectricalTypeName() ) },
++                              { "unit", pin->GetUnit() } } );
++    }
++
++    std::vector<SCH_FIELD*> fields;
++    lib->GetFields( fields );
++    json fieldValues = json::object();
++
++    for( SCH_FIELD* f : fields )
++        fieldValues[u8( f->GetName() )] = u8( f->GetText() );
++
++    json filters = json::array();
++
++    for( const wxString& f : lib->GetFPFilters() )
++        filters.push_back( u8( f ) );
++
++    return done( json{ { "kind", "symbol_info" },
++                       { "lib_id", u8( id.Format() ) },
++                       { "description", u8( lib->GetDescription() ) },
++                       { "keywords", u8( lib->GetKeyWords() ) },
++                       { "units", lib->GetUnitCount() },
++                       { "power", lib->IsPower() },
++                       { "fields", fieldValues },
++                       { "footprint_filters", filters },
++                       { "pins", pins } } );
++}
++
++// ── changes ────────────────────────────────────────────────────────────────────────────────
++
++inline void beforeChange()
++{
++    if( g_flushScheduled )
++        flushDiff();
++}
++
++inline json annotate( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    const std::string scope = aReq.value( "scope", "all" );
++    const std::string order = aReq.value( "order", "x" );
++    const std::string algo = aReq.value( "algorithm", "incremental" );
++
++    const ANNOTATE_SCOPE_T aScope = scope == "sheet" ? ANNOTATE_CURRENT_SHEET : ANNOTATE_ALL;
++    const ANNOTATE_ORDER_T aOrder = order == "y" ? SORT_BY_Y_POSITION : SORT_BY_X_POSITION;
++    const ANNOTATE_ALGO_T  aAlgo = algo == "sheet_x100"    ? SHEET_NUMBER_X_100
++                                   : algo == "sheet_x1000" ? SHEET_NUMBER_X_1000
++                                                           : INCREMENTAL_BY_REF;
++    const bool reset = aReq.value( "reset", false );
++
++    // Annotation writes every symbol it numbers: none may be held by a collaborator.
++    for( const SCH_SHEET_PATH& sheet : fr->Schematic().Hierarchy() )
++    {
++        if( aScope == ANNOTATE_CURRENT_SHEET && !( sheet == fr->GetCurrentSheet() ) )
++            continue;
++
++        for( SCH_ITEM* item : sheet.LastScreen()->Items().OfType( SCH_SYMBOL_T ) )
++        {
++            if( pluginHeld( item ) )
++                return fail( "HELD", "A collaborator is editing " + u8( static_cast<SCH_SYMBOL*>( item )->GetRef( &sheet ) )
++                                             + ": ask them, or annotate later" );
++        }
++    }
++
++    SCH_COMMIT    commit( fr );
++    LINE_REPORTER reporter;
++    fr->AnnotateSymbols( &commit, aScope, aOrder, aAlgo, aReq.value( "recursive", true ),
++                         aReq.value( "start", 0 ), reset, reset && aReq.value( "regroup_units", false ), true,
++                         reporter, SYMBOL_FILTER_NON_POWER );
++    commit.Push( _( "Annotate" ) );
++
++    return done( json{ { "kind", "annotate" }, { "report", reporter.m_lines } } );
++}
++
++// SCH_DRAWING_TOOLS::PlaceSymbol's body (addSymbol, annotate, AddToScreen, commit), at a given
++// place on the sheet on screen.
++inline json addSymbol( SCH_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    beforeChange();
++
++    LIB_ID id;
++
++    if( id.Parse( wx( aReq.value( "lib_id", "" ) ) ) >= 0 || !id.IsValid() )
++        return fail( "INVALID", "Give lib_id as LIBRARY:SYMBOL, e.g. Device:R" );
++
++    if( !aReq.value( "x", json() ).is_number() || !aReq.value( "y", json() ).is_number() )
++        return fail( "INVALID", "Give x and y in mm (the sheet on screen; the grid is 1.27 mm)" );
++
++    LIB_SYMBOL* lib = fr->GetLibSymbol( id );      // owned by the library cache
++
++    if( !lib )
++        return fail( "NOT_FOUND", "No symbol " + aReq.value( "lib_id", "" ) + " in the libraries: ecad_search_library finds one" );
++
++    SCHEMATIC&      sch = fr->Schematic();
++    SCH_SHEET_PATH& sheet = fr->GetCurrentSheet();
++    SCH_SCREEN*     screen = fr->GetScreen();
++    const int       unit = std::max( 1, std::min( aReq.value( "unit", 1 ), std::max( 1, lib->GetUnitCount() ) ) );
++    const VECTOR2I  at( iu( aReq["x"].get<double>() ), iu( aReq["y"].get<double>() ) );
++
++    SCH_SYMBOL* symbol = new SCH_SYMBOL( *lib, id, &sheet, unit, 0, at, &sch );
++
++    if( aReq.value( "value", json() ).is_string() )
++        symbol->SetValueFieldText( wx( aReq["value"].get<std::string>() ) );
++
++    if( aReq.value( "footprint", json() ).is_string() )
++        symbol->SetFootprintFieldText( wx( aReq["footprint"].get<std::string>() ) );
++
++    if( aReq.contains( "fields" ) && aReq["fields"].is_object() )
++    {
++        for( const auto& [name, value] : aReq["fields"].items() )
++        {
++            if( !value.is_string() )
++                continue;
++
++            if( SCH_FIELD* field = symbol->GetField( wx( name ) ) )
++            {
++                field->SetText( wx( value.get<std::string>() ) );
++            }
++            else
++            {
++                SCH_FIELD newField( symbol, FIELD_T::USER, wx( name ) );
++                newField.SetText( wx( value.get<std::string>() ) );
++                newField.SetVisible( false );
++                newField.SetPosition( symbol->GetPosition() );
++                symbol->AddField( newField );
++            }
++        }
++    }
++
++    const int rotation = ( ( aReq.value( "rotation", 0 ) % 360 ) + 360 ) % 360;
++    int       orientation = rotation == 90    ? SYM_ORIENT_90
++                            : rotation == 180 ? SYM_ORIENT_180
++                            : rotation == 270 ? SYM_ORIENT_270
++                                              : SYM_ORIENT_0;
++
++    if( aReq.value( "mirror", "" ) == "x" )
++        orientation |= SYM_MIRROR_X;
++    else if( aReq.value( "mirror", "" ) == "y" )
++        orientation |= SYM_MIRROR_Y;
++
++    symbol->SetOrientation( orientation );
++
++    if( aReq.value( "ref", json() ).is_string() )
++    {
++        symbol->SetRef( &sheet, wx( aReq["ref"].get<std::string>() ) );
++    }
++    else
++    {
++        // The drawing tool's annotate(), always on (the agent cannot leave "R?" to the user).
++        SCH_SHEET_LIST      hierarchy = sch.Hierarchy();
++        SCH_REFERENCE_LIST  existing;
++        SCHEMATIC_SETTINGS& settings = sch.Settings();
++        hierarchy.GetSymbols( existing, SYMBOL_FILTER_ALL );
++        existing.SortByReferenceOnly();
++
++        SCH_REFERENCE      newReference( symbol, sheet );
++        SCH_REFERENCE_LIST refs;
++        refs.AddItem( newReference );
++        refs.SetRefDesTracker( settings.m_refDesTracker );
++        refs.ReannotateByOptions( (ANNOTATE_ORDER_T) settings.m_AnnotateSortOrder,
++                                  (ANNOTATE_ALGO_T) settings.m_AnnotateMethod, settings.m_AnnotateStartNum,
++                                  existing, false, &hierarchy );
++        refs.UpdateAnnotation();
++    }
++
++    if( fr->eeconfig()->m_AutoplaceFields.enable )
++        symbol->AutoplaceFields( screen, AUTOPLACE_AUTO );
++
++    SCH_COMMIT commit( fr );
++    commit.Add( symbol, screen );
++    commit.Push( _( "Place Symbol" ) );
++    sheet.UpdateAllScreenReferences();
++
++    return done( json{ { "kind", "add_symbol" },
++                       { "symbol", symbolJson( symbol, sheet, true ) },
++                       { "note", "Pins are at the positions listed (mm): connect them with wires (ecad_edit_items) or labels" } } );
++}
++
++// ── the entry ──────────────────────────────────────────────────────────────────────────────
++
++inline std::string call( std::string aJson )
++{
++    const json req = json::parse( aJson, nullptr, false );
++
++    if( req.is_discarded() || !req.is_object() || !req.value( "op", json() ).is_string() )
++        return dump( refuse( "INVALID", "The request is {\"op\": ..., arguments}" ) );
++
++    SCH_EDIT_FRAME* fr = schFrame();
++
++    if( !fr )
++        return dump( refuse( "NO_EDITOR", "The schematic editor is not open" ) );
++
++    if( pcbjam_open::busy() )
++        return dump( refuse( "BUSY", "The editor is opening a file: try again in a moment" ) );
++
++    const std::string op = req["op"].get<std::string>();
++    const int         id = begin();
++
++    if( op == "erc" )
++        onMain( fr, id, [fr, id]() { return erc( fr, id ); } );
++    else if( op == "sheets" )
++        onMain( fr, id, [fr]() { return sheets( fr ); } );
++    else if( op == "sheet_items" )
++        onMain( fr, id, [fr, req]() { return sheetItems( fr, req ); } );
++    else if( op == "symbols" )
++        onMain( fr, id, [fr, req]() { return symbols( fr, req ); } );
++    else if( op == "nets" )
++        onMain( fr, id, [fr, req]() { return nets( fr, req ); } );
++    else if( op == "netlist" )
++        onMain( fr, id, [fr, req, id]() { return netlist( fr, req, id ); } );
++    else if( op == "bom" )
++        onMain( fr, id, [fr, req, id]() { return bom( fr, req, id ); } );
++    else if( op == "export" )
++        onMain( fr, id, [fr, req, id]() { return exportPlot( fr, req, id ); } );
++    else if( op == "sim_directives" )
++        onMain( fr, id, [fr]() { return simDirectives( fr ); } );
++    else if( op == "symbol_info" )
++        onCoroutine( fr, id, [fr, req]() { return symbolInfo( fr, req ); } );
++    else if( op == "annotate" )
++        onCoroutine( fr, id, [fr, req]() { return annotate( fr, req ); } );
++    else if( op == "add_symbol" )
++        onCoroutine( fr, id, [fr, req]() { return addSymbol( fr, req ); } );
++    else
++    {
++        finish( id, fail( "INVALID", "Unknown op " + op ) );
++        return dump( refuse( "INVALID", "Unknown op " + op ) );
++    }
++
++    return dump( json{ { "ok", true }, { "operation", id } } );
++}
++
++} // namespace sch
++} // namespace is1_agent
++
++EMSCRIPTEN_BINDINGS( is1_agent_sch )
++{
++    emscripten::function( "is1SchAgentCall", &is1_agent::sch::call );
++    emscripten::function( "is1SchAgentStatus", &is1_agent::status );
++    emscripten::function( "is1SchAgentVersion", &is1_agent::version );
++}
++
++#endif // __EMSCRIPTEN__
+diff --git a/wasm/bindings/pcbnew_embind.cpp b/wasm/bindings/pcbnew_embind.cpp
+index 33703a6..04ff7d4 100644
+--- a/wasm/bindings/pcbnew_embind.cpp
++++ b/wasm/bindings/pcbnew_embind.cpp
+@@ -4796,4 +4796,8 @@ EMSCRIPTEN_BINDINGS(pcbnew) {
+     function("kicadLibsAddEntry", &pcbjam_libs::addLibraryEntry PCBJAM_PARKER_POLICY);
+ #endif // !KICAD_MERGED_EMBIND
+ }
++
++// iS1 ECAD Editor: the agent's board operations (is1Pcb/is1Sch AgentCall); after the
++// bindings above, so this TU's helpers are in scope.
++#include "is1_agent_pcb.h"
+ #endif

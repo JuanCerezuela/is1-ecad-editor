@@ -1,0 +1,236 @@
+# iS1 ECAD Editor: notice of changes
+
+iS1 ECAD Editor is a modified version of PCBJam (https://github.com/PCBJam/pcbjam), which is
+KiCad (https://www.kicad.org/) compiled to WebAssembly with a web editor around it. PCBJam and
+KiCad are free software under the GNU General Public License, version 3 or later; the PCBJam
+shared packages (pcbjam-shared, pcbjam-shared-ui) are under the MIT licence; wxWidgets under the
+wxWindows Library Licence. iS1 ECAD Editor is distributed under the same terms (GPL v3 or later),
+with NO WARRANTY. It is not PCBJam or KiCad and is not affiliated with or endorsed by their
+authors.
+
+This notice is given under section 5(a) of the GNU GPL v3. The complete corresponding source of
+the served build is `source.tar.gz`, next to the editor (`/is1-ecad/source.tar.gz`).
+
+## Changes
+
+Modified by iSolution for iS1 PDM, 2026-12-16 (first version, PCBJam v0.4.5, commit ad61129).
+The changes are made by `rebrand.py` at build time; the exact result is `is1-ecad.patch` in the
+source archive. KiCad's C++ sources are changed only for the Help menu and the About dialog (11),
+the 3D mouse (12), the program's name (15), Preferences and ERC (19) and the importers of other
+tools' projects (22); wxWidgets only for the light chrome (10), the links of 11, typed values,
+dialog keys and buttons (13), controls, focus and menus (19) and the context menu (20).
+
+1. **Name.** "PCBJam" is replaced by "iS1 ECAD Editor" where a person reads it in the web editor
+   (page titles, the version badge, dialogs, the plugin manager, the memory dialog, toasts and
+   notices). Identifiers, protocol names (such as the `X-PCBJam-Plugin-Platform` header), storage
+   keys, file names, comments and every copyright and licence notice are kept as they are.
+2. **No third-party services.** The error reporting module (the Sentry SDK sending to Better
+   Stack) and the analytics module (Plausible) are replaced by our own modules that send error
+   reports (`/api/client-errors`) and an open/close usage record (`/api/usage`) only to the iS1
+   PDM server that serves the editor; "Report a problem" sends to that server too. Neither SDK
+   is in the build. Links to pcbjam.com, app.pcbjam.com, the PCBJam GitHub issues, Discord and
+   PCBJam's e-mail address are removed from the interface. The KiCad libraries (symbols,
+   footprints and 3D models) are served by iS1 PDM itself (`/is1-ecad/libs`) instead of
+   PCBJam's CDN, with the company ECAD library of the PDM's vault next to them in the library
+   tables (`src/wasm/libs/is1-company-source.ts`). KiCad's libraries load lazily
+   (`src/wasm/libs/is1-lazy-libs.ts`): the editor starts with their list and one combined index
+   of their items (`/is1-ecad/libs-index/<tag>/`, built with the editor by
+   `scripts/is1-libs-index.ts` from the published libraries with PCBJam's own indexer), and a
+   library is downloaded when one of its items is first used, where PCBJam downloaded every
+   library when the editor opened; 3D models are fetched when the 3D view or an export needs
+   them, in every session (PCBJam prefetched a board's models at project open except in
+   read-only viewers). The simulation
+   library of live simulation (`/is1-ecad/sim-library`, empty unless iSolution fills it: KiCad's
+   own SPICE models run) is served by iS1 PDM too; hosted plugins (PCBJam services) are off.
+3. **Served under `/is1-ecad/`.** The web editor's base path, its addresses
+   (`/is1-ecad/projects/<project>/…`, scope `is1-ecad`), the memory "airlock" page and its icons
+   follow that path; it reads projects from iS1 PDM (`/api/v1/ecad`) and its
+   WebAssembly from `/is1-ecad/wasm/<content hash>/` (a folder per build, named by the build
+   itself: a cached glue of one build never meets the wasm of another).
+4. **Brand.** iS1 ECAD Editor's own icons and card (original artwork) replace PCBJam's; the
+   social-preview tags naming PCBJam's demo site are removed.
+5. **Host page messages.** A `postMessage` bridge (`src/lib/host-bridge.ts`, same origin only)
+   tells the iS1 PDM page around the editor when it is ready, whether the document has unsaved
+   changes, which files were saved and when the editor failed, and lets that page ask for a save
+   or the current state. A save the PDM did not take (refused, too large, no answer) keeps the
+   document unsaved and is said as "Not saved: …" (`src/lib/is1-save-failure.ts`); "Report a
+   problem" is fitted to the PDM's request limit (the screenshot re-encoded smaller, else left out
+   and the user told: `src/lib/is1-report-fit.ts`). A save is reported as soon as the PDM
+   confirms it (2026-12-17; before, 0.5 s later), and the document counts as unsaved until then.
+6. **About and source.** A page `legal.html` (About/Legal) states the program's origin, licence,
+   absence of warranty and where its source is; the version badge links to it and to
+   `source.tar.gz` instead of PCBJam's site and repository, and from 2026-12-17 is not shown over
+   the editor: Help › About iS1 ECAD Editor (item 11) has the version and both links.
+7. **What is built** (2026-12-16). Besides the editors, the build includes the circuit simulator's
+   engine (ngspice in its own WebAssembly worker, PCBJam's `ngspice_service`: the simulator and
+   live simulation with its sound), the PCB Calculator (`calculator`) and, from 2026-12-17, the
+   OpenCASCADE 3D service (PCBJam's `occ_service`, its own WebAssembly worker: STEP, GLB and STL
+   export and the STEP/IGES component models of the 3D view), built from the same sources without
+   changes. ngspice is under the
+   modified BSD licence and the other licences its source lists; its licence files and those of
+   the other libraries compiled in are in `licenses/dependencies/`, their source archives in
+   source.tar.gz.
+8. **Loading on a busy server** (2026-12-17). Requests the editor reads with (GET/HEAD, same
+   origin: the project, its files, the WebAssembly, the libraries) are tried again with backoff
+   when the server answers 429/502/503/504 or not at all, or sends an HTML page where a script,
+   style, WebAssembly or JSON answer was expected, for about 30 seconds at most; writes are never
+   repeated (`src/lib/is1-fetch-retry.ts`). The page's own scripts and styles and its lazily
+   loaded parts are loaded again the same way (an inline script in `index.html`, a build plugin
+   `is1-chunk-retry.ts`). While it waits the page says "The server is busy, retrying…"; if it
+   still fails, "Couldn't load" with Try again.
+9. **Saving again after a failed save** (2026-12-17). A save the server answered unclearly (429,
+   5xx, no answer), which PCBJam treats as "unknown" and after which it refuses every further save
+   of that file, is settled by asking the server what it has (`src/lib/is1-save-retry.ts`): when
+   the server has the saved bytes it counts as saved; when it is still at the revision the editor
+   is based on, the save counts as not made and the next save sends the editor's current content
+   against that revision; when the server doesn't answer the question either, the save counts as
+   not made ("the server isn't answering", Save again): the next save is a compare-and-swap on the
+   same revision, and if the unanswered save did land, its 409 finds the editor's earlier bytes on
+   the server and adopts their revision. A newer version saved by someone else stays blocked
+   ("Not saved: a newer version is on the server"), and the PDM page offers "Download my version":
+   the host bridge's `download` message has KiCad write its state to memory and downloads the
+   blocked file. There is no "save under another name" in the vault layer, so none is offered.
+   The OpenCASCADE and ngspice workers' files are fetched with the same retries before they start.
+10. **Light chrome** (2026-12-17). The toolbars, panels, menus, tabs and dialogs of the light
+   theme use the light, neutral colours of iS1 PDM Web (face #f4f6f8, edges and separators
+   #b0bac2/#c3ccd3, disabled text #6e767c, selection #2860c6) instead of the classic #d4d0c8
+   button face: wxWidgets' system-colour table of the WebAssembly port (`src/wasm/settings.cpp`)
+   and its DOM widgets (`build/wasm/wx-dom.js`), by `patches/wxwidgets/0001-is1-light-chrome.patch`.
+   The dark theme and the schematic and PCB colour themes are unchanged.
+11. **Help menu and About dialog** (2026-12-17). KiCad's Help menu, in every frame, no longer
+   offers "Get Involved" and "Donate" (KiCad's own campaigns), nor do the hotkey lists; "Report Bug" opens the editor's
+   "Report a problem" (item 2) instead of KiCad's issue tracker. The About dialog names iS1 ECAD
+   Editor, its version and iSolution, and says it is based on KiCad (its version, PCBJam's
+   commit), © the KiCad developers; it links to the source code (`/is1-ecad/source.tar.gz`), the
+   GPL and the licences of the libraries it includes; KiCad's credits are kept (the tab "KiCad
+   credits", naming kicad.org); the Donate button and KiCad's website, forum and bug-tracker links
+   are removed. "Copy Version Info" starts with the product and its KiCad base.
+   `patches/kicad/0001-is1-help-menu-about.patch`, `patches/wxwidgets/0002-is1-report-problem-own-links.patch`.
+12. **3D mouse** (2026-12-17). A 3Dconnexion SpaceMouse moves the views: KiCad's 3D mouse plugins
+   (`NL_PCBNEW_PLUGIN`, `NL_SCHEMATIC_PLUGIN`, `NL_3D_VIEWER_PLUGIN`), which PCBJam leaves out or
+   stubs, have browser builds that take the motion from the page (`patches/kicad/
+   0002-is1-spacemouse-webhid.patch`: `common/spacenav/web_spacemouse.cpp` and one small file per
+   plugin). iS1 PDM's page reads the device over WebHID (Chrome, Edge) and posts each display
+   frame's view deltas to the editor (host bridge `spacemouse`, `spacemouse-button`); KiCad applies
+   them on its event loop to the canvas of its focused window: in the PCB, footprint, schematic and
+   symbol editors the cap pans (slide, push/pull) and zooms about the view's centre (press/lift),
+   in the 3D viewer it moves and turns the camera about the screen's axes. Only the view changes
+   (no tool event). The buttons fit the view (left in the 3D viewer: its reset, Home). KiCad's
+   SpaceMouse preferences (speeds, reversed axes) apply and their page is shown in Preferences.
+13. **Typed values, dialog keys and buttons** (2026-12-17). Text typed into the PCB Calculator
+    reaches it (results update on every change, as in KiCad): the WebAssembly port of wxWidgets
+    now declares the JavaScript helpers its DOM bridge calls (`stringToNewUTF8`) itself, so every
+    app links them, where an app whose own code didn't use them (the calculator) failed to read
+    any typed value. Single-line text fields and labelled buttons get a font-derived minimum
+    height, so rows no longer crowd or overlap. Esc in a dialog's text field cancels the dialog
+    (a table cell being edited first cancels its edit) and Enter in a single-line field presses the
+    dialog's default button, as on the desktop. Push buttons look like iS1 PDM Web's buttons
+    (border, hover, pressed, keyboard focus ring, disabled), with the default button (OK) filled
+    in the accent colour. `patches/wxwidgets/0003-is1-text-input-events-buttons.patch`.
+14. **Report tools for the agent** (2026-12-17). New read-only agent tools answer a typical
+    question in one call (`src/lib/agent-reports.ts`, used by `src/lib/agent-tools.ts`): a net's
+    pads, tracks, vias, zones, connectivity and DRC items (`ecad_net_report`), a component with its
+    symbol (`ecad_component_report`), the schematic read from either editor (`ecad_schematic_read`:
+    from the board editor, the schematic files as last saved in the project), DRC and ERC grouped
+    by type and net (`ecad_drc_summary`, `ecad_erc_summary`) and several reads at once
+    (`ecad_query`). They only combine what the editor and KiCad already give; nothing is changed.
+    A tool call that comes while the editor is still loading its document waits for it (up to 30 s)
+    instead of failing at once (a turn started as the page opened, slower behind a proxy).
+15. **The program's name** (2026-12-17). Where KiCad's user interface names the program (menus such
+   as "Getting Started with KiCad", window and frame names such as "KiCad PCB Editor", dialogs and
+   messages such as "This file was created by an older version of KiCad", tooltips, preferences), it
+   says iS1 ECAD Editor (or "the editor", or nothing where the name adds nothing). KiCad's texts go
+   through gettext: every one that contains "KiCad" is classified in
+   `brand-strings/classification.csv` (product, format, credit, library, not shown) and the product
+   ones form an English catalog compiled into the editor and loaded as KiCad's own when the UI is in
+   English (`patches/kicad/0003-is1-brand-strings.patch`); the build stops on a new string with
+   "KiCad" until it is classified. KiCad stays where it is right and required: the file formats
+   and their compatibility (file types, "KiCad format", import and export, layer and font names,
+   versions of KiCad), the credits, licence and "based on KiCad", KiCad's documentation and its
+   official libraries. Not translatable, so changed in the source: the drawing sheet's
+   `${KICAD_VERSION}` ("iS1 ECAD Editor (KiCad <version>)") and the built-in colour themes'
+   names ("Default", "Classic"). The About dialog shows the iS1 ECAD Editor mark instead of
+   KiCad's logo (no third-party logos; the "based on KiCad" credit stays in its text); KiCad's
+   splash screen is off in this build and the browser tab shows the editor's own icon. The web editor's own texts that named KiCad as the program
+   ("Starting KiCad…", "KiCad's font lists", the simulator's "KiCad's model") say "the editor".
+16. **The keyboard comes back with a click; a stuck editor says so** (2026-12-17). wx's mouse
+   handlers cancel every mousedown on KiCad's canvases, which is also what would move the browser's
+   focus back into the editor's frame: after a click on the iS1 PDM page around the editor (its
+   header, toolbar or a menu), clicks on the canvas still reached KiCad but every key went to the
+   page. No hotkey and no Escape worked, so a paste waiting on the cursor looked like a frozen editor.
+   A press anywhere in the editor now takes the focus back first (the host bridge, capture phase:
+   schematic and board canvases, 3D viewer, calculator, dialogs), and the page gives the focus back
+   to the editor when one of its own dialogs or menus closes. A watchdog in the host bridge tells the
+   page when KiCad has been stuck for 20 s (a handler parked with no dialog open, no loop turning
+   and no wait resolving; host bridge `stalled`, `stall-over`): the page says "The editor stopped
+   responding" and offers Save and reload; a save that can't get through (KiCad's save runs on its
+   own loop) is said, with Reload without saving.
+   `web/host-bridge.ts`.
+17. **Right click is KiCad's** (2026-12-17). Everything wx draws on its own canvases (the hierarchy
+   navigator, the layer manager, the properties panel, grids, toolbars, the drawing canvas) let the
+   browser's context menu (Back, Reload, Save as, Inspect…) open over KiCad's. The host bridge
+   cancels the browser's menu everywhere in the editor except text fields (copy, paste there); only
+   the contextmenu event is cancelled, the right button's press and release still reach wx.
+   `web/host-bridge.ts`.
+
+18. **The project's libraries are saved** (2026-12-17). Only KiCad's document saves (sheets, board,
+   .kicad_pro) reached iS1 PDM. What the Symbol and Footprint Editors write into the project (a
+   symbol saved into a project library, a library made with "New Library…" and its sym-lib-table
+   row, a footprint in a project .pretty folder and its fp-lib-table row, the board's .kicad_dru)
+   stayed in the browser's memory: not in the draft, not checked in by Save to PDM, gone on reload.
+   Each such file KiCad finishes writing in the project folder (a rename over the target, or the
+   close of a file opened for writing) now goes to the same save as the documents; files the page
+   itself puts there, temp files and anything outside the project are not sent.
+   `web/project-file-sync.ts`, `web/host-bridge.ts`.
+19. **Preferences, spin controls, focus** (2026-12-18). Preferences shows only what applies in the
+    browser: no helper applications (text editor, PDF viewer), Open Preferences Directory, Version
+    Control, Plugins (Python, KiCad API) and PCB Editor > Plugins, project backup location and
+    format, schematic Data Sources (ODBC) or "Remember open files" or "Focus follows mouse" (one editor per page; the hidden settings keep their
+    stored values). Spin controls ("File history size", "Maximum total backup size", Board Setup >
+    Constraints) are shown a line tall, where they had no height, and step on the arrow keys;
+    radio buttons get a line's height. A page of Preferences, Board Setup or Schematic Setup
+    taller than the editor's area scrolls instead of drawing its rows over each other. A dialog
+    that opens with nothing focused gives the keyboard to its first field (Global Label
+    Properties), keys typed while a field is still opening (a table cell) are kept, and choosing
+    Place > Draw Filled Zones from the menu no longer puts the first corner where the menu was.
+    Tab in a text field (a table cell's editor) moves to the next cell or control instead of out
+    of the dialog to the page. The ERC dialog shows errors and warnings until they are unticked
+    (a fresh profile had every severity unticked: "Violations (0)").
+    `patches/kicad/0004-is1-paged-dialog-pages-scroll.patch`,
+    `patches/kicad/0005-is1-preferences-browser-only.patch`,
+    `patches/kicad/0006-is1-erc-shows-errors-and-warnings.patch`,
+    `patches/wxwidgets/0005-is1-spin-focus-menus.patch` (after the context menu's 0004).
+20. **KiCad's menus on its panels** (2026-12-18). The wasm port never sent wxEVT_CONTEXT_MENU, from
+   which KiCad's hierarchy navigator (its empty space), net navigator and search pane open their
+   menus. A right press nobody handled now sends it, at the pointer, as wxGTK does (a widget that
+   opens its own menu on the press, like the tree's item right click, handles the press: one menu).
+   `patches/wxwidgets/0004-is1-context-menu-event.patch`.
+21. **The agent's reads in a read-only view** (2026-12-17). In a read-only view (Open read-only,
+    a reader) the shared document of the board or sheet stays empty, so the agent's reads of it
+    (`ecad_find_components`, `ecad_component`, nets, `ecad_read_items`, `ecad_get_items`,
+    selection, `ecad_select`, `ecad_highlight`, the summary and the reports) found nothing, and a
+    component on the sheet on screen was "on another sheet". There they now read KiCad's file of
+    the board or of the sheet on screen, built into a document of its own with PCBJam's
+    `fileToDoc`/`docToY` (`src/lib/agent-read-doc.ts`): the same items and ids KiCad shows. The
+    changes answer that the view is read-only. WasmTool publishes the session's read-only state
+    for this (`window.__is1EcadReadOnly`); an editing session always reads its shared document.
+22. **Import non-KiCad project** (2026-12-17): Altium, EAGLE, CADSTAR, EasyEDA Std and Pro.
+    KiCad's Altium importers are built into the editor: in `thirdparty/compoundfilereader`,
+    `std::basic_string<uint16_t>` became `std::u16string`, and the build includes and registers
+    `pcbnew/pcb_io/altium` and `eeschema/sch_io/altium`
+    (`patches/kicad/0007-is1-altium-import.patch`). The EAGLE, CADSTAR and EasyEDA (Std, Pro)
+    schematic importers are built and registered too (their board importers already were;
+    `patches/kicad/0008-is1-import-project-schematics.patch`). A new engine operation imports a
+    project of one of these tools into a new KiCad project as KiCad's "Import Non-KiCad Project"
+    does, and writes a report of the importers' messages
+    (`patches/pcbjam/0005-is1-import-project.patch`, `wasm/bindings/is1_import_project_pcb.h`,
+    `is1_import_project_sch.h`).
+
+23. **A read-only view answers KiCad's questions while it opens** (2026-12-17). When KiCad's open
+    of a file stopped on a message box ("An error was found when loading the schematic that has
+    been automatically fixed"), a read-only view kept its loading cover over the box, the read-only
+    lock waited behind the open and gave up after 30 s: "The editor hit an unrecoverable error and
+    stopped". Now the cover steps aside while such a dialog is up, so it can be answered, and the
+    lock waits for it (its 30 s count only while no dialog is up). An agent's read in a read-only
+    view reads the file on screen without waiting for the open. `readonly_open_dialog.py`
+    (WasmTool.tsx, wasm/open-flow.ts), `web/agent-tools.ts`.

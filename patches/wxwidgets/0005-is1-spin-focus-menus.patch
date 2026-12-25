@@ -1,0 +1,420 @@
+iS1: spin controls and radio rows a line tall, dialogs focus a control, menu bar choices.
+
+On top of 0003 and 0004 (the context menu):
+- Single-line wxRadioButton gets a font-derived minimum height (as wxCheckBox).
+- wxControl::GetSizeFromTextSize() has a port answer (text + the field's
+  padding, a line tall) instead of wxDefaultSize: wxSpinCtrl and
+  wxSpinCtrlDouble (generic) were 0 px tall and missing from their rows
+  (Preferences: "File history size", "Maximum total backup size", canvas
+  scale; Board Setup > Constraints). Up/Down/PageUp/PageDown in a single-line
+  field reach the control as wxEVT_KEY_DOWN and wxEVT_CHAR after
+  wxEVT_CHAR_HOOK, so a spin control steps on the arrow keys.
+- A dialog shown with nothing focused in it gives the keyboard to its first
+  control (KiCad's Global Label Properties: typing right away went nowhere).
+  A focus the browser refuses (the control's window not shown yet: a grid
+  cell editor, a dropdown's filter box) is retried on the next frames, and
+  characters typed meanwhile are kept and typed into the field.
+- A menu bar choice is preceded by wxEVT_MENU_HIGHLIGHT for its item, as on
+  native ports, so KiCad starts the tool without the pointer's position
+  (Place > Draw Filled Zones put the first corner where the menu was).
+- Tab and Shift+Tab in a text field go to wx (wxEVT_CHAR_HOOK, wxEVT_KEY_DOWN,
+  then the next control) instead of the browser, whose focus move left the
+  dialog for the page around the editor: in a grid cell editor Tab moves to
+  the next cell, as on the desktop.
+
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index 474def5..bf1e674 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -117,7 +117,7 @@
+               ENTER: 6, SPIN_UP: 7, SPIN_DOWN: 8, MENU: 9, TOOL: 10,
+               TAB: 11, SCROLL: 12,
+               KEY_UP: 13, KEY_DOWN: 14, KEY_PAGEUP: 15, KEY_PAGEDOWN: 16,
+-              DBLCLICK: 17, KEY_ESCAPE: 18 };
++              DBLCLICK: 17, KEY_ESCAPE: 18, KEY_TAB: 19, KEY_BACKTAB: 20 };
+   // Navigation keys an <input> does not need for editing, forwarded to wx as
+   // wxEVT_CHAR_HOOK (findings O-2: filter-box Enter/arrows were dead).
+   var NAV_KEY_EVT = { ArrowUp: EVT.KEY_UP, ArrowDown: EVT.KEY_DOWN,
+@@ -519,6 +519,14 @@
+             // Esc belongs to the dialog (Cancel) as on the desktop; the
+             // stopPropagation below kept it from wx altogether (iS1).
+             dispatch(domId, EVT.KEY_ESCAPE);
++          } else if (ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey &&
++                     !ev.altKey && !ev.isComposing) {
++            // The browser would move the focus by the page's order, out of
++            // the dialog (to the page's header buttons) and out of a grid
++            // whose cell editor this is; wx moves it as on the desktop
++            // (the grid's next cell, the dialog's next control) (iS1).
++            ev.preventDefault();
++            dispatch(domId, ev.shiftKey ? EVT.KEY_BACKTAB : EVT.KEY_TAB);
+           } else if (valueEl.tagName === 'INPUT' && NAV_KEY_EVT[ev.key] &&
+                      !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+             // Fire-and-forget: wx_dom_event is a promising export, so the
+@@ -1109,9 +1117,63 @@
+     if (el) el.style.display = shown ? (el.dataset.wxDisplay || '') : 'none';
+   };
+ 
++  // wx can focus a control before the browser can: a grid cell editor, a
++  // dropdown's filter box or a dialog's field focused while its window is
++  // still display:none (or not yet placed) refuses focus(). Retry on the next
++  // frames, and keep the characters typed meanwhile (they would reach the
++  // canvas behind and be lost) to type them into the field once it has the
++  // focus (iS1).
++  var pendingFocus = null;
++  function bufferPendingKey(ev) {
++    var p = pendingFocus;
++    if (!p || ev.isComposing) return;
++    if (ev.type === 'keydown' && ev.key && ev.key.length === 1 &&
++        !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
++      p.buf += ev.key;
++      ev.preventDefault();
++      ev.stopImmediatePropagation();
++    } else if (ev.type === 'keypress' && p.buf) {
++      ev.preventDefault();
++      ev.stopImmediatePropagation();
++    }
++  }
++  function endPendingFocus() {
++    var p = pendingFocus;
++    pendingFocus = null;
++    window.removeEventListener('keydown', bufferPendingKey, true);
++    window.removeEventListener('keypress', bufferPendingKey, true);
++    return p;
++  }
++  function retryPendingFocus() {
++    var p = pendingFocus;
++    if (!p) return;
++    if (p.el.isConnected) p.el.focus();
++    if (document.activeElement === p.el) {
++      endPendingFocus();
++      if (p.buf && isEditable(p.el)) {
++        var len = p.el.value.length;
++        var a = p.el.selectionStart == null ? len : p.el.selectionStart;
++        var b = p.el.selectionEnd == null ? len : p.el.selectionEnd;
++        p.el.setRangeText(p.buf, a, b, 'end');
++        p.el.dispatchEvent(new Event('input', { bubbles: true }));
++      }
++    } else if (++p.tries < 30 && p.el.isConnected) {
++      requestAnimationFrame(retryPendingFocus);
++    } else {
++      endPendingFocus();
++    }
++  }
+   window.wxDomFocus = function (domId) {
+     var el = inputs.get(domId) || controls.get(domId);
+-    if (el && document.activeElement !== el) el.focus();
++    if (!el) return;
++    if (pendingFocus) endPendingFocus();
++    if (document.activeElement === el) return;
++    el.focus();
++    if (document.activeElement === el) return;
++    pendingFocus = { el: el, buf: '', tries: 0 };
++    window.addEventListener('keydown', bufferPendingKey, true);
++    window.addEventListener('keypress', bufferPendingKey, true);
++    requestAnimationFrame(retryPendingFocus);
+   };
+ 
+   // Counterpart of wxDomFocus for wx focus moving to a canvas-drawn window
+@@ -1119,6 +1181,7 @@
+   // still has it, so keys go back to wx. Controls outside wx-dom (the host
+   // page's own inputs) are never touched.
+   window.wxDomBlurActive = function () {
++    if (pendingFocus) endPendingFocus();
+     var ae = document.activeElement;
+     if (ae && ae !== document.body && ae.closest && ae.closest('.wx-dom-control')) {
+       ae.blur();
+diff --git a/include/wx/wasm/private/dom.h b/include/wx/wasm/private/dom.h
+index c56793e..54435a0 100644
+--- a/include/wx/wasm/private/dom.h
++++ b/include/wx/wasm/private/dom.h
+@@ -14,6 +14,7 @@
+ #include "wx/arrstr.h"
+ 
+ class wxWindowWasm;
++class WXDLLIMPEXP_FWD_CORE wxWindow;
+ 
+ // domId -> window routing table, maintained by src/wasm/domevents.cpp.
+ void wxDomRegisterWindow(int domId, wxWindowWasm *window);
+@@ -57,6 +58,18 @@ inline void wxDomSetText(int domId, const wxString& text)
+ // every app that includes wx.
+ #define wxDOM_EVENT_KEY_ESCAPE static_cast<wxDomEventKind>(18)
+ 
++// Tab / Shift+Tab typed into a DOM editable (wx-dom.js EVT.KEY_TAB /
++// KEY_BACKTAB): the browser's own focus move would leave the dialog for the
++// page around the editor; wx moves the focus instead (a grid cell editor: the
++// next cell) (iS1).
++#define wxDOM_EVENT_KEY_TAB static_cast<wxDomEventKind>(19)
++#define wxDOM_EVENT_KEY_BACKTAB static_cast<wxDomEventKind>(20)
++
++// Tab on a DOM control as natively: wxEVT_CHAR_HOOK (propagating to the
++// dialog), then wxEVT_KEY_DOWN to the control's handler chain. True when one
++// of them took it; the caller then leaves the focus alone (src/wasm/window.cpp).
++bool wxWasmSendDomTab(wxWindow *win, bool backward);
++
+ // Marks a <button> as its window's default (primary) button, clearing the
+ // mark from the other buttons of the same top-level window (iS1). weak: only
+ // when no button of that window is marked yet (a dialog's wxID_OK before any
+diff --git a/src/common/ctrlcmn.cpp b/src/common/ctrlcmn.cpp
+index 12e0878..7743321 100644
+--- a/src/common/ctrlcmn.cpp
++++ b/src/common/ctrlcmn.cpp
+@@ -149,11 +149,25 @@ void wxControlBase::DoUpdateWindowUI(wxUpdateUIEvent& event)
+ #endif // wxUSE_RADIOBTN
+ }
+ 
++#ifdef __WXWASM__
++// The WebAssembly port has no native metrics to ask: a text field is the
++// text plus the <input>'s padding and border, at least a line tall. Without
++// this every control sized from its text (wxSpinCtrl, wxSpinCtrlDouble and
++// the text of other generic composites) got wxDefaultSize, a -1 tall best
++// size, and vanished from its row (KiCad's Preferences: "File history size",
++// "Maximum total backup size") (iS1).
++wxSize wxControlBase::DoGetSizeFromTextSize(int xlen, int ylen) const
++{
++    const int line = GetCharHeight();
++    return wxSize(xlen > 0 ? xlen + 12 : -1, wxMax(ylen, line + 10));
++}
++#else
+ wxSize wxControlBase::DoGetSizeFromTextSize(int WXUNUSED(xlen),
+                                             int WXUNUSED(ylen)) const
+ {
+     return wxSize(-1, -1);
+ }
++#endif
+ 
+ /* static */
+ wxString wxControlBase::GetLabelText(const wxString& label)
+diff --git a/src/wasm/control.cpp b/src/wasm/control.cpp
+index f978995..da5b1e0 100644
+--- a/src/wasm/control.cpp
++++ b/src/wasm/control.cpp
+@@ -12,6 +12,7 @@
+ #include "wx/control.h"
+ 
+ #include "wx/button.h"
++#include "wx/radiobut.h"
+ #include "wx/textctrl.h"
+ #include "wx/wasm/private/dom.h"
+ 
+@@ -46,8 +47,8 @@ bool wxControl::Create(wxWindow *parent, wxWindowID id,
+ }
+ 
+ // The DOM measure is taken before layout and comes out a sliver tall for a
+-// single-line <input> (15 px for a 14 px line) or a labelled <button>
+-// (16 px): rows of flex grids crowd or overlap (PCB Calculator, Track Width).
++// single-line <input> (15 px for a 14 px line), a radio button or a labelled
++// <button> (16 px): rows of flex grids crowd or overlap (PCB Calculator, Track Width).
+ // Floor them to a line plus padding and border, as wxChoice::DoGetBestSize
+ // does; a labelled button is at least 80 px wide unless wxBU_EXACTFIT (iS1).
+ // Here rather than in overrides so that wx's public headers stay unchanged.
+@@ -61,6 +62,15 @@ static wxSize WasmFloorBestSize(const wxControl *self, wxSize best)
+         return best;
+     }
+ #endif
++#if wxUSE_RADIOBTN
++    // like wxCheckBox::DoGetBestSize: a radio row is at least a line tall
++    // (Preferences > Common: "Accelerated Graphics" under the antialiasing row)
++    if (wxDynamicCast(self, wxRadioButton))
++    {
++        best.y = wxMax(best.y, self->GetCharHeight() + 8);
++        return best;
++    }
++#endif
+ #if wxUSE_BUTTON
+     if (wxDynamicCast(self, wxButton) && !self->GetLabelText().empty())
+     {
+diff --git a/src/wasm/dialog.cpp b/src/wasm/dialog.cpp
+index b90bc0d..07a1744 100644
+--- a/src/wasm/dialog.cpp
++++ b/src/wasm/dialog.cpp
+@@ -38,6 +38,8 @@
+ #endif
+ 
+ #include "wx/evtloop.h"
++#include "wx/control.h"
++#include "wx/weakref.h"
+ #include "wx/modalhook.h"
+ #include "wx/wasm/private/dispatch.h"
+ #include "wx/wasm/private/mailbox.h"
+@@ -164,6 +166,31 @@ void wxDialog::OnCloseWindow(wxCloseEvent& WXUNUSED(event))
+     s_closing.DeleteObject(this);
+ }
+ 
++namespace
++{
++// The first control of `win` (depth first, in creation order) that takes the
++// keyboard focus, as a native dialog focuses when it is shown.
++bool wxWasmFocusFirstControl(wxWindow *win)
++{
++    for ( wxWindowList::compatibility_iterator node = win->GetChildren().GetFirst();
++          node; node = node->GetNext() )
++    {
++        wxWindow *child = node->GetData();
++        if ( child->IsTopLevel() || !child->IsShown() || !child->IsEnabled() )
++            continue;
++        if ( wxDynamicCast(child, wxControl) && child->AcceptsFocusFromKeyboard() &&
++             child->GetChildren().IsEmpty() )
++        {
++            child->SetFocus();
++            return true;
++        }
++        if ( wxWasmFocusFirstControl(child) )
++            return true;
++    }
++    return false;
++}
++} // anonymous namespace
++
+ bool wxDialog::Show(bool show)
+ {
+     if ( !show )
+@@ -196,8 +223,25 @@ bool wxDialog::Show(bool show)
+     bool ret = wxDialogBase::Show(show);
+ 
+     if ( show )
++    {
+         InitDialog();
+ 
++        // A dialog shown with nothing focused in it (the app set no initial
++        // focus: KiCad's Global Label Properties) gets the keyboard on its
++        // first control, as wxGTK/wxMSW give it, so typing right away goes
++        // into the dialog. After the app's own CallAfter focusing (iS1).
++        wxWeakRef<wxDialog> self(this);
++        wxTheApp->CallAfter([self]()
++        {
++            if ( !self || !self->IsShown() )
++                return;
++            for ( wxWindow *w = wxWindow::FindFocus(); w; w = w->GetParent() )
++                if ( w == self.get() )
++                    return;
++            wxWasmFocusFirstControl(self.get());
++        });
++    }
++
+     return ret;
+ }
+ 
+diff --git a/src/wasm/menu.cpp b/src/wasm/menu.cpp
+index 1df0e70..e6baca4 100644
+--- a/src/wasm/menu.cpp
++++ b/src/wasm/menu.cpp
+@@ -405,6 +405,17 @@ void wxMenuBar::OnDomEvent(wxDomEventKind kind)
+             if (checkable)
+                 item->Toggle();
+ 
++            // A native menu bar reports the item under the pointer
++            // (wxEVT_MENU_HIGHLIGHT) before it is chosen; KiCad tells a menu
++            // bar choice from a hotkey by it and starts the tool without the
++            // pointer's position (the first zone corner is not where the
++            // menu was clicked) (iS1).
++            if (menu)
++            {
++                wxMenuEvent highlight(wxEVT_MENU_HIGHLIGHT, id, menu);
++                wxMenu::ProcessMenuEvent(menu, highlight, GetFrame());
++            }
++
+             if (menu)
+                 menu->SendEvent(id, checkable ? item->IsChecked() : -1);
+ 
+diff --git a/src/wasm/textctrl.cpp b/src/wasm/textctrl.cpp
+index 70e4811..734a6f4 100644
+--- a/src/wasm/textctrl.cpp
++++ b/src/wasm/textctrl.cpp
+@@ -206,6 +206,54 @@ void wxTextCtrl::OnDomEvent(wxDomEventKind kind)
+             WasmSendDomCharHook(WXK_ESCAPE);
+             return;
+ 
++        case wxDOM_EVENT_KEY_TAB:
++        case wxDOM_EVENT_KEY_BACKTAB:
++            // Tab as natively: wxEVT_CHAR_HOOK (KiCad DIALOG_SHIM's tab
++            // order), then wxEVT_KEY_DOWN (a grid cell editor's pushed
++            // handler: the grid moves to the next cell), then a multi-line
++            // wxTE_PROCESS_TAB field takes the character; else the focus
++            // moves to the next control (iS1).
++            if (wxWasmSendDomTab(this, kind == wxDOM_EVENT_KEY_BACKTAB))
++                return;
++            if (IsMultiLine() && (GetWindowStyle() & wxTE_PROCESS_TAB))
++            {
++                WriteText(wxS("\t"));
++                return;
++            }
++            Navigate(kind == wxDOM_EVENT_KEY_BACKTAB
++                         ? wxNavigationKeyEvent::IsBackward
++                         : wxNavigationKeyEvent::IsForward);
++            return;
++
++        case wxDOM_EVENT_KEY_UP:
++        case wxDOM_EVENT_KEY_DOWN:
++        case wxDOM_EVENT_KEY_PAGEUP:
++        case wxDOM_EVENT_KEY_PAGEDOWN:
++            // Arrow keys in a single-line field: wxEVT_CHAR_HOOK first (list
++            // navigation of a search box), then wxEVT_KEY_DOWN and wxEVT_CHAR
++            // to the control as natively, so wxSpinCtrl's text (generic: it
++            // steps on EVT_CHAR WXK_UP/WXK_DOWN) and grid editors see them (iS1).
++            {
++                const int code = kind == wxDOM_EVENT_KEY_UP     ? WXK_UP
++                               : kind == wxDOM_EVENT_KEY_DOWN   ? WXK_DOWN
++                               : kind == wxDOM_EVENT_KEY_PAGEUP ? WXK_PAGEUP
++                                                                : WXK_PAGEDOWN;
++                if (WasmSendDomCharHook(code))
++                    return;
++                wxKeyEvent down(wxEVT_KEY_DOWN);
++                down.m_keyCode = code;
++                down.SetEventObject(this);
++                down.SetId(GetId());
++                if (HandleWindowEvent(down))
++                    return;
++                wxKeyEvent ch(wxEVT_CHAR);
++                ch.m_keyCode = code;
++                ch.SetEventObject(this);
++                ch.SetId(GetId());
++                HandleWindowEvent(ch);
++            }
++            return;
++
+         default:
+             wxControl::OnDomEvent(kind);
+             return;
+diff --git a/src/wasm/window.cpp b/src/wasm/window.cpp
+index a354a27..e637a9c 100644
+--- a/src/wasm/window.cpp
++++ b/src/wasm/window.cpp
+@@ -690,10 +690,38 @@ bool wxWindowWasm::WasmSendDomCharHook(int keyCode)
+     return handled && !hook.IsNextEventAllowed();
+ }
+ 
++bool wxWasmSendDomTab(wxWindow *win, bool backward)
++{
++    wxKeyEvent hook(wxEVT_CHAR_HOOK);
++    hook.m_keyCode = WXK_TAB;
++    hook.SetShiftDown(backward);
++    hook.SetEventObject(win);
++    hook.SetId(win->GetId());
++    if (win->HandleWindowEvent(hook) && !hook.IsNextEventAllowed())
++        return true;
++
++    wxKeyEvent down(wxEVT_KEY_DOWN);
++    down.m_keyCode = WXK_TAB;
++    down.SetShiftDown(backward);
++    down.SetEventObject(win);
++    down.SetId(win->GetId());
++    return win->HandleWindowEvent(down);
++}
++
+ void wxWindowWasm::OnDomEvent(wxDomEventKind kind)
+ {
+     switch ( kind )
+     {
++        case wxDOM_EVENT_KEY_TAB:
++        case wxDOM_EVENT_KEY_BACKTAB:
++            // Tab on a DOM control: wx moves the focus, not the browser (iS1).
++            if (!wxWasmSendDomTab(static_cast<wxWindow *>(this),
++                                  kind == wxDOM_EVENT_KEY_BACKTAB))
++                Navigate(kind == wxDOM_EVENT_KEY_BACKTAB
++                             ? wxNavigationKeyEvent::IsBackward
++                             : wxNavigationKeyEvent::IsForward);
++            break;
++
+         case wxDOM_EVENT_KEY_UP:
+             WasmSendDomCharHook(WXK_UP);
+             break;

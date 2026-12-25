@@ -1,0 +1,226 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 49ceb71..36a29b3 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -35,6 +35,7 @@ import { loadSessionIdentity, seedSessionIdentity, sessionIdentity } from "@/lib
+ import { useThemeValue } from "@/lib/theme";
+ import { bootKicadTool } from "@/wasm/boot";
+ import { waitForEditorFrame, is1InputDialogUp } from "@/wasm/open-flow";
++import { mergeSettings } from "@/lib/is1-settings-save";
+ import {
+   autoDownloadEnabled,
+   isWasmDownloaded,
+@@ -1865,6 +1866,7 @@ export function WasmTool({
+               paths,
+               provider: yjsProviderConfig(),
+               log: append,
++              together: (p, base, text, room, yields) => mergeSettings(p, base, text, room, yields)?.text ?? null, // iS1
+               onRestaged: (p, text) => {
+                 sidecarSweepRef.current?.noteRestaged(p, new TextEncoder().encode(text));
+                 settingsHeard(slug, p, text); // iS1: sees to it that the server has it, too
+diff --git a/web/standalone/src/lib/is1-settings-save.test.ts b/web/standalone/src/lib/is1-settings-save.test.ts
+index dfe570a..efebabb 100644
+--- a/web/standalone/src/lib/is1-settings-save.test.ts
++++ b/web/standalone/src/lib/is1-settings-save.test.ts
+@@ -6,9 +6,12 @@ const open = new Set<Fake>();
+ class Fake {
+   onmessage: ((e: { data: unknown }) => void) | null = null;
+   constructor(readonly name: string) { open.add(this); }
+-  postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); queueMicrotask(() => open.has(c) && c.onmessage?.({ data })); } }
++  postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m), say = () => void (open.has(c) && c.onmessage?.({ data })); if (underway) underway.push(say); else queueMicrotask(say); } }
+   close() { open.delete(this); }
+ }
++/** Set: what is said waits here until it is let go (two windows that write before they hear each other). */
++let underway: (() => void)[] | null = null;
++const crossed = () => { const all = underway!; underway = null; for (const say of all) say(); };
+ /** Every window of a test is closed at its end: one left open would go on hearing, and hold its locks. */
+ const windows: (() => void)[] = [];
+ const REV = "x-pcbjam-file-revision";
+@@ -69,6 +72,7 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+   }
+   const rooms = o.rooms === false ? null : await startSidecarRooms({
+     win: win as never, slug: "s", scopeId: "local", projectId: "p", paths: [PRO, DRU], provider: { kind: "broadcastchannel", settleMs: 1 }, log: () => undefined, memfsPathOf: at,
++    ...(o.before ? {} : { together: (p: string, base: string, text: string, room: string, yields: boolean) => S.mergeSettings(p, base, text, room, yields)?.text ?? null }),
+     onRestaged: (p, text) => { if (!o.before) S.settingsHeard("s", p, text); },
+   });
+   const status: string[] = [], blocked: string[] = [];
+@@ -533,6 +537,98 @@ it("what a removed net class, a removed pattern, rows of numbers and exact numbe
+   expect(S.mergeSettings(PRO, '{"a":1.0,"b":1}', '{"a":1.0,"b":2}', '{"a":1.0,"b":1,"c":1e-06}')!.text).toBe('{\n  "a": 1.0,\n  "b": 2,\n  "c": 1e-06\n}\n');
+ });
+ 
++it("the server's number of a save isn't known: the next one asks for it, and never counts on", async () => {
++  const a = await editor({ rooms: false }), api = await import("./api");
++  vi.resetModules();
++  vi.doMock("./api", () => ({ ...api, baseFileRevision: () => undefined }));
++  const S = await import("./is1-settings-save"), save = (t: string) => S.saveSettings("s", PRO, new TextEncoder().encode(t));
++  S.settingsOpened("s", PRO, await api.fetchFileBytes("s", PRO));
++  expect((await save(pro({ erc: 2, net_settings: net(["Default", 0.2]) }))).kind).toBe("committed");
++  files[PRO]!.revision += 1000; calls = [];
++  expect((await save(pro({ erc: 3, net_settings: net(["Default", 0.2]) }))).kind).toBe("committed");
++  expect([json().erc, calls]).toEqual([3, [`GET ${PRO}`, `PUT ${PRO}`]]);
++  vi.doUnmock("./api"); void a;
++});
++
++describe("a list without names, which the room keeps whole", () => {
++  const L = (...l: string[]) => pro({ erc: 1, l: l.map((p) => ({ p })) });
++  const list = (text: string) => JSON.parse(text).l.map((e: { p: string }) => e.p).sort().join();
++  const two = async (before = false) => { files[PRO] = { text: L("x"), revision: 4 }; return [await editor({ before }), await editor()] as const; };
++  it.each([["both this editor", false], ["the later one is1.37", true]])("two windows add an entry before they have heard each other (%s): both entries, in both windows", async (_, before) => {
++    const [a, b] = await two(before);
++    await b.kicad(PRO, L("x", "b")); await vi.advanceTimersByTimeAsync(50); await quiet();
++    await a.kicad(PRO, L("x", "a")); await quiet(); await a.looks(); await b.looks(); await a.looks();
++    expect([list(files[PRO]!.text), list(a.has(PRO)!), list(b.has(PRO)!), a.told.notices, b.told.notices, b.unsaved()]).toEqual(["a,b,x", "a,b,x", "a,b,x", [], [], 0]);
++  });
++  it("one removed in the other window, once it is seen there, is removed", async () => {
++    const [a, b] = await two();
++    await b.kicad(PRO, L("x", "b")); await vi.advanceTimersByTimeAsync(1700); await quiet();
++    expect(list(a.has(PRO)!)).toBe("b,x");
++    await a.kicad(PRO, L("x")); await quiet(); await a.looks(); await b.looks();
++    expect([list(files[PRO]!.text), list(a.has(PRO)!), list(b.has(PRO)!), a.told.notices, b.told.notices]).toEqual(["x", "x", "x", ["put-back p.kicad_pro"], []]);
++  });
++  it("an entry changed twice in a moment while the other window adds one: its first change doesn't come back", async () => {
++    const [a, b] = await two();
++    await b.kicad(PRO, L("p1")); await vi.advanceTimersByTimeAsync(400); await quiet();
++    underway = []; await b.kicad(PRO, L("p2")); await a.kicad(PRO, L("p1", "a")); crossed(); await quiet(); await a.looks(); await b.looks(); await a.looks();
++    expect([list(files[PRO]!.text), list(a.has(PRO)!), list(b.has(PRO)!)]).toEqual(["a,p2", "a,p2", "a,p2"]);
++  });
++  it("a setting changed and set back in a moment while the other window saves something else: it stays back", async () => {
++    const [a, b] = await two(), P = (erc: number, z: number) => pro({ erc, z, l: [{ p: "x" }] });
++    await a.kicad(PRO, P(6, 0)); await vi.advanceTimersByTimeAsync(500); await quiet();
++    await b.kicad(PRO, P(6, 2)); await vi.advanceTimersByTimeAsync(400); await quiet();
++    underway = []; await a.kicad(PRO, P(1, 2)); await b.kicad(PRO, P(6, 3)); crossed(); await quiet(); await a.looks(); await b.looks(); await a.looks();
++    expect([json().erc, json().z, JSON.parse(a.has(PRO)!).erc, JSON.parse(b.has(PRO)!).erc]).toEqual([1, 3, 1, 1]);
++  });
++  it("the same setting changed in both at once: the later one stands, in both windows", async () => {
++    const [a, b] = await two();
++    await b.kicad(PRO, pro({ erc: 5, l: [{ p: "x" }] })); await vi.advanceTimersByTimeAsync(50); await quiet();
++    await a.kicad(PRO, pro({ erc: 6, l: [{ p: "x" }] })); await quiet(); await a.looks(); await b.looks();
++    expect([json().erc, JSON.parse(a.has(PRO)!).erc, JSON.parse(b.has(PRO)!).erc]).toEqual([6, 6, 6]);
++  });
++});
++
++// A value is unique, so it is known who set it last. The third window can be on another computer, the first one can have is1.37.
++it.each(Array.from({ length: Number(process.env.LISTS ?? 40) }, (_, i) => i + 1))("three windows setting values, adding to a list without names and changing their mind at any moment, the server down now and then (%i): nothing goes without a word", async (seed) => {
++  let n = seed * 7919;
++  const any = (of: number) => ((n = (Math.imul(n, 1103515245) + 12345) & 0x7fffffff) >>> 12) % of;
++  files[PRO] = { text: pro({ a: 0, b: 0, c: 0, l: [{ p: "x" }], net_settings: net(["Default", 0.2]) }), revision: 4 };
++  files[PCB] = { text: "(kicad_pcb)", revision: 0 };
++  const w = [await editor({ before: any(4) === 0 }), await editor(), await editor({ rooms: any(3) !== 0 })];
++  const last: Record<string, number> = {}, log: string[] = [], over: string[] = [];
++  /** Who set it last before that. */
++  let had = 0;
++  const also: Record<string, number> = {};
++  for (let v = 1, steps = 4 + any(8); v <= steps; v++) {
++    const at = any(3), now = JSON.parse(w[at]!.has(PRO)!), act = any(10);
++    if (act === 0) (instead = (m) => (m === "PUT" ? new Response("", { status: 503 }) : undefined)), log.push("down");
++    else if (act === 1) (instead = null), log.push("up");
++    else {
++      if (act < 4 || act === 8) now.l.push({ p: `n${v}` }), (last[`n${v}`] = v), log.push(`${at}: +n${v}`);
++      else { const k = "abc"[any(3)]!; had = last[k] ?? 0; now[k] = v; last[k] = v; delete also[k]; log.push(`${at}: ${k}=${v}`); }
++      const was = JSON.parse(w[at]!.has(PRO)!);
++      await w[at]!.kicad(PRO, pro(now));
++      if (act > 7) {
++        // The same again a moment later: the entry is another one now, or the value is the one from before.
++        const wait = [0, 50, 400][any(3)]!; await vi.advanceTimersByTimeAsync(wait);
++        const next = JSON.parse(w[at]!.has(PRO)!);
++        if (act === 8) { const e = next.l.find((x: { p: string }) => x.p === `n${v}`); if (e) (e.p = `m${v}`), delete last[`n${v}`], (last[`m${v}`] = v), over.push(`n${v}`); }
++        else { const k = Object.keys(last).find((x) => last[x] === v)!; next[k] = last[k] = was[k]; also[k] = had; } // set back: a change of another window's that it hadn't heard of can stand as well
++        log.push(`(${wait}) again`);
++        await w[at]!.kicad(PRO, pro(next));
++      }
++    }
++    const wait = [0, 50, 700, 2600][any(4)]!; log.push(`(${wait})`);
++    if (wait) { await vi.advanceTimersByTimeAsync(wait); await quiet(); }
++  }
++  instead = null;
++  for (let i = 0; i < 3; i++) for (const x of w) { if (!i) x.S.saveOwedSettings("s"); await x.looks(); }
++  const before = puts(); for (const x of w) await x.looks();
++  const list = json().l.map((e: { p: string }) => e.p) as string[], told = w.flatMap((x) => x.told.notices);
++  const gone = Object.entries(last).filter(([k, v]) => (/^[nm]/.test(k) ? !list.includes(k) : json()[k] !== v && json()[k] !== also[k])).map(([k]) => k), back = over.filter((k) => list.includes(k));
++  expect([told.length ? [] : [...gone, ...back], new Set(list).size - list.length, puts() - before, w.map((x) => x.unsaved())], `${gone} / ${back} ${log.join(" ")}`).toEqual([[], 0, 0, [0, 0, 0]]);
++});
++
+ it("a list whose entries have no name (teardrop options, impedance profiles): one entry changed in both is one entry, and it is said", async () => {
+   const { S } = await editor({ rooms: false });
+   const merge = (b: object, m: object, t: object) => { const r = S.mergeSettings(PRO, JSON.stringify(b), JSON.stringify(m), JSON.stringify(t))!; return [JSON.parse(r.text), r.both]; };
+diff --git a/web/standalone/src/wasm/collab/sidecar-rooms.ts b/web/standalone/src/wasm/collab/sidecar-rooms.ts
+index a3698c0..d842027 100644
+--- a/web/standalone/src/wasm/collab/sidecar-rooms.ts
++++ b/web/standalone/src/wasm/collab/sidecar-rooms.ts
+@@ -25,6 +25,8 @@ import { connectKicadDoc, type KicadDocSession } from "./index";
+ import type { ProviderConfig } from "./provider";
+ 
+ const RESTAGE_DEBOUNCE_MS = 300;
++/** iS1: so soon after a save here nobody can have seen it in another window and taken it back there. */
++const JUST_SAVED_MS = 1500;
+ 
+ export interface SidecarRooms {
+   /** Is `relPath` synced through a connected sidecar room? (save policy "room") */
+@@ -41,6 +43,8 @@ interface Watch {
+   /** The text this tab last agreed on (staged / saved / restaged). */
+   baseline: string | undefined;
+   timer?: ReturnType<typeof setTimeout>;
++  /** iS1: what was just saved here, one save after the other: of two that take one back, or change it again, the last one counts. */
++  saved: { base: string; text: string; over: ReturnType<typeof setTimeout> }[];
+ }
+ 
+ /** The sidecar paths of an open document: its project file, and a board's rules file. */
+@@ -69,6 +73,8 @@ export async function startSidecarRooms(opts: {
+   log: (m: string) => void;
+   /** A peer's version was restaged into MEMFS: reload it natively. */
+   onRestaged: (relPath: string, text: string) => void;
++  /** iS1: `text`, a change of `base`, put into what the room has by now; null: the codec sees to it. `yields`: where they disagree, the room's stays. */
++  together?: (relPath: string, base: string, text: string, room: string, yields: boolean) => string | null;
+   /** Where a room path lives in MEMFS (default: the project's staging tree). */
+   memfsPathOf?: (relPath: string) => string;
+   /** Test seam. */
+@@ -90,8 +96,12 @@ export async function startSidecarRooms(opts: {
+ 
+   const pullRemote = (w: Watch): void => {
+     try {
+-      const text = w.codec.render(w.session.doc);
++      let text = w.codec.render(w.session.doc);
+       if (text === null || text === w.baseline) return;
++      // iS1: two windows saved at once, or an editor from before this wrote the whole list: what was just saved here goes back in.
++      const whole = w.saved.reduce<string>((room, x) => opts.together?.(w.path, x.base, x.text, room, true) ?? room, text);
++      if (whole !== text && w.codec.patch(w.session.doc, whole, text, "sidecar-save")) text = whole;
++      if (text === w.baseline) return;
+       w.baseline = text;
+       if (opts.memfsPathOf && opts.win.FS?.writeFile) {
+         const dest = pathOf(w.path);
+@@ -123,7 +133,7 @@ export async function startSidecarRooms(opts: {
+           return;
+         }
+         session.provider.awareness?.setLocalState(null); // data-only observer
+-        const w: Watch = { path, codec, session, baseline: readStaged(path) };
++        const w: Watch = { path, codec, session, baseline: readStaged(path), saved: [] };
+         watches.set(path, w);
+         // The staged copy came from the file route (which materializes the room),
+         // but the room may have moved on since — catch up once.
+@@ -151,9 +161,17 @@ export async function startSidecarRooms(opts: {
+       if (!w || destroyed) return false;
+       const write = (): void => {
+         try {
+-          if (w.codec.patch(w.session.doc, text, w.codec.isEmpty(w.session.doc) ? undefined : w.baseline, "sidecar-save")) {
++          // iS1: another window's change can be in the room and not in this editor yet. The codec writes a list without names whole: an
++          // entry just added there would be gone, and every window would take that for a removal.
++          const room = w.codec.isEmpty(w.session.doc) ? null : w.codec.render(w.session.doc);
++          const both = room !== null && w.baseline !== undefined && room !== w.baseline ? (opts.together?.(relPath, w.baseline, text, room, false) ?? null) : null;
++          if (w.codec.patch(w.session.doc, both ?? text, room === null ? undefined : both === null ? w.baseline : room, "sidecar-save")) {
+             opts.log(`[sidecar-room] ${relPath}: saved into its room`);
+           }
++          if (w.baseline !== undefined && w.baseline !== text) {
++            const x = { base: w.baseline, text, over: setTimeout(() => void w.saved.splice(w.saved.indexOf(x), 1), JUST_SAVED_MS) };
++            w.saved.push(x);
++          }
+           w.baseline = text;
+         } catch (err) {
+           cwarn(`[sidecar-room] ${relPath}: save patch failed`, err);
+@@ -169,6 +187,7 @@ export async function startSidecarRooms(opts: {
+       destroyed = true;
+       for (const w of watches.values()) {
+         if (w.timer) clearTimeout(w.timer);
++        for (const x of w.saved) clearTimeout(x.over);
+         try {
+           w.session.provider.destroy();
+           w.session.doc.destroy();

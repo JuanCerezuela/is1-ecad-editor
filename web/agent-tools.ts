@@ -38,6 +38,7 @@ import { updatePcb } from "@/plugins/update-pcb";
 import { getLocalSelection } from "@/wasm/collab/local-selection";
 import { parseSheetsState } from "@/components/SheetPanel";
 import { markDeliberateNavigation } from "@/components/wasm-tool/quit-hook";
+import { documentNeeded } from "./host-bridge";
 import { ENGINE_TOOLS, engine as engineOp, checkAbilities, designChanged, docState, drcRuns, inBackground, lastDrc, lastErc, noSchematic, pendingDrc, runDrc, runErc, startDrc } from "./agent-engine-tools";
 import * as R from "./agent-reports";
 import { BoardFile, changeRefusal, idsOfRefs, netMembers, netPads, partOf, partsOf, pinsOf, readDocChooser, waitsForDocument, type DocItems, type Node, type Part, type Pin } from "./agent-read-doc";
@@ -72,6 +73,7 @@ function editor(): "pcbnew" | "eeschema" {
 
 function doc(): Y.Doc {
   const d = (window as unknown as { __pcbjamCollabDoc?: Y.Doc | null }).__pcbjamCollabDoc;
+  if (!d && noDocument !== null) throw new Error(noDocument);
   if (!d) throw new Error("The editor is still loading the document (or this session has no shared document); try again in a moment");
   return d;
 }
@@ -1387,8 +1389,11 @@ let queue: Promise<unknown> = Promise.resolve();
  * page's 120 s per call.
  */
 const DOC_WAIT_MS = 30_000;
+const LATE_WAIT_MS = 90_000;
 const SETTLE_MS = 60_000;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Why this board has no document, for the tools that need it; null: it has one, or it is on its way. KiCad's own work goes on without. */
+let noDocument: string | null = null;
 async function editorSettled(forDocument = true): Promise<void> {
   const t0 = Date.now();
   // A read-only session reads the file on screen when it has no document (agent-read-doc.ts): no wait.
@@ -1396,8 +1401,10 @@ async function editorSettled(forDocument = true): Promise<void> {
     const w = window as unknown as { __pcbjamCollabDoc?: Y.Doc | null; __is1EcadReadOnly?: boolean };
     return !!w.__pcbjamCollabDoc || w.__is1EcadReadOnly === true;
   };
+  // A board whose document comes when it is asked for (late-document.ts): asked for now, and waited for until it is whole.
+  if (forDocument) noDocument = await documentNeeded(LATE_WAIT_MS).then(() => null, (e: unknown) => (e instanceof Error ? e.message : String(e)));
   // (Not for Import non-KiCad project: its editor has no file and never gets a document.)
-  while (forDocument && !has() && Date.now() - t0 < DOC_WAIT_MS) await pause(250);
+  while (forDocument && noDocument === null && !has() && Date.now() - t0 < DOC_WAIT_MS) await pause(250);
   // A read-only view reads the file KiCad shows (agent-read-doc.ts), not an opening in progress.
   if ((window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true) return;
   let dialogSince = 0;

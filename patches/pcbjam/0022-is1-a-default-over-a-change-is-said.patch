@@ -1,0 +1,22 @@
+diff --git a/web/standalone/src/lib/is1-settings-save.test.ts b/web/standalone/src/lib/is1-settings-save.test.ts
+index 8a71f5d..9c42dc8 100644
+--- a/web/standalone/src/lib/is1-settings-save.test.ts
++++ b/web/standalone/src/lib/is1-settings-save.test.ts
+@@ -501,6 +501,17 @@ describe("heard from another window", () => {
+     await b.kicad(PCB, "(kicad_pcb 2)"); await quiet();
+     expect([json().erc, b.unsaved()]).toEqual([2, 0]);
+   });
++  it("a project KiCad never wrote in full: the default written here over what another window set is said, a default the same as there isn't", async () => {
++    const net9 = { classes: [{ name: "Default", wire: 9 }] }, net6 = { classes: [{ name: "Default", wire: 6 }] };
++    for (const [here, says] of [[pro({ erc: 1, min: 0.17, net_settings: net6 }), ["same-setting p.kicad_pro"]], [pro({ erc: 1, own: 5, min: 0.2, net_settings: net9 }), []]] as const) {
++      files[PRO] = { text: pro({ erc: 1 }), revision: 4 };
++      const a = await editor(), b = await editor();
++      await a.kicad(PRO, pro({ erc: 1, min: 0.2, net_settings: net9 })); await vi.waitFor(() => expect(b.told.started).toEqual([PRO])); await quiet(); await b.looks();
++      await b.kicad(PRO, here); await quiet();
++      expect([JSON.parse(files[PRO]!.text), b.told.notices, b.unsaved()]).toEqual([JSON.parse(here), says, 0]);
++      for (const close of windows.splice(0)) close();
++    }
++  });
+ });
+ 
+ describe("one user on two computers, in a new project", () => {

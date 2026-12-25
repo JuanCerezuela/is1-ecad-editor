@@ -29,10 +29,10 @@ index c8a779f..5bcf94a 100644
      // sentinel, respawning a fresh tab (capped). If the chain is already
 diff --git a/web/standalone/src/wasm/collab/is1-room-windows.test.ts b/web/standalone/src/wasm/collab/is1-room-windows.test.ts
 new file mode 100644
-index 0000000..6f1f00d
+index 0000000..c0a39d7
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-room-windows.test.ts
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,554 @@
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +import * as Y from "yjs";
 +import { docToFile, docToY, fileToDoc, sidecarCodecFor, yToDoc } from "@pcbjam/shared";
@@ -48,9 +48,12 @@ index 0000000..6f1f00d
 +let slowly = false;
 +class Fake {
 +  onmessage: ((e: { data: unknown }) => void) | null = null;
++  /** Its page is at work (KiCad loads): it hears nothing until it is `awake`. */
++  asleep: (() => void)[] | null = null;
++  awake() { const all = this.asleep ?? []; this.asleep = null; for (const hear of all) hear(); }
 +  constructor(readonly name: string) { open.add(this); }
 +  postMessage(m: unknown) {
-+    for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); const give = () => void (open.has(c) && c.onmessage?.({ data })); slowly ? setTimeout(give, 0) : queueMicrotask(give); }
++    for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); const give = (): void => void (c.asleep ? c.asleep.push(give) : open.has(c) && c.onmessage?.({ data })); slowly ? setTimeout(give, 0) : queueMicrotask(give); }
 +  }
 +  close() { open.delete(this); }
 +}
@@ -145,6 +148,132 @@ index 0000000..6f1f00d
 +    await later();
 +    expect(has(a.doc)).toBe("a0 a1 after between early");
 +    expect(has(b.doc)).toBe(has(a.doc));
++  });
++});
++
++describe("a window that only looks (it never fills its document)", () => {
++  it("was too busy to answer when the one that edits asked, which then went on alone: it follows from the next thing it hears", async () => {
++    const view = await new Win("v1").open();
++    const itsChannel = [...open][0]!;
++    itsChannel.asleep = [];
++    const a = await new Win("v1").open();
++    put(a.doc, "file");
++    itsChannel.awake();
++    await later();
++    expect(has(view.doc)).toBe("file");
++    put(a.doc, "a1");
++    await later();
++    expect(has(view.doc)).toBe("a1 file");
++  });
++  it("on another version it gets nothing, and doesn't ask for ever", async () => {
++    const view = await new Win("v1").open(), a = await new Win("v2").open();
++    const said = vi.spyOn(Fake.prototype, "postMessage");
++    put(a.doc, "a1"); put(a.doc, "a2");
++    await later();
++    expect(has(view.doc)).toBe("");
++    expect(said.mock.calls.filter(([m]) => (m as { t: string }).t === "query").length).toBeLessThanOrEqual(2);
++    said.mockRestore();
++  });
++});
++
++describe("one window at a time fills an empty document", () => {
++  const fill = (w: Win, k: string) => w.windows.mayFill(5).then(() => { if (!w.doc.store.clients.size) put(w.doc, k); });
++  const all = (n: number) => Promise.all(Array.from({ length: n }, () => new Win("v1").open()));
++
++  it.each([false, true])("three opened at the same moment: one fills it, the others have that (messages slow: %s)", async (s) => {
++    slowly = s;
++    const w = await all(3);
++    await Promise.all(w.map((x, i) => fill(x, `from${i}`)));
++    await new Promise((r) => setTimeout(r, 20));
++    const got = has(w[0]!.doc);
++    expect(got).toMatch(/^from\d$/);
++    for (const x of w) expect(has(x.doc)).toBe(got);
++  });
++  it("who has the seat and doesn't fill it after all keeps nobody waiting", async () => {
++    const [a, b] = await all(2) as [Win, Win];
++    await Promise.all([a.windows.mayFill(5), fill(b, "b")]);
++    await later();
++    expect([has(a.doc), has(b.doc)]).toEqual(["b", "b"]);
++  });
++  it("who has the seat is closed, and who waits for it is closed: the third gets it", async () => {
++    const [a, b, c] = await all(3) as [Win, Win, Win];
++    const first = a.windows.mayFill(5), second = b.windows.mayFill(5), third = fill(c, "c");
++    a.windows.destroy(); b.windows.destroy();
++    await Promise.all([first, second, third]);
++    expect([has(a.doc), has(b.doc), has(c.doc)]).toEqual(["", "", "c"]);
++  });
++  describe("the seat isn't to be had", () => {
++    const SEAT = `${channelOf(ROOM)}:fill:v1`;
++    const quickly = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++    /** Until `p` is done, a second at a time; how many it took. */
++    async function seconds(p: Promise<unknown>) {
++      let done = false, n = 0;
++      void p.then(() => (done = true));
++      for (; !done && n < 60; n++) { await vi.advanceTimersByTimeAsync(1000); await new Promise((r) => setImmediate(r)); }
++      return done ? n : Infinity;
++    }
++    const opened = async (w: Win) => { w.start(); await seconds(w.windows.whenAnswered(5)); return w; };
++
++    it("the one that has it hangs: the next goes on alone after 12 s, and their documents never come together", async () => {
++      quickly();
++      const a = await opened(new Win("v1")), itsChannel = [...open][0]!, b = await opened(new Win("v1")); // they know each other
++      itsChannel.asleep = [];
++      let free!: () => void;
++      void navigator.locks.request(SEAT, () => new Promise<void>((r) => (free = r))); // a's, whose page stands still
++      await new Promise((r) => setImmediate(r));
++      const n = await seconds(fill(b, "b"));
++      expect(n).toBeGreaterThan(10); expect(n).toBeLessThan(15);
++      put(a.doc, "a"); // it goes on where it stood, before it hears anything
++      itsChannel.awake();
++      free();
++      await vi.advanceTimersByTimeAsync(50);
++      put(b.doc, "b2"); put(a.doc, "a2");
++      await vi.advanceTimersByTimeAsync(50);
++      expect([has(a.doc), has(b.doc)]).toEqual(["a a2", "b b2"]);
++      const c = await opened(new Win("v1")); // it gets one of them, whole
++      expect(["a a2", "b b2"]).toContain(has(c.doc));
++    });
++    it("its document comes while the next one waits: that one has it, and goes on following", async () => {
++      quickly();
++      const a = await opened(new Win("v1")), b = await opened(new Win("v1"));
++      let free!: () => void;
++      void navigator.locks.request(SEAT, () => new Promise<void>((r) => (free = r)));
++      await new Promise((r) => setImmediate(r));
++      const waiting = fill(b, "b");
++      await vi.advanceTimersByTimeAsync(3000);
++      put(a.doc, "a");
++      await seconds(waiting);
++      put(a.doc, "a2"); put(b.doc, "b2");
++      await vi.advanceTimersByTimeAsync(50);
++      expect([has(a.doc), has(b.doc)]).toEqual(["a a2 b2", "a a2 b2"]);
++      free();
++    });
++    it.each([[2, "they share all the same"], [99, "never two contents in one document"]])("the browser refuses the lock %i times: %s", async (times) => {
++      quickly();
++      const a = await opened(new Win("v1")), b = await opened(new Win("v1"));
++      const real = navigator.locks.request.bind(navigator.locks) as (...x: unknown[]) => Promise<unknown>;
++      let n = 0;
++      const refused = vi.spyOn(navigator.locks, "request").mockImplementation(((...x: unknown[]) => (n++ < times ? Promise.reject(new TypeError("The provided callback is no longer runnable.")) : real(...x))) as never);
++      await seconds(Promise.all([fill(a, "a"), fill(b, "b")]));
++      await vi.advanceTimersByTimeAsync(50);
++      const got = [has(a.doc), has(b.doc)];
++      for (const g of got) expect(g).toMatch(/^[ab]$/);
++      if (times === 2) expect(got[1]).toBe(got[0]);
++      refused.mockRestore();
++    });
++  });
++  it("alone: it asks nobody again; filled already: it takes no seat; another version: it waits for nobody", async () => {
++    const said = vi.spyOn(Fake.prototype, "postMessage"), seats = vi.spyOn(navigator.locks, "request");
++    const a = await new Win("v1").open();
++    await a.windows.mayFill(60_000);
++    expect(said.mock.calls.length).toBe(1);
++    put(a.doc, "a");
++    seats.mockClear();
++    await a.windows.mayFill(60_000);
++    expect(seats).not.toHaveBeenCalled();
++    const b = await new Win("v2").open();
++    await b.windows.mayFill(60_000);
++    said.mockRestore(); seats.mockRestore();
 +  });
 +});
 +
@@ -365,6 +494,55 @@ index 0000000..6f1f00d
 +    expect(three.empty).toBe(false); // the same version: shared as ever
 +  });
 +
++  /** Pages of their own that have opened the same bytes, and connect to its room when told. */
++  async function pages(path: string, bytes: string, n: number, passive: boolean) {
++    const all: (() => Promise<{ doc: Y.Doc; save(): Promise<void>; provider: { activate?(): Promise<void> } }>)[] = [];
++    for (let i = 0; i < n; i++) {
++      vi.resetModules();
++      const files = await import("./is1-room-files");
++      const collab = await import("./index");
++      await import("./provider");
++      files.openRoomFiles([path]);
++      files.roomFileOpened(path, text(bytes));
++      all.push(async () => {
++        const s = await collab.connectKicadDoc({ provider, room: `local:p:${path}`, passive });
++        const codec = sidecarCodecFor(path);
++        const write = () => {
++          if (codec) codec.patch(s.doc, bytes, codec.isEmpty(s.doc) ? undefined : bytes, "save");
++          else if (!s.doc.store.clients.size) docToY(fileToDoc(bytes), s.doc);
++        };
++        if (!passive) write();
++        return { doc: s.doc, provider: s.provider, save: async () => { await s.provider.activate!(); write(); } };
++      });
++    }
++    return all;
++  }
++  const shows = (path: string, doc: Y.Doc) => sidecarCodecFor(path)?.render(doc) ?? docToFile(yToDoc(doc));
++
++  it.each(Object.keys(FILES).flatMap((f) => [[f, "filled as it opens"], [f, "watched, and filled by a save"]]))("%s, %s: two windows at the same moment have it once", async (path, how) => {
++    const bytes = FILES[path]!("0.11"), passive = how !== "filled as it opens";
++    slowly = true;
++    const once = new Y.Doc(), codec = sidecarCodecFor(path);
++    codec ? codec.patch(once, bytes, undefined, "one") : docToY(fileToDoc(bytes), once);
++    const two = await Promise.all((await pages(path, bytes, 2, passive)).map((open) => open()));
++    if (passive) await Promise.all(two.map((w) => w.save()));
++    await new Promise((r) => setTimeout(r, 20));
++    for (const w of two) {
++      expect(shows(path, w.doc)).toBe(shows(path, once));
++      expect(w.doc.store.clients.size).toBe(1); // one window wrote it
++    }
++  });
++
++  it("a read-only window takes no seat", async () => {
++    vi.stubGlobal("__is1EcadReadOnly", true);
++    const seats = vi.spyOn(navigator.locks, "request");
++    const path = "b.kicad_dru";
++    const [view] = await pages(path, FILES[path]!("0.11"), 1, true);
++    await (await view!()).provider.activate!();
++    expect(seats).not.toHaveBeenCalled();
++    seats.mockRestore();
++  });
++
 +  it("a save iS1 PDM took counts, a refused one doesn't", async () => {
 +    const path = "b.kicad_pro";
 +    openRoomFiles([path]);
@@ -410,7 +588,7 @@ index 0000000..6f1f00d
 +  });
 +});
 diff --git a/web/standalone/src/wasm/collab/provider.ts b/web/standalone/src/wasm/collab/provider.ts
-index f28854f..3442848 100644
+index f28854f..b1ec8dd 100644
 --- a/web/standalone/src/wasm/collab/provider.ts
 +++ b/web/standalone/src/wasm/collab/provider.ts
 @@ -5,6 +5,8 @@ import { SYNC_BUILD_PARAM, noteSyncSocketClose, syncBuildParam, syncHeld, whenSy
@@ -422,15 +600,20 @@ index f28854f..3442848 100644
  
  /**
   * A Y.Doc transport, normalized across backends. The reconciler/seed logic only
-@@ -98,14 +100,17 @@ function broadcastChannelProvider(
+@@ -97,15 +99,28 @@ function broadcastChannelProvider(
+   doc: Y.Doc,
    room: string,
    settleMs: number,
++  passive = false,
  ): YjsProvider {
 -  const transport = connectBroadcastChannel(doc, room);
 +  // iS1: a file's document is shared only by windows on the same contents of the file (is1-room-windows.ts).
 +  const file = roomFile(room);
 +  const windows = file && connectRoomWindows(doc, room, file);
 +  const transport = windows ?? connectBroadcastChannel(doc, room);
++  // A read-only window never fills it, so it takes no turn (the flag: WasmTool).
++  const readOnly = () => (globalThis as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true;
++  const mayFill = windows ? async () => (readOnly() ? undefined : windows.mayFill(settleMs)) : undefined;
    // Presence sidecar over its own channel — the doc transport stays untouched.
    const awareness = new Awareness(doc);
 -  const awarenessRelay = connectAwarenessBroadcast(awareness, `${room}:awareness`);
@@ -439,10 +622,25 @@ index f28854f..3442848 100644
      // No server to sync with — keep the original seed-once heuristic: give a
      // peer tab a moment to answer the state query before deciding seed/adopt.
 -    whenSynced: () => new Promise((resolve) => setTimeout(resolve, settleMs)),
-+    whenSynced: () => windows?.whenAnswered(settleMs) ?? new Promise((resolve) => setTimeout(resolve, settleMs)),
++    // iS1: one window at a time fills a file's document (is1-room-windows.ts). A room that is only watched is filled later, after `activate`.
++    whenSynced: async () => {
++      if (!windows) return new Promise((resolve) => setTimeout(resolve, settleMs));
++      await windows.whenAnswered(settleMs);
++      if (!passive) await mayFill?.();
++    },
++    ...(mayFill ? { activate: mayFill } : {}),
      destroy: () => {
        awarenessRelay.destroy();
        awareness.destroy();
+@@ -226,7 +241,7 @@ export async function connectProvider(
+ ): Promise<YjsProvider> {
+   switch (config.kind) {
+     case "broadcastchannel":
+-      return broadcastChannelProvider(doc, opts.room, config.settleMs ?? 300);
++      return broadcastChannelProvider(doc, opts.room, config.settleMs ?? 300, opts.passive);
+     case "partykit": {
+       // Load-path-rework 0003: board/presence rooms ride the per-project
+       // gateway socket (one ws per project instead of one per room). The
 diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
 index 8834ea4..371f520 100644
 --- a/web/standalone/src/wasm/kicad-runner.ts

@@ -1,0 +1,366 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 60b1561..0fc4434 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1867,7 +1867,7 @@ export function WasmTool({
+               log: append,
+               onRestaged: (p, text) => {
+                 sidecarSweepRef.current?.noteRestaged(p, new TextEncoder().encode(text));
+-                settingsHeard(slug, p); // iS1: sees to it that the server has it, too
++                settingsHeard(slug, p, text); // iS1: sees to it that the server has it, too
+                 const m = win.Module as ReloadModule | undefined;
+                 if (p.endsWith(".kicad_dru")) m?.kicadReloadDesignRules?.();
+                 else if (tool === "pcbnew") m?.kicadPcbReloadProjectSettings?.();
+diff --git a/web/standalone/src/lib/is1-settings-said.test.ts b/web/standalone/src/lib/is1-settings-said.test.ts
+index de2c9f3..1193095 100644
+--- a/web/standalone/src/lib/is1-settings-said.test.ts
++++ b/web/standalone/src/lib/is1-settings-said.test.ts
+@@ -130,3 +130,24 @@ it("a save the server refused stays unsaved, and is said once", async () => {
+   expect(heard.filter((x) => /failed/.test(x)).every((x) => x === `failed ${PRO} refused`)).toBe(true);
+   expect([heard.at(-1), e.told.at(-1)!.dirty]).toEqual([expect.stringMatching(/unsaved|failed/), true]);
+ });
++
++it("another window's change arrives during the upload, and KiCad writes one of its own: never 'saved' before the server has that", async () => {
++  const e = await editor(), S = await import("./is1-settings-save");
++  held = [];
++  e.write(PRO, pro({ erc: 2 })); e.says(PRO); await turns();
++  const theirs = pro({ drc: 7, erc: 2 });
++  e.write(PRO, theirs); S.settingsHeard("s", PRO, theirs);
++  e.write(PRO, pro({ drc: 7, erc: 2, own: 1 }));
++  const early: string[] = [];
++  const clean = () => { if (e.told.at(-1)?.dirty === false && !files[PRO]!.text.includes("own")) early.push(files[PRO]!.text); };
++  held.splice(0).forEach((go) => go()); held = null;
++  for (let i = 0; i < 80; i++) { await new Promise((r) => setImmediate(r)); clean(); }
++  const heard = await e.heard();
++  expect([early, heard.filter((x) => /failed/.test(x)), JSON.parse(files[PRO]!.text), e.told.at(-1)!.dirty]).toEqual([[], [], { drc: 7, erc: 2, own: 1 }, false]);
++});
++
++it("what the user must know of the settings goes to the page as a word, which says it in their language", async () => {
++  const e = await editor(), S = await import("./is1-settings-save");
++  await S.saveSettings("s", "folder/sub.kicad_pro", new TextEncoder().encode(pro({ erc: 2 })));
++  expect(e.told.filter((m) => m.type === "settings")).toEqual([{ source: "is1-ecad", type: "settings", why: "own-project", file: "sub.kicad_pro", project: PRO }]);
++});
+diff --git a/web/standalone/src/lib/is1-settings-save.test.ts b/web/standalone/src/lib/is1-settings-save.test.ts
+index 8076241..914b0fb 100644
+--- a/web/standalone/src/lib/is1-settings-save.test.ts
++++ b/web/standalone/src/lib/is1-settings-save.test.ts
+@@ -9,6 +9,8 @@ class Fake {
+   postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); queueMicrotask(() => open.has(c) && c.onmessage?.({ data })); } }
+   close() { open.delete(this); }
+ }
++/** Every window of a test is closed at its end: one left open would go on hearing, and hold its locks. */
++const windows: (() => void)[] = [];
+ const REV = "x-pcbjam-file-revision";
+ let files: Record<string, { text: string; revision: number }>;
+ let calls: string[];
+@@ -32,7 +34,7 @@ const PRO = "p.kicad_pro", DRU = "p.kicad_dru", PCB = "p.kicad_pcb";
+ const puts = () => calls.filter((c) => c.startsWith("PUT")).length;
+ 
+ /** The page around the editor hears this. */
+-type Told = { started: string[]; saved: string[]; failed: string[]; notices: string[] };
++type Told = { started: string[]; saved: string[]; ended: string[]; failed: string[]; notices: string[] };
+ 
+ /**
+  * An editor window with the project open: PCBJam's project source, save hook and rooms, and the sink ToolPage makes. `rooms: false`: it
+@@ -44,10 +46,11 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+     API_BASE_URL: "http://pdm", PROJECT_SOURCE_KIND: "remote", PROJECT_MANIFEST_URL: "", LOCAL_PROJECTS_ENABLED: false, LOCAL_FOLDERS_ENABLED: false,
+     userSlug: () => "ana", currentScope: () => "local", yjsProviderConfig: () => ({ kind: "broadcastchannel" }),
+   }));
+-  const told: Told = { started: [], saved: [], failed: [], notices: [] };
++  const told: Told = { started: [], saved: [], ended: [], failed: [], notices: [] };
++  let asked = () => {};
+   vi.doMock("@/lib/host-bridge", () => ({
+-    hostSaveStarted: (p: string) => told.started.push(p), hostSaved: (p: string) => told.saved.push(p), hostSaveAborted: () => undefined, hostUpToDate: () => undefined,
+-    hostSaveFailed: (p: string, e: { kind: string; message?: string }) => told.failed.push(`${p} ${e.kind}: ${e.message}`), showNotice: (t: string) => told.notices.push(t),
++    hostSaveStarted: (p: string) => told.started.push(p), hostSaved: (p: string) => told.saved.push(p), hostSaveAborted: (p: string) => told.ended.push(p), hostUpToDate: () => undefined,
++    hostSaveFailed: (p: string, e: { kind: string; message?: string }) => told.failed.push(`${p} ${e.kind}: ${e.message}`), hostSettings: (why: string, p: string, of = "") => told.notices.push(`${why} ${p}${of && ` ${of}`}`), onHostSave: (fn: () => void) => (asked = fn),
+   }));
+   const api = await import("./api"), S = await import("./is1-settings-save"), R = await import("@/wasm/collab/is1-room-files");
+   const { startSidecarRooms } = await import("@/wasm/collab/sidecar-rooms"), { registerSaveHook } = await import("@/wasm/save-flow");
+@@ -66,7 +69,7 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+   }
+   const rooms = o.rooms === false ? null : await startSidecarRooms({
+     win: win as never, slug: "s", scopeId: "local", projectId: "p", paths: [PRO, DRU], provider: { kind: "broadcastchannel", settleMs: 1 }, log: () => undefined, memfsPathOf: at,
+-    onRestaged: (p) => { if (!o.before) S.settingsHeard("s", p); },
++    onRestaged: (p, text) => { if (!o.before) S.settingsHeard("s", p, text); },
+   });
+   const status: string[] = [], blocked: string[] = [];
+   const save = async (p: string, bytes: Uint8Array, signal?: AbortSignal) => {
+@@ -79,7 +82,12 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+     onBlocked: (b) => blocked.push(b.relPath), onSavedText: (p, t) => void rooms?.onSaved(p, t),
+   });
+   const run = async <T>(what: () => T) => { vi.stubGlobal("kicadCollab", win.kicadCollab); vi.stubGlobal("FS", win.FS); return what(); };
++  windows.push(() => rooms?.destroy());
+   return {
++    /** Uploads the page was told of and not told the end of: it counts as unsaved. */
++    unsaved: () => told.started.length - told.saved.length - told.ended.length - told.failed.length,
++    /** "Save to PDM": the page asks the editor to save. */
++    asked: () => run(() => asked()),
+     told, status, blocked, S, R,
+     /** KiCad writes the file (its own memory's, whole) and says so. */
+     kicad: (p: string, text = mem.get(at(p))!) => run(() => { mem.set(at(p), text); win.kicadCollab.onSave!(at(p)); }),
+@@ -87,7 +95,6 @@ async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
+     writes: (p: string, text: string) => void mem.set(at(p), text),
+     has: (p: string) => mem.get(at(p)),
+     looks: () => run(async () => { await vi.advanceTimersByTimeAsync(6000); await quiet(); }),
+-    close: () => rooms?.destroy(),
+   };
+ }
+ /** Nothing has gone to the server for a while (answers take some turns to be read). */
+@@ -101,10 +108,13 @@ const json = () => JSON.parse(files[PRO]!.text) as Record<string, any>;
+ beforeEach(() => {
+   open.clear(); calls = []; instead = null;
+   files = { [PRO]: { text: OPENED, revision: 4 }, [DRU]: { text: RULES, revision: 2 }, [PCB]: { text: "(kicad_pcb)", revision: 9 } };
++  // Each test's own Web Locks (is1-room-windows.ts `mayFill`): one that waits when a test ends its clock would never be given back.
++  const real = navigator.locks, own = `${Math.random()} `;
++  vi.stubGlobal("navigator", { locks: { request: (name: string, ...x: unknown[]) => (real.request as (...y: unknown[]) => unknown).call(real, own + name, ...x) } });
+   vi.stubGlobal("BroadcastChannel", Fake); vi.stubGlobal("fetch", server);
+   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+ });
+-afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("@/lib/config"); vi.doUnmock("@/lib/host-bridge"); });
++afterEach(() => { for (const close of windows.splice(0)) close(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("@/lib/config"); vi.doUnmock("@/lib/host-bridge"); });
+ 
+ describe("one window", () => {
+   it("a change goes to the server as KiCad wrote it, over the revision that was opened; the next one too", async () => {
+@@ -158,6 +168,8 @@ describe("one window", () => {
+     await a.kicad("sub.kicad_pro", pro({ erc: 2 })); await quiet(); await a.kicad("sub.kicad_sch", "(kicad_sch 2)"); await quiet();
+     expect([files["sub.kicad_pro"], files[PRO]!.revision, puts(), a.told.failed]).toEqual([undefined, 4, 1, []]);
+     expect(a.status.join()).toMatch(/Settings not saved: sub\.kicad_pro isn't the project's file \(p\.kicad_pro\)/);
++    for (const erc of [2, 3]) { await a.kicad("sub.kicad_pro", pro({ erc })); await quiet(); }
++    expect(a.told.notices).toEqual(["own-project sub.kicad_pro p.kicad_pro", "own-project sub.kicad_pro p.kicad_pro"]); // once for each change
+   });
+ 
+   it("the project's first rules, and the server is busy: they come along with the next save of the board", async () => {
+@@ -204,7 +216,6 @@ describe("one window", () => {
+       down = false;
+       await a.kicad(PCB, `(kicad_pcb ${how})`); await quiet();
+       expect([files[DRU]!.text, a.told.saved.at(-1), a.blocked], how).toEqual([now, DRU, []]);
+-      a.close();
+     }
+   });
+ });
+@@ -244,7 +255,7 @@ describe("two windows on one version: a save never puts the other's old settings
+     await a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2]) })); await quiet();
+     await b.kicad(PRO, pro({ erc: 3, net_settings: net(["Default", 0.2]) })); await quiet();
+     expect([json().erc, a.told.notices, b.told.failed]).toEqual([3, [], []]);
+-    expect(b.told.notices.join()).toMatch(/same setting .* p\.kicad_pro now has the value saved here/);
++    expect(b.told.notices.join()).toBe("same-setting p.kicad_pro");
+   });
+ 
+   it("rules in different places: both; put in at the same place: both, once; the same lines: nothing is written over, and it is said", async () => {
+@@ -331,3 +342,215 @@ describe("a window with is1.37, open already when the new editor arrived: its se
+     expect([b.has(PRO), files[PRO], puts()]).toEqual([OPENED, { text: OPENED, revision: 4 }, 0]);
+   });
+ });
++
++describe("heard from another window", () => {
++  const theirs = pro({ erc: 2, net_settings: net(["Default", 0.2]) });
++  const heard = async (o: { before?: boolean } = {}) => {
++    const a = await editor({ before: o.before }), b = await editor();
++    await a.kicad(PRO, theirs); await vi.waitFor(() => expect(b.told.started).toEqual([PRO])); await quiet();
++    return { a, b };
++  };
++
++  it("this window counts as unsaved until the server has it: a version made meanwhile doesn't miss it", async () => {
++    const { b } = await heard({ before: true });
++    expect([b.unsaved(), puts()]).toEqual([1, 0]);
++    await b.asked(); await quiet(); // "Save to PDM", at once
++    expect([json().erc, b.unsaved(), b.told.failed]).toEqual([2, 0, []]);
++    await b.looks();
++    expect([puts(), b.unsaved()]).toEqual([1, 0]);
++  });
++  it("a save here before it has looked: one end for everything the page was told", async () => {
++    const { b } = await heard();
++    await b.kicad(PRO, pro({ drc: 7, erc: 2, net_settings: net(["Default", 0.2]) })); await quiet(); await b.looks();
++    expect([json().erc, json().drc, puts(), b.unsaved(), b.told.failed, b.told.notices]).toEqual([2, 7, 2, 0, [], []]);
++  });
++  it("rules heard, and rules saved here at once: both, whether the server has theirs or not", async () => {
++    for (const before of [false, true]) {
++      files[DRU] = { text: RULES, revision: 2 };
++      const a = await editor({ before }), b = await editor(), A = RULES.replace("1mm", "9mm");
++      await a.kicad(DRU, A); await vi.waitFor(() => expect(b.has(DRU)).toBe(A)); await quiet();
++      await b.kicad(DRU, `${A}(rule c)\n`); await quiet();
++      expect([files[DRU]!.text, b.told.failed, b.blocked, b.unsaved()], String(before)).toEqual([`${A}(rule c)\n`, [], [], 0]);
++      for (const close of windows.splice(0)) close();
++    }
++  });
++  it.each([["at once", false], ["after it has looked", true]])("KiCad here brings back the value from before (Board Setup was open, or it is wanted; %s), with a change of its own: that is saved, in the other window too, and it is said", async (_, looked) => {
++    const { a, b } = await heard();
++    if (looked) await b.looks();
++    await b.kicad(PRO, pro({ drc: 7, erc: 1, net_settings: net(["Default", 0.2]) })); await quiet();
++    await vi.waitFor(() => expect(JSON.parse(a.has(PRO)!).drc).toBe(7)); await a.looks(); await b.looks();
++    expect([json().erc, json().drc, JSON.parse(a.has(PRO)!).erc, b.told.notices, a.unsaved(), b.unsaved()]).toEqual([1, 7, 1, ["put-back p.kicad_pro"], 0, 0]);
++  });
++  it("a dialog was open and was cancelled, and later the value from before is set on purpose: it is saved", async () => {
++    const { b } = await heard();
++    await b.looks();
++    await b.kicad(PRO, OPENED); await quiet(); await b.kicad(PRO, OPENED); await quiet();
++    expect([json().erc, b.told.notices]).toEqual([1, ["put-back p.kicad_pro"]]);
++  });
++  it.each([["is1.37", true], ["this editor", false]])("a window with %s changes the same setting again and again: each one gets there", async (_, before) => {
++    const a = await editor({ before }), b = await editor();
++    for (const erc of [2, 3, 1, 4]) {
++      await a.kicad(PRO, pro({ erc, net_settings: net(["Default", 0.2]) }));
++      await vi.waitFor(() => expect(JSON.parse(b.has(PRO)!).erc).toBe(erc)); await b.looks();
++      expect([json().erc, b.unsaved(), b.told.notices, b.told.failed]).toEqual([erc, 0, [], []]);
++    }
++  });
++  it("the second change is refused to the window it was made in: this one sends it, and a save here keeps it", async () => {
++    const a = await editor(), b = await editor(), D = net(["Default", 0.2]);
++    await a.kicad(PRO, pro({ erc: 2, net_settings: D })); await quiet(); await b.looks();
++    instead = (m) => (m === "PUT" ? new Response("", { status: 503 }) : undefined);
++    await a.kicad(PRO, pro({ erc: 3, net_settings: D })); await vi.waitFor(() => expect(JSON.parse(b.has(PRO)!).erc).toBe(3)); await quiet();
++    instead = null;
++    await b.looks();
++    expect([json().erc, b.unsaved()]).toEqual([3, 0]);
++    await b.kicad(PRO, pro({ drc: 9, erc: 3, net_settings: D })); await quiet();
++    expect([json().erc, json().drc, b.told.notices]).toEqual([3, 9, []]);
++  });
++  it("several changes heard before this window has looked, some of them on the server: the last of each gets there, also one that goes back", async () => {
++    const old = await editor({ before: true }), b = await editor();
++    const D = { net_settings: net(["Default", 0.2]) }, at = async (o: object) => { await old.kicad(PRO, pro({ ...o, ...D })); await vi.waitFor(() => expect(b.has(PRO)).toBe(pro({ ...o, ...D }))); };
++    await at({ erc: 2, drc: 5 }); await at({ erc: 3, drc: 5 }); await at({ erc: 1, drc: 5, x: 1 });
++    files[PRO] = { text: pro({ erc: 2, ...D }), revision: 5 }; // the first one, from the window it was made in
++    await b.looks();
++    expect([json().erc, json().drc, json().x, b.told.notices, b.unsaved()]).toEqual([1, 5, 1, [], 0]);
++  });
++  it("the other window's next change is on the server and not in the room yet when this window looks: the older one isn't sent over it", async () => {
++    const { a, b } = await heard();
++    await vi.advanceTimersByTimeAsync(1850);
++    await a.kicad(PRO, pro({ erc: 3, net_settings: net(["Default", 0.2]) })); await quiet();
++    const n = puts();
++    await vi.advanceTimersByTimeAsync(200); await quiet();
++    expect([json().erc, puts() - n, b.unsaved()]).toEqual([3, 0, 1]);
++    await a.looks(); await b.looks();
++    expect([json().erc, a.told.notices, b.told.notices, a.unsaved(), b.unsaved()]).toEqual([3, [], [], 0, 0]);
++  });
++  it("another computer has the same setting otherwise, and something else is saved here before this window has looked: the change heard isn't forgotten", async () => {
++    const old = await editor({ before: true }), b = await editor(), D = { net_settings: net(["Default", 0.2]) };
++    files[PRO] = { text: pro({ erc: 9, ...D }), revision: 5 };
++    await old.kicad(PRO, theirs); await vi.waitFor(() => expect(JSON.parse(b.has(PRO)!).erc).toBe(2));
++    await b.kicad(PRO, pro({ ...JSON.parse(b.has(PRO)!), drc: 7 })); await quiet();
++    expect(json().drc).toBe(7);
++    await b.looks(); await b.looks();
++    expect([json().erc, json().drc, b.told.notices, b.unsaved()]).toEqual([2, 7, ["same-setting p.kicad_pro"], 0]);
++  });
++  it("another computer has saved the same setting meanwhile: the one heard here is the later one, and it is said", async () => {
++    const old = await editor({ before: true }), b = await editor();
++    files[PRO] = { text: pro({ erc: 9, net_settings: net(["Default", 0.2]) }), revision: 5 };
++    await old.kicad(PRO, theirs); await vi.waitFor(() => expect(b.told.started).toEqual([PRO])); await b.looks(); expect(b.unsaved()).toBe(0);
++    expect([json().erc, b.told.notices]).toEqual([2, ["same-setting p.kicad_pro"]]);
++    files[DRU] = { text: RULES.replace("1mm", "9mm"), revision: 3 };
++    await old.kicad(DRU, RULES.replace("1mm", "5mm")); await vi.waitFor(() => expect(b.has(DRU)).toContain("5mm")); await b.looks();
++    expect([files[DRU]!.revision, b.told.failed.length]).toEqual([3, 1]);
++    expect(b.told.failed[0]).toMatch(/conflict: .*the same rules/);
++  });
++  it("a save here before the room has brought the other window's latest change, which the server has: that one stays, without a word", async () => {
++    const { a, b } = await heard();
++    await a.kicad(PRO, pro({ erc: 3, net_settings: net(["Default", 0.2]) })); await quiet(); // on the server, not in the room here yet
++    expect([json().erc, JSON.parse(b.has(PRO)!).erc]).toEqual([3, 2]);
++    await b.kicad(PRO, pro({ drc: 7, erc: 2, net_settings: net(["Default", 0.2]) })); await quiet();
++    expect([json().erc, json().drc]).toEqual([3, 7]);
++    await vi.waitFor(() => expect(JSON.parse(b.has(PRO)!).erc).toBe(3)); await a.looks(); await b.looks();
++    expect([json().erc, json().drc, a.told.notices, b.told.notices, a.unsaved(), b.unsaved()]).toEqual([3, 7, [], [], 0, 0]);
++  });
++  it.each(Array.from({ length: Number(process.env.SEEDS ?? 8) }, (_, i) => i + 1))("three windows, one with is1.37, each with settings of its own, at any moment (%i): the last of each stands, no older one ever comes back, nobody is bothered", async (seed) => {
++    let n = seed * 7919;
++    const any = (of: number) => (n = (n * 1103515245 + 12345) % 2147483648) % of;
++    files[PRO] = { text: pro({ a1: 0, b1: 0, c1: 0 }), revision: 4 };
++    const windows = { a: await editor(), b: await editor(), c: await editor({ before: true }) };
++    const last: Record<string, number> = {}, seen: Record<string, number> = {};
++    for (let i = 1; i < 40; i++) {
++      const who = (["a", "b", "c"] as const)[any(3)]!, key = `${who}${1 + any(2)}`; // the second one is new to the project
++      last[key] = i;
++      await windows[who].kicad(PRO, pro({ ...JSON.parse(windows[who].has(PRO)!), [key]: i }));
++      await vi.advanceTimersByTimeAsync([0, 20, 150, 310, 900, 2500][any(6)]!); if (any(2)) await quiet();
++      for (const [k, v] of Object.entries(json())) { expect(v, `${k} in round ${i}`).toBeGreaterThanOrEqual(seen[k] ?? 0); seen[k] = v; }
++    }
++    await quiet(); for (let i = 0; i < 2; i++) for (const w of [windows.a, windows.b]) await w.looks();
++    expect(json()).toEqual({ a1: 0, b1: 0, c1: 0, ...last });
++    for (const w of [windows.a, windows.b]) expect([w.unsaved(), w.told.failed, w.told.notices]).toEqual([0, [], []]);
++  });
++  it("both windows change different things again and again: all of it, and then it is quiet", async () => {
++    const a = await editor(), b = await editor();
++    for (let i = 1; i < 12; i++) {
++      const A = JSON.parse(a.has(PRO)!), B = JSON.parse(b.has(PRO)!);
++      A.x = i; B.y = i;
++      await Promise.all([a.kicad(PRO, pro(A)), b.kicad(PRO, pro(B))]); await vi.advanceTimersByTimeAsync([100, 700, 250, 1900][i % 4]!); await quiet();
++      expect([json().x, json().y], `round ${i}`).toEqual([i, i]); // never an older one, not for a moment
++    }
++    await a.looks(); await b.looks();
++    const n = puts();
++    await a.looks(); await b.looks();
++    expect([json().x, json().y, puts() - n, a.unsaved(), b.unsaved(), a.told.failed, b.told.failed, a.told.notices, b.told.notices]).toEqual([11, 11, 0, 0, 0, [], [], [], []]);
++  });
++  it("only the value from before is saved here: that is done, and said", async () => {
++    const { b } = await heard();
++    await b.looks();
++    await b.kicad(PRO, OPENED); await quiet();
++    expect([json().erc, b.told.notices]).toEqual([1, ["put-back p.kicad_pro"]]);
++  });
++  it("the server refuses it: said once, and it comes along with the next save", async () => {
++    const { b } = await heard({ before: true });
++    instead = (method) => (method === "PUT" ? new Response("{}", { status: 403 }) : undefined);
++    await b.looks();
++    expect([b.told.failed.length, b.unsaved()]).toEqual([1, 0]);
++    instead = null;
++    await b.kicad(PCB, "(kicad_pcb 2)"); await quiet();
++    expect([json().erc, b.unsaved()]).toEqual([2, 0]);
++  });
++});
++
++describe("one user on two computers, in a new project", () => {
++  /** KiCad writes all its defaults with the first save. */
++  const all = (rules: object, classes: [string, number][], patterns: string[] = []) =>
++    pro({ board: { design_settings: { rules: { min_clearance: 0.1, min_track: 0.15, ...rules } } }, net_settings: { ...net(["Default", 0.2], ...classes), netclass_patterns: patterns.map((p) => ({ netclass: "HV", pattern: p })) } });
++  const empty = pro({ board: { design_settings: { rules: {} } }, net_settings: { classes: [] } });
++  it("a default never takes the place of a value set on the other one, and that is said; classes and patterns of both stay", async () => {
++    files[PRO] = { text: empty, revision: 1 };
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++    await a.kicad(PRO, all({ min_clearance: 0.5 }, [["HV", 3]], ["A*"])); await quiet();
++    await b.kicad(PRO, all({}, [["LV", 0.1]], ["B*"])); await quiet();
++    const now = json();
++    expect(now.board.design_settings.rules).toEqual({ min_clearance: 0.5, min_track: 0.15 });
++    expect(now.net_settings.classes.map((c: { name: string }) => c.name)).toEqual(["Default", "HV", "LV"]);
++    expect(now.net_settings.netclass_patterns.map((x: { pattern: string }) => x.pattern)).toEqual(["A*", "B*"]);
++    expect([a.told.notices, b.told.notices, b.told.failed]).toEqual([[], ["first-kept p.kicad_pro"], []]);
++    // Set there on purpose after that: it stands, although the server had another one than KiCad showed here, and that is said.
++    await b.kicad(PRO, all({ min_clearance: 0.3 }, [["LV", 0.1]], ["B*"])); await quiet();
++    expect([json().board.design_settings.rules.min_clearance, b.told.notices.at(-1)]).toEqual([0.3, "same-setting p.kicad_pro"]);
++  });
++  it("an empty project file is one without settings", async () => {
++    files[PRO] = { text: "", revision: 3 };
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++    await a.kicad(PRO, pro({ drc: 1 })); await quiet(); await b.kicad(PRO, pro({ erc: 6 })); await quiet();
++    expect([json(), b.told.failed]).toEqual([{ drc: 1, erc: 6 }, []]);
++  });
++});
++
++it("what a removed net class, a removed pattern, rows of numbers and exact numbers become", async () => {
++  const { S } = await editor({ rooms: false });
++  const merge = (b: object, m: object, t: object) => { const r = S.mergeSettings(PRO, JSON.stringify(b), JSON.stringify(m), JSON.stringify(t))!; return [JSON.parse(r.text), r.both, r.kept]; };
++  expect(merge({ c: [{ name: "D", w: 1 }, { name: "H" }] }, { c: [{ name: "D", w: 1 }] }, { c: [{ name: "D", w: 2 }, { name: "H" }] })).toEqual([{ c: [{ name: "D", w: 2 }] }, false, false]);
++  expect(merge({ p: ["a", "b"] }, { p: ["b", "c"] }, { p: ["a", "b", "d"] })).toEqual([{ p: ["b", "d", "c"] }, false, false]);
++  expect(S.mergeSettings(PRO, '{"a":1}', '{"a":2,"n":2}', '{"a":3,"n":3}', true)!.text).toBe('{\n  "a": 3,\n  "n": 3\n}\n');
++  expect(merge({ m: [[0, 1], [1, 0]] }, { m: [[0, 2], [1, 0]] }, { m: [[0, 1], [1, 3]] })).toEqual([{ m: [[0, 2], [1, 0]] }, true, false]);
++  expect(S.mergeSettings(PRO, '{"a":1.0,"b":1}', '{"a":1.0,"b":2}', '{"a":1.0,"b":1,"c":1e-06}')!.text).toBe('{\n  "a": 1.0,\n  "b": 2,\n  "c": 1e-06\n}\n');
++});
++
++it("a list whose entries have no name (teardrop options, impedance profiles): one entry changed in both is one entry, and it is said", async () => {
++  const { S } = await editor({ rooms: false });
++  const merge = (b: object, m: object, t: object) => { const r = S.mergeSettings(PRO, JSON.stringify(b), JSON.stringify(m), JSON.stringify(t))!; return [JSON.parse(r.text), r.both]; };
++  expect(merge({ o: [{ smd: false, via: false }] }, { o: [{ smd: true, via: false }] }, { o: [{ smd: false, via: true }] })).toEqual([{ o: [{ smd: true, via: false }] }, true]);
++  expect(merge({ p: [{ profile_name: "A", w: 1, g: 1 }] }, { p: [{ profile_name: "A", w: 2, g: 1 }] }, { p: [{ profile_name: "A", w: 1, g: 3 }] })).toEqual([{ p: [{ profile_name: "A", w: 2, g: 1 }] }, true]);
++  // Different ones changed: both, each in its place.
++  expect(merge({ t: [{ h: 1 }, { h: 2 }, { h: 3 }] }, { t: [{ h: 7 }, { h: 2 }, { h: 3 }] }, { t: [{ h: 1 }, { h: 2 }, { h: 9 }] })).toEqual([{ t: [{ h: 7 }, { h: 2 }, { h: 9 }] }, false]);
++  // The same one changed in both, and another one put in.
++  expect(merge({ p: [{ n: "A", w: 1 }] }, { p: [{ n: "A", w: 2 }] }, { p: [{ n: "A", w: 3 }, { n: "B" }] })).toEqual([{ p: [{ n: "A", w: 2 }, { n: "B" }] }, true]);
++  const p = (pattern: string, netclass = "HV") => ({ netclass, pattern });
++  expect(merge({ l: [p("a"), p("b")] }, { l: [p("a", "LV"), p("b")] }, { l: [p("a", "MV"), p("b"), p("new")] })).toEqual([{ l: [p("a", "LV"), p("b"), p("new")] }, true]);
++  expect(merge({ l: [p("a")] }, { l: [p("a", "LV"), p("mine")] }, { l: [p("a", "MV"), p("new"), p("mine")] })).toEqual([{ l: [p("a", "LV"), p("new"), p("mine")] }, true]);
++  expect(merge({ l: [p("a"), p("b")] }, { l: [p("b"), p("mine")] }, { l: [p("a"), p("b"), p("new")] })).toEqual([{ l: [p("b"), p("new"), p("mine")] }, false]);
++  // Numbers are no entries: the list saved last.
++  expect(merge({ l: [1, 2] }, { l: [1, 3] }, { l: [1, 4, 5] })).toEqual([{ l: [1, 3] }, true]);
++  // Changed in one only, or another one put in: both.
++  expect(merge({ p: [{ n: "A", w: 1 }] }, { p: [{ n: "A", w: 2 }] }, { p: [{ n: "A", w: 1 }, { n: "B" }] })).toEqual([{ p: [{ n: "B" }, { n: "A", w: 2 }] }, false]);
++});

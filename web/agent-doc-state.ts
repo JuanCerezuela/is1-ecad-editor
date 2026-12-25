@@ -48,6 +48,8 @@ export function withProjectFiles(doc: string | null, files: (string | null)[]): 
 
 /** Why the routes can't be applied: the board isn't the one the router was given. Null: they can. */
 export function routesRefused(exported: string | undefined, now: string | null, force: boolean): string | null {
-  if (!exported || !now || exported === now || force) return null;
+  if (force || (exported ? exported === now : now)) return null;
+  // Without the board's document nobody knows what it was, or what it is.
+  if (!now) return "Whether the board changed since export_dsn can't be told, for the board has no document for the agent here: look at the board, and give force: true when the user accepts that its unlocked tracks are replaced";
   return "The board changed since export_dsn (board_revision differs): export and route again, or give force: true when the user accepts losing those changes to tracks";
 }

@@ -1,0 +1,1213 @@
+diff --git a/web/pcbjam-shared/src/items-wire.ts b/web/pcbjam-shared/src/items-wire.ts
+index a599271..2304755 100644
+--- a/web/pcbjam-shared/src/items-wire.ts
++++ b/web/pcbjam-shared/src/items-wire.ts
+@@ -123,8 +123,13 @@ export function descendants(
+  * generator, layers, lib_symbols) is sender context, not document content.
+  */
+ export function unwrapWireItem(text: string): string {
++  return printSexpr(unwrapWireNode(text));
++}
++
++/** The item's form itself, without printing it and parsing it again (iS1). */
++export function unwrapWireNode(text: string): SNode[] {
+   const forms = parseSexpr(text);
+-  const candidates: SNode[] = [];
++  const candidates: SNode[][] = [];
+ 
+   for (const form of forms) {
+     if (!Array.isArray(form)) continue;
+@@ -142,7 +147,7 @@ export function unwrapWireItem(text: string): string {
+       `unwrapWireItem: expected exactly 1 uuid-bearing item form, found ${candidates.length}`,
+     );
+   }
+-  return printSexpr(candidates[0]!);
++  return candidates[0]!;
+ }
+ 
+ /** Reports a wire entry a conversion could not resolve to an item and skipped. */
+@@ -221,7 +226,7 @@ function rewriteSlotRefs(slots: KicadItem["body"], mapping: Map<string, string>)
+  * derivation is a pure function of (root, child), so every conversion of the
+  * same blob re-keys identically — re-sends compare equal and stay no-ops.
+  */
+-function rekeyCollidingChildren(
++export function rekeyCollidingChildren(
+   flat: { uuid: string; items: Record<string, KicadItem> },
+   current: Record<string, KicadItem>,
+ ): { uuid: string; items: Record<string, KicadItem> } {
+diff --git a/web/pcbjam-shared/src/kicad-doc.ts b/web/pcbjam-shared/src/kicad-doc.ts
+index b5e5330..d40c328 100644
+--- a/web/pcbjam-shared/src/kicad-doc.ts
++++ b/web/pcbjam-shared/src/kicad-doc.ts
+@@ -243,7 +243,14 @@ export function sexprToItems(
+   if (forms.length !== 1 || !Array.isArray(forms[0])) {
+     throw new Error("sexprToItems: expected exactly one top-level (…) form");
+   }
+-  const node = forms[0] as SNode[];
++  return nodeToItems(forms[0] as SNode[], parent);
++}
++
++/** `sexprToItems` of a form that is parsed already (iS1: a zone's fill can be megabytes of text). */
++export function nodeToItems(
++  node: SNode[],
++  parent: string | null = null,
++): { uuid: string; items: Record<string, KicadItem> } {
+   const uuid = itemUuid(node);
+   if (uuid === null) {
+     throw new Error("sexprToItems: form carries no direct (uuid …) — not an item");
+diff --git a/web/pcbjam-shared/src/kicad-y.ts b/web/pcbjam-shared/src/kicad-y.ts
+index 784bfdf..8a97e8d 100644
+--- a/web/pcbjam-shared/src/kicad-y.ts
++++ b/web/pcbjam-shared/src/kicad-y.ts
+@@ -311,6 +311,30 @@ export function seedDocToY(
+   };
+ }
+ 
++/**
++ * The parts of a seed for a document that is made in slices and that nobody watches yet (iS1, is1-late-board.ts):
++ * its items, some at a time, then once the rest. The document is whole only after `finishSeedInY`.
++ */
++export function seedItemsToY(ydoc: Y.Doc, entries: Iterable<[string, KicadItem]>, origin: unknown): void {
++  ydoc.transact(() => {
++    const version = resolveWriteVersion(ydoc);
++    const items = kicadItemsMap(ydoc);
++    for (const [uuid, item] of entries) upsertYItem(items, uuid, item, version);
++  }, origin);
++}
++export function finishSeedInY(ydoc: Y.Doc, doc: Pick<KicadDoc, "root" | "layout" | "items">, origin: unknown, nonce: string): void {
++  ydoc.transact(() => {
++    resolveWriteVersion(ydoc);
++    const libs = kicadLibSymbolsMap(ydoc);
++    for (const [id, def] of Object.entries(libSymbolsFromLayout(doc.layout, doc.items))) libs.set(id, def);
++    ydoc.getArray<Slot>(Y_KDOC_LAYOUT).insert(0, doc.layout.map((s): Slot => ("k" in s && s.k === "lib_symbols" ? { k: s.k, v: [] } : s)));
++    const meta = ydoc.getMap(Y_KDOC_META);
++    meta.set("root", doc.root);
++    meta.set(Y_KDOC_INITIALIZED, true);
++    meta.set(Y_KDOC_SEED_NONCE, nonce);
++  }, origin);
++}
++
+ /**
+  * Build a standalone, at-rest ydoc from a `KicadDoc` (load-path-rework 0004
+  * §2.4): the runner installs one for every resaved KiCad document so a file
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 0fc4434..be2c8da 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1,7 +1,8 @@
+ import { withBase } from "@/lib/base-path";
+-import { hostNotSaved } from "@/lib/host-bridge";
+ import { settingsHeard } from "@/lib/is1-settings-save";
+ import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
++import { hostBoardTouched, hostDocument, hostNotice, hostNotSaved } from "@/lib/host-bridge";
++import type { LateBoard } from "@/wasm/collab/is1-late-start";
+ import * as React from "react";
+ import {
+   commentAuthorColors,
+@@ -528,6 +529,10 @@ export function WasmTool({
+   // Its owning handle, so unmount tears the room socket + doc down — eeschema's
+   // equivalent lives inside sheetManagerRef.
+   const collabHandleRef = React.useRef<KicadCollabHandle | null>(null);
++  /** iS1: a board's document that comes after the board is open (wasm/collab/is1-late-start.ts). */
++  const lateBoardRef = React.useRef<LateBoard | null>(null);
++  /** iS1: a read-only board: the window that edits it knows that this one looks. */
++  const lookRef = React.useRef<(() => void) | null>(null);
+   const [status, setStatus] = React.useState("Loading tool…");
+   // iS1: a read-only view's open waits on a KiCad dialog: the boot overlay steps aside for it.
+   const [is1OpenDialog, setIs1OpenDialog] = React.useState(false);
+@@ -898,6 +903,11 @@ export function WasmTool({
+     sheetManagerRef.current = null;
+     // The single-room (pcbnew/pl_editor) counterpart: binding + provider +
+     // doc. Without this the board room's socket survived navigation.
++    lookRef.current?.();
++    lookRef.current = null;
++    lateBoardRef.current?.stop();
++    lateBoardRef.current = null;
++    hostDocument(null);
+     collabHandleRef.current?.destroy();
+     collabHandleRef.current = null;
+     const pending = pendingDocSessionRef.current;
+@@ -1868,6 +1878,7 @@ export function WasmTool({
+               onRestaged: (p, text) => {
+                 sidecarSweepRef.current?.noteRestaged(p, new TextEncoder().encode(text));
+                 settingsHeard(slug, p, text); // iS1: sees to it that the server has it, too
++                if (p.endsWith(".kicad_pro")) lateBoardRef.current?.settingsReloaded();
+                 const m = win.Module as ReloadModule | undefined;
+                 if (p.endsWith(".kicad_dru")) m?.kicadReloadDesignRules?.();
+                 else if (tool === "pcbnew") m?.kicadPcbReloadProjectSettings?.();
+@@ -2055,7 +2066,41 @@ export function WasmTool({
+             });
+           }
+         } else {
+-          const collabHandle = await maybeStartCollab(win, {
++          // iS1: a board is shown and edited without its document; everything that hangs on one follows it.
++          const late = tool === "pcbnew" && !readOnly && !session && !!targetPath && (await import("@/wasm/collab/is1-late-start"));
++          if (late && late.canBeLate(win as never)) {
++            const started = await late.startLateBoard({
++              win: win as never,
++              slug,
++              scopeId,
++              projectId,
++              targetPath: targetPath!,
++              log: append,
++              onStatus: setStatus,
++              attached: (handle) => {
++                if (disposedRef.current) return handle.destroy();
++                try {
++                  attachRoom(handle);
++                } catch (e) {
++                  attachRoom(undefined); // nothing goes on with a document that is dropped
++                  throw e;
++                }
++              },
++              changed: () => lateBoardRef.current && hostDocument(lateBoardRef.current),
++              notShared: hostNotice,
++              unchanged: () => !/^\s*\*/.test(win.document.title),
++              touched: hostBoardTouched,
++            });
++            if (disposedRef.current) return started.stop();
++            lateBoardRef.current = started;
++            hostDocument(started);
++            // The schematic of the project beside it (another window, or the page's other editor): selections go both ways.
++            const besides = () => {
++              if (started.state() === "none" && (crossAppRef.current?.peers().length ?? 0) > 0) void started.need().catch(() => undefined);
++            };
++            crossAppRef.current?.subscribe(besides);
++            besides();
++          } else attachRoom(await maybeStartCollab(win, {
+             tool,
+             slug,
+             scopeId,
+@@ -2066,7 +2111,10 @@ export function WasmTool({
+             readOnly,
+             log: append,
+             onStatus: setStatus,
+-          });
++          }));
++          if (tool === "pcbnew" && readOnly && targetPath && !disposedRef.current) lookRef.current = (await import("@/wasm/collab/is1-late-start")).lookAtBoard({ scopeId, projectId, targetPath });
++          if (disposedRef.current) lookRef.current?.();
++          function attachRoom(collabHandle: KicadCollabHandle | undefined) {
+           if (collabHandle) {
+             // The handle owns the session now (destroy() covers binding +
+             // provider + doc).
+@@ -2148,6 +2196,7 @@ export function WasmTool({
+               log: append,
+             });
+           }
++          }
+         }
+         // Files-route change hints (project-sync 0002 §3): peers' PUT-channel
+         // writes (.kicad_pro after assign-footprints, uploads, job resaves)
+@@ -2346,6 +2395,8 @@ export function WasmTool({
+         });
+         setStatus("");
+         setReady(true);
++        // A board of ordinary size gets its document now, in slices; a big one when something asks for it.
++        if (lateBoardRef.current && !lateBoardRef.current.onDemand) void lateBoardRef.current.need().catch((e) => append(`[collab] no document: ${String(e)}`));
+       } catch (err) {
+         append(`[fatal] ${String(err)}`);
+         append(dumpTrace());
+diff --git a/web/standalone/src/components/wasm-tool/collab-start.ts b/web/standalone/src/components/wasm-tool/collab-start.ts
+index e5e593c..ccd7482 100644
+--- a/web/standalone/src/components/wasm-tool/collab-start.ts
++++ b/web/standalone/src/components/wasm-tool/collab-start.ts
+@@ -3,6 +3,7 @@ import {
+   collabRoomId,
+   docToFile,
+   fileToDoc,
++  fileToLayoutDoc,
+   ydocHasState,
+   ydocIsHollow,
+   yToDoc,
+@@ -46,12 +47,13 @@ export function seedDocFromMemfs(
+   win: ToolWindow,
+   slug: string,
+   targetPath?: string,
++  read: (text: string) => KicadDoc = fileToDoc,
+ ): KicadDoc | undefined {
+   if (!targetPath) return undefined;
+   try {
+     const text = win.FS?.readFile(memfsFilePath(slug, targetPath), { encoding: "utf8" });
+     if (typeof text !== "string") return undefined;
+-    return fileToDoc(text);
++    return read(text);
+   } catch (err) {
+     cwarn("seed: fileToDoc failed - falling back to editor-snapshot seed", err);
+     return undefined;
+@@ -195,7 +197,8 @@ export async function maybeStartCollab(
+   }
+ 
+   const { startKicadCollab, attachKicadCollab } = await import("@/wasm/collab");
+-  const seedDoc = seedDocFromMemfs(win, opts.slug, opts.targetPath);
++  // iS1: a viewer never writes a document; it takes the file's header only (a large board's items cost seconds).
++  const seedDoc = opts.readOnly && opts.tool === "pcbnew" ? seedDocFromMemfs(win, opts.slug, opts.targetPath, fileToLayoutDoc) : seedDocFromMemfs(win, opts.slug, opts.targetPath);
+ 
+   if (opts.collabSession) {
+     // docSource "ydoc": the provider is already connected. When the editor
+diff --git a/web/standalone/src/wasm/collab/index.ts b/web/standalone/src/wasm/collab/index.ts
+index e69c06e..d0a1311 100644
+--- a/web/standalone/src/wasm/collab/index.ts
++++ b/web/standalone/src/wasm/collab/index.ts
+@@ -284,6 +284,8 @@ export function attachKicadCollab(
+     readOnly?: boolean;
+     /** The layout the editor opened (default `seedDoc`) — see `KicadCollabHandle.layout`. */
+     layoutBaseline?: KicadDoc;
++    /** The doc was made from this editor's own snapshot (iS1, is1-late-start.ts): its items, instead of a seed. */
++    made?: Record<string, KicadItem>;
+   },
+ ): KicadCollabHandle {
+   if (opts?.readOnly) {
+@@ -298,7 +300,8 @@ export function attachKicadCollab(
+   try {
+     const loadedView = session.loadedView;
+     session.loadedView = undefined; // one-shot: consumed by this seed
+-    binding.seed(opts?.seedDoc, { editorMatchesDoc: opts?.editorMatchesDoc, loadedView });
++    if (opts?.made) binding.begin(opts.made);
++    else binding.seed(opts?.seedDoc, { editorMatchesDoc: opts?.editorMatchesDoc, loadedView });
+   } catch (err) {
+     // A partially-attached binding must not survive a seed throw (findings
+     // C-2): it already owns the global DOWN hook + doc observers, and the
+diff --git a/web/standalone/src/wasm/collab/is1-late-agent.test.ts b/web/standalone/src/wasm/collab/is1-late-agent.test.ts
+new file mode 100644
+index 0000000..7547fda
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-late-agent.test.ts
+@@ -0,0 +1,35 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++
++/**
++ * A board whose document can't be made (is1-late-document.ts): what KiCad does itself (DRC, Gerbers, positions) goes on, and only what
++ * reads or changes the document says why it can't.
++ */
++const WHY = "The board couldn't be prepared for the agent: two different items have the same number";
++let needed: () => Promise<void>;
++const ran: string[] = [];
++beforeEach(() => {
++  vi.resetModules();
++  ran.length = 0;
++  vi.stubGlobal("window", { location: { pathname: "/", search: "" }, Module: {}, addEventListener: () => undefined });
++  vi.doMock("@/lib/host-bridge", async (real) => ({ ...(await real<object>()), documentNeeded: () => needed() }));
++  vi.doMock("@/lib/agent-engine-tools", async (real) => {
++    const all = await real<{ ENGINE_TOOLS: { name: string }[] }>();
++    return { ...all, ENGINE_TOOLS: all.ENGINE_TOOLS.map((t) => (t.name === "ecad_export_dsn" ? { ...t, run: async () => (ran.push(t.name), { made: t.name }) } : t)) };
++  });
++});
++afterEach(() => { vi.unstubAllGlobals(); vi.doUnmock("@/lib/host-bridge"); vi.doUnmock("@/lib/agent-engine-tools"); });
++
++it("no document: KiCad's own tools run at once, the others say why, and it is over once there is one", async () => {
++  needed = () => Promise.reject(new Error(WHY));
++  const { callTool } = await import("@/lib/agent-tools");
++  const t0 = Date.now();
++  expect((await callTool("ecad_export_dsn", {})).result).toEqual({ made: "ecad_export_dsn" });
++  expect(Date.now() - t0).toBeLessThan(2000);
++  await expect(callTool("ecad_find_components", { reference: "R*" })).rejects.toThrow(WHY);
++  needed = () => Promise.resolve();
++  vi.useFakeTimers({ toFake: ["setTimeout", "Date"] });
++  const later = callTool("ecad_find_components", { reference: "R*" }).then(() => "", (e: Error) => e.message);
++  await vi.advanceTimersByTimeAsync(40_000);
++  vi.useRealTimers();
++  expect(await later).not.toContain("couldn't be prepared");
++});
+diff --git a/web/standalone/src/wasm/collab/is1-late-board.test.ts b/web/standalone/src/wasm/collab/is1-late-board.test.ts
+new file mode 100644
+index 0000000..85075c4
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-late-board.test.ts
+@@ -0,0 +1,221 @@
++import { describe, expect, it } from "vitest";
++import * as Y from "yjs";
++import { existsSync, readFileSync } from "node:fs";
++import { docToFile, fileToDoc, fileToLayoutDoc, renderItem, yToDoc, type KicadItem } from "@pcbjam/shared";
++import { bindKicadCollab, type KicadItemsBridge } from "./kicad-binding";
++import { layoutNow, seedBoard } from "./is1-late-board";
++import { lateDocument, type LateDocument } from "./is1-late-document";
++
++const clock = { now: () => performance.now(), turn: () => new Promise<void>((r) => setImmediate(r)), stopped: () => false };
++const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
++const segment = (n: number, width = 0.2) => `(segment (start ${n} 0) (end ${n} 5) (width ${width}) (layer "F.Cu") (net "GND") (uuid "${U(n)}"))`;
++const footprint = (n: number, pads: number) =>
++  `(footprint "R" (layer "F.Cu") (uuid "${U(n)}") (at ${n} 1) ${Array.from({ length: pads }, (_, i) => `(pad "${i + 1}" smd rect (at ${i} 0) (size 1 1) (layers "F.Cu") (net "N${i}") (uuid "${U(n * 1000 + i)}"))`).join(" ")})`;
++const HEADER = `(kicad_pcb (version 20260206) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (title_block (title "now")) (layers (0 "F.Cu" signal)) (setup (pad_to_mask_clearance 0)))`;
++const FILE = (items: string[]) => `(kicad_pcb (version 20240108) (generator "pcbnew") (general (thickness 1.6)) (paper "A4") (title_block (title "as opened")) (layers (0 "F.Cu" signal)) (setup (pad_to_mask_clearance 0)) (net 0 "") (net 1 "GND") ${items.join(" ")} (embedded_fonts no))`;
++
++/** KiCad as the editor sees it: its board, and reports of changes only from the snapshot on. */
++class Kicad implements KicadItemsBridge {
++  items: Record<string, KicadItem> = {};
++  sink: ((json: string) => void) | null = null;
++  baseline = false;
++  applied: string[] = [];
++  constructor(sexprs: string[]) { for (const s of sexprs) this.put(s); }
++  put(s: string) { Object.assign(this.items, fileToDoc(`(kicad_pcb ${s})`).items); }
++  snapshotItems() {
++    this.baseline = true;
++    return JSON.stringify({ added: this.roots().map((id) => ({ sexpr: renderItem({ items: this.items }, id), parent: null })), changed: [], removed: [] });
++  }
++  roots() { return Object.keys(this.items).filter((id) => this.items[id]!.parent === null); }
++  applyItems(json: string) { this.applied.push(json); }
++  onItems(cb: (json: string) => void) { this.sink = cb; }
++  edit(s: string, kind: "added" | "changed" = "changed") {
++    this.put(s);
++    if (this.baseline) this.sink?.(JSON.stringify({ added: [], changed: [], removed: [], [kind]: [{ sexpr: s, parent: null }] }));
++  }
++  remove(id: string) {
++    const gone = Object.keys(this.items).filter((x) => x === id || this.items[x]!.parent === id);
++    for (const x of gone) delete this.items[x];
++    if (this.baseline) this.sink?.(JSON.stringify({ added: [], changed: [], removed: [id] }));
++  }
++}
++
++function late(kicad: Kicad, file: string, more: { turn?: () => Promise<void>; fail?: () => void } = {}) {
++  let doc: Y.Doc | null = null;
++  const attached: Y.Doc[] = [];
++  const said: string[] = [];
++  const it: LateDocument<Y.Doc> = lateDocument<Y.Doc>({
++    busy: () => false,
++    listen: (r) => kicad.onItems(r),
++    snapshot: () => kicad.snapshotItems(),
++    build: async (snapshot, stopped) => {
++      more.fail?.();
++      const seed = await seedBoard(snapshot, layoutNow(fileToLayoutDoc(file), HEADER), { ...clock, turn: more.turn ?? clock.turn, stopped, now: more.turn ? (() => { let t = 0; return () => (t += 20); })() : clock.now });
++      if (!seed) return null;
++      const binding = bindKicadCollab(seed.doc, kicad);
++      binding.begin(seed.view);
++      doc = seed.doc;
++      return { handle: seed.doc, apply: binding.report };
++    },
++    attached: (d) => attached.push(d),
++    changed: (s) => said.push(s),
++    wait: () => new Promise((r) => setTimeout(r, 1)),
++  });
++  return { it, attached, said, doc: () => doc };
++}
++/** The document holds exactly KiCad's items. */
++const same = (doc: Y.Doc, kicad: Kicad) => {
++  const got = yToDoc(doc);
++  expect(Object.keys(got.items).sort()).toEqual(Object.keys(kicad.items).sort());
++  for (const id of kicad.roots()) expect(renderItem(got, id)).toBe(renderItem({ items: kicad.items }, id));
++  expect(got.layout.filter((s) => "item" in s).map((s) => (s as { item: string }).item).sort()).toEqual(kicad.roots().sort());
++};
++
++describe("a board's document made after the board is open", () => {
++  it("what was changed before it is in it, although KiCad reported nothing", async () => {
++    const opened = [segment(1), segment(2), footprint(3, 4)];
++    const k = new Kicad(opened);
++    k.edit(segment(1, 0.5));
++    k.edit(segment(9), "added");
++    k.remove(U(2));
++    const l = late(k, FILE(opened));
++    const doc = await l.it.need();
++    same(doc, k);
++    expect(docToFile(yToDoc(doc))).toContain("(width 0.5)");
++    expect(l.said).toEqual(["building", "ready"]);
++  });
++
++  it("what is changed while it is made is in it, in the order it was made", async () => {
++    const opened = Array.from({ length: 60 }, (_, i) => segment(i + 1));
++    const k = new Kicad(opened);
++    let turns = 0;
++    const l = late(k, FILE(opened), {
++      turn: async () => {
++        turns++;
++        if (turns === 1) k.edit(segment(1, 0.7)); // written already
++        if (turns === 2) k.edit(segment(60, 0.8)); // not yet
++        if (turns === 3) k.edit(segment(60, 0.9));
++        if (turns === 4) k.edit(segment(99), "added"), k.remove(U(5)), k.remove(U(55));
++      },
++    });
++    const doc = await l.it.need();
++    expect(turns).toBeGreaterThan(4);
++    same(doc, k);
++    expect(renderItem(yToDoc(doc), U(60))).toContain("(width 0.9)");
++  });
++
++  it("and after it, as ever; only the change is written", async () => {
++    const opened = [segment(1), footprint(3, 4)];
++    const k = new Kicad(opened);
++    const doc = await late(k, FILE(opened)).it.need();
++    let bytes = 0;
++    doc.on("update", (u: Uint8Array) => (bytes += u.length));
++    k.edit(segment(1, 0.33));
++    same(doc, k);
++    expect(bytes).toBeGreaterThan(0);
++    expect(bytes).toBeLessThan(200);
++  });
++
++  it("the header is KiCad's now, not the file's: a Board Setup or title changed before it isn't lost", async () => {
++    const k = new Kicad([segment(1)]);
++    const text = docToFile(yToDoc(await late(k, FILE([segment(1)])).it.need()));
++    expect(text).toContain('(title "now")');
++    expect(text).not.toContain("as opened");
++    expect(text).toContain("(version 20260206)");
++    expect(text).toContain("(embedded_fonts no)");
++    expect(text).not.toMatch(/\(net 1 /);
++    fileToDoc(text);
++  });
++
++  it("asked by several at once it is made once; it is shown only when it is whole", async () => {
++    const k = new Kicad(Array.from({ length: 50 }, (_, i) => segment(i + 1)));
++    const l = late(k, FILE([]), { turn: async () => expect(l.attached).toEqual([]) });
++    const [a, b] = await Promise.all([l.it.need(), l.it.need()]);
++    expect(a).toBe(b);
++    expect(l.attached).toEqual([a]);
++  });
++
++  it("it fails: said why, KiCad's changes go on without it, and the next who asks gets it", async () => {
++    let full = true;
++    const k = new Kicad([segment(1)]);
++    const l = late(k, FILE([segment(1)]), { fail: () => { if (full) throw new RangeError("Array buffer allocation failed"); } });
++    await expect(l.it.need()).rejects.toThrow("Array buffer allocation failed");
++    expect([l.it.state(), l.it.why()]).toEqual(["failed", "Array buffer allocation failed"]);
++    k.edit(segment(1, 0.6));
++    full = false;
++    same(await l.it.need(), k);
++  });
++
++  it("an item that can't be read: no document at all, for another window would delete it from its own board", async () => {
++    const k = new Kicad([segment(1), segment(2)]);
++    const l = late(k, FILE([]));
++    const whole = k.snapshotItems.bind(k);
++    k.snapshotItems = () => { const w = JSON.parse(whole()); w.added.splice(1, 0, { sexpr: `(kicad_pcb (version 1) (layers))`, parent: null }); return JSON.stringify(w); };
++    await expect(l.it.need()).rejects.toThrow(/can't be read/);
++    expect([l.it.state(), l.attached]).toEqual(["failed", []]);
++  });
++
++  it("the same item twice is one; of two different ones by one number the document has the last, and says so", async () => {
++    const k = new Kicad([segment(1), segment(2)]);
++    const whole = k.snapshotItems.bind(k);
++    let more = segment(1);
++    k.snapshotItems = () => { const w = JSON.parse(whole()); w.added.push({ ...w.added[0] }, ...(more === segment(1) ? [] : [{ sexpr: more, parent: null }])); return JSON.stringify(w); };
++    same(await late(k, FILE([])).it.need(), k);
++    more = segment(1, 0.9);
++    k.put(more);
++    same(await late(k, FILE([])).it.need(), k);
++    const wire = (...s: string[]) => JSON.stringify({ added: s.map((sexpr) => ({ sexpr, parent: null })), changed: [], removed: [] });
++    const seed = (...s: string[]) => seedBoard(wire(...s), layoutNow(fileToLayoutDoc(FILE([])), HEADER), clock);
++    expect((await seed(segment(1), segment(1)))!.twice).toBeNull();
++    // A footprint of three pads and another of one: nothing of the first is left behind.
++    const two = (await seed(footprint(1, 3), segment(5), footprint(1, 1)))!;
++    expect(two.twice).toBe(U(1));
++    const kicad = new Kicad([footprint(1, 1), segment(5)]);
++    same(two.doc, kicad);
++    expect(Object.keys(two.view).sort()).toEqual(Object.keys(kicad.items).sort());
++  });
++
++  const drawing = (n: number) => `(gr_line (start ${n} 0) (end ${n} 5) (stroke (width 0.1) (type solid)) (layer "F.SilkS") (uuid "${U(n)}"))`;
++  it.each([
++    ["a drawing and a track", drawing(1), segment(1)],
++    ["a track and a footprint's pad", segment(7000), footprint(7, 2)],
++  ])("%s by one number: no document, in either order, and why", async (_, one, other) => {
++    const wire = (...s: string[]) => JSON.stringify({ added: s.map((sexpr) => ({ sexpr, parent: null })), changed: [], removed: [] });
++    for (const s of [[one, segment(50), other], [other, segment(50), one]])
++      await expect(seedBoard(wire(...s), layoutNow(fileToLayoutDoc(FILE([])), HEADER), clock)).rejects.toThrow(/have the same number \(0{8}.*: \w+ and \w+\).*wrong one/);
++  });
++  it("a dimension and its own text have one number in KiCad's files (6 of its 19 demo boards): the board has its document", async () => {
++    const dim = `(dimension (type aligned) (layer "Dwgs.User") (uuid "${U(1)}") (pts (xy 0 0) (xy 5 0)) (height 2) (gr_text "5 mm" (at 2 1) (layer "Dwgs.User") (uuid "${U(1)}") (effects (font (size 1 1)))))`;
++    const wire = (...s: string[]) => JSON.stringify({ added: s.map((sexpr) => ({ sexpr, parent: null })), changed: [], removed: [] });
++    for (const s of [[dim, segment(2)], [dim, segment(2), dim]]) {
++      const seed = (await seedBoard(wire(...s), layoutNow(fileToLayoutDoc(FILE([])), HEADER), clock))!;
++      expect([seed.twice, yToDoc(seed.doc).layout.filter((x) => "item" in x).length]).toEqual([null, 2]);
++    }
++  });
++  it("pads of two footprints by one number, as copied footprints have them: both are there, as ever", async () => {
++    const copy = footprint(1, 2).replace(U(1), U(2));
++    const seed = (await seedBoard(JSON.stringify({ added: [footprint(1, 2), copy].map((sexpr) => ({ sexpr, parent: null })), changed: [], removed: [] }), layoutNow(fileToLayoutDoc(FILE([])), HEADER), clock))!;
++    expect([Object.keys(yToDoc(seed.doc).items).length, seed.twice]).toEqual([6, null]);
++  });
++
++  it("the editor closes meanwhile: nothing is shown", async () => {
++    const k = new Kicad(Array.from({ length: 50 }, (_, i) => segment(i + 1)));
++    const l = late(k, FILE([]), { turn: async () => l.it.stop() });
++    await expect(l.it.need()).rejects.toThrow();
++    expect(l.attached).toEqual([]);
++  });
++
++  const demo = `${process.env.HOME}/.cache/is1-ecad-build/src/kicad/demos/${process.env.LATE_BOARD ?? "cm5_minima/CM5_MINIMA_3"}.kicad_pcb`;
++  it.skipIf(!existsSync(demo))("KiCad's demo board: every item, and no slice holds the page long", async () => {
++    const text = readFileSync(demo, "utf8");
++    const file = fileToDoc(text);
++    const added = file.layout.flatMap((s) => ("item" in s ? [{ sexpr: renderItem(file, s.item), parent: null }] : []));
++    const snapshot = JSON.stringify({ added, changed: [], removed: [] });
++    let last = performance.now(), longest = 0, turns = 0, at = 0;
++    const t0 = last;
++    const seed = await seedBoard(snapshot, fileToLayoutDoc(text), { ...clock, turn: async () => { const ms = performance.now() - last; if (turns++ && ms > longest) (longest = ms), (at = turns); await clock.turn(); last = performance.now(); } });
++    console.log(`${demo.split("/").pop()}: ${Object.keys(seed!.view).length} items in ${Math.round(performance.now() - t0)} ms, ${turns} slices, longest ${Math.round(longest)} ms (the ${at}.)`);
++    expect(Object.keys(yToDoc(seed!.doc).items).length).toBe(Object.keys(file.items).length);
++    expect(longest).toBeLessThan(200);
++  }, 120_000);
++});
+diff --git a/web/standalone/src/wasm/collab/is1-late-start.test.ts b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+new file mode 100644
+index 0000000..dd63bd2
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+@@ -0,0 +1,454 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { docToFile, fileToDoc, renderItem, sexprToItems, yToDoc, type KicadItem } from "@pcbjam/shared";
++import type { LateBoard } from "./is1-late-start";
++
++/** One browser: channels (delivered later, in order, never to the sender) and Web Locks. */
++const open = new Set<Fake>();
++class Fake {
++  onmessage: ((e: { data: unknown }) => void) | null = null;
++  /** Its page is asleep: it hears everything when it wakes. */
++  static asleep = new Map<Fake, (() => void)[]>();
++  static wake() { const all = [...Fake.asleep.values()].flat(); Fake.asleep.clear(); for (const hear of all) hear(); }
++  constructor(readonly name: string) { open.add(this); }
++  postMessage(m: unknown) {
++    for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); setTimeout(() => { const hear = () => open.has(c) && c.onmessage?.({ data }); Fake.asleep.has(c) ? Fake.asleep.get(c)!.push(hear) : hear(); }, 0); }
++  }
++  close() { open.delete(this); }
++}
++let held = new Map<string, { free: () => void; waiting: (() => void)[] }>();
++const locks = {
++  request(name: string, o: { signal?: AbortSignal; ifAvailable?: boolean }, fn: (lock: unknown) => Promise<void> | undefined) {
++    return new Promise((done, failed) => {
++      const run = () => {
++        const me = { free: () => undefined as void, waiting: held.get(name)?.waiting ?? [] };
++        held.set(name, me);
++        void Promise.resolve(fn({})).then(() => { held.delete(name); const next = me.waiting.shift(); if (next) { held.set(name, me); next(); } done(undefined); });
++      };
++      if (!held.has(name)) return run();
++      if (o.ifAvailable) return done(fn(null));
++      const q = held.get(name)!.waiting;
++      q.push(run);
++      o.signal?.addEventListener("abort", () => { const i = q.indexOf(run); if (i >= 0) q.splice(i, 1); failed(new Error("aborted")); });
++    });
++  },
++};
++const later = (ms = 40) => new Promise((r) => setTimeout(r, ms));
++const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
++const segment = (n: number, width = 0.2) => `(segment (start ${n} 0) (end ${n} 5) (width ${width}) (layer "F.Cu") (net "GND") (uuid "${U(n)}"))`;
++const file = (items: string[], title = "t") => `(kicad_pcb (version 20260206) (generator "pcbnew") (title_block (title "${title}")) (layers (0 "F.Cu" signal)) ${items.join(" ")})`;
++const PATH = "b.kicad_pcb";
++
++/** A page with the board open: KiCad's items, its reports, and the module as WasmTool calls it. */
++async function page(text: string, o: { hangs?: boolean; twice?: string; title?: string; setup?: boolean; settings?: string; broken?: boolean; edited?: boolean } = {}) {
++  vi.resetModules();
++  const files = await import("./is1-room-files");
++  const { startLateBoard } = await import("./is1-late-start");
++  const items: Record<string, KicadItem> = { ...fileToDoc(text).items };
++  const bytes = new TextEncoder().encode(text);
++  files.openRoomFiles([PATH]);
++  files.roomFileOpened(PATH, bytes);
++  let on = false;
++  const roots = () => Object.keys(items).filter((id) => items[id]!.parent === null);
++  const win = {
++    location: { search: "" },
++    FS: { readFile: (_: string, how?: { encoding: string }) => (how ? text : bytes), stat: () => ({ size: bytes.length }) },
++    kicadCollab: {} as { onItems?: (json: string) => void },
++    Module: {
++      kicadOpenFileBusy: () => !!o.hangs,
++      kicadCollabHeaderText: () => file([], o.title),
++      kicadCollabHeaderBlocked: () => !!o.setup,
++      kicadCollabApplyHeader: () => undefined,
++      is1PcbSettingsState: () => o.settings ?? "",
++      kicadCollabSnapshotItems() { on = true; return JSON.stringify({ added: [...(o.twice ? [{ sexpr: o.twice, parent: null }] : []), ...roots().map((id) => ({ sexpr: renderItem({ items }, id), parent: null }))], changed: [], removed: [] }); },
++      kicadCollabApplyItems(json: string) {
++        const w = JSON.parse(json) as { added: { sexpr: string }[]; changed: { sexpr: string }[]; removed: string[] };
++        for (const x of [...w.added, ...w.changed]) Object.assign(items, sexprToItems(x.sexpr).items);
++        for (const id of w.removed) delete items[id];
++      },
++    },
++  };
++  const said: string[] = [];
++  let doc: import("yjs").Doc | null = null;
++  let handle: { destroy(): void } | null = null;
++  const board: LateBoard = await startLateBoard({
++    win: win as never, slug: "p", scopeId: "local", projectId: "p", targetPath: PATH,
++    log: () => undefined, onStatus: () => undefined, attached: (h) => { if (o.broken) throw new Error("no presence"); doc = h.doc; handle = h; }, changed: () => undefined, unchanged: () => !o.edited, notShared: (why, of) => said.push([why, ...Object.values(of ?? {})].join(" ")), touched: () => undefined,
++  });
++  const report = (json: object) => on && win.kicadCollab.onItems?.(JSON.stringify({ added: [], changed: [], removed: [], ...json }));
++  const save = files.notingSaves(async (_path: string, _bytes: Uint8Array, _signal: AbortSignal) => ({ kind: "committed" }));
++  return {
++    board, said,
++    /** The window is closed. */
++    close: () => { board.stop(); handle?.destroy(); },
++    /** KiCad reports its changes (its snapshot was taken). */
++    reports: () => on,
++    title: () => (doc ? /\(title "([^"]*)"/.exec(docToFile(yToDoc(doc)))?.[1] : null),
++    edit(n: number, width = 0.2) { const s = segment(n, width), is = U(n) in items; Object.assign(items, sexprToItems(s).items); report({ [is ? "changed" : "added"]: [{ sexpr: s, parent: null }] }); },
++    remove(n: number) { delete items[U(n)]; report({ removed: [U(n)] }); },
++    kicad: () => roots().map((id) => Number(id.slice(-12))).sort((a, b) => a - b).join(" "),
++    document: () => { if (!doc) return null; const d = yToDoc(doc); fileToDoc(docToFile(d)); return d.layout.flatMap((s) => ("item" in s ? [Number(s.item.slice(-12))] : [])).sort((a, b) => a - b).join(" "); },
++    save: (as: string) => save(PATH, new TextEncoder().encode(as), undefined as never),
++  };
++}
++beforeEach(() => { vi.stubGlobal("BroadcastChannel", Fake); vi.stubGlobal("navigator", { locks }); });
++afterEach(() => { Fake.asleep.clear(); open.clear(); held = new Map(); vi.unstubAllGlobals(); });
++const V1 = file([segment(1), segment(2)]);
++
++describe("a board opened without its document, in several windows", () => {
++  it("one: none until it is needed; then with every change from before", async () => {
++    const a = await page(V1);
++    a.edit(3); a.remove(1);
++    await later();
++    expect([a.board.state(), a.document()]).toEqual(["none", null]);
++    await a.board.need();
++    a.edit(4);
++    expect([a.document(), a.kicad()]).toEqual(["2 3 4", "2 3 4"]);
++  });
++
++  it("the second has the first make it, gets its unsaved work, and both go on together; a third as well", async () => {
++    const a = await page(V1);
++    a.edit(3);
++    const b = await page(V1);
++    expect([b.board.state(), b.kicad(), b.document()]).toEqual(["ready", "1 2 3", "1 2 3"]);
++    a.edit(4); b.edit(5); b.remove(1);
++    await later();
++    const c = await page(V1);
++    c.edit(6);
++    await later();
++    for (const w of [a, b, c]) expect([w.kicad(), w.document(), w.said]).toEqual(["2 3 4 5 6", "2 3 4 5 6", []]);
++  });
++
++  it("the first edits without a pause meanwhile: nothing falls into the gap", async () => {
++    const a = await page(V1);
++    let n = 10;
++    const editing = setInterval(() => a.edit(n++), 1);
++    const b = await page(V1);
++    await later();
++    clearInterval(editing);
++    await later();
++    expect(n).toBeGreaterThan(20);
++    expect(b.kicad()).toBe(a.kicad());
++    expect(b.document()).toBe(a.document());
++  });
++
++  it("another version: shown alone and said why, and neither ever gets the other's", async () => {
++    const a = await page(V1);
++    a.edit(3);
++    const b = await page(file([segment(1), segment(9)]));
++    expect([b.said, b.board.why()]).toEqual([["not-shared"], expect.stringMatching(/another version of the board/)]);
++    b.edit(8);
++    await later();
++    expect([a.kicad(), b.kicad(), b.document()]).toEqual(["1 2 3", "1 8 9", null]);
++  });
++
++  it("the title block is changed while the document is made: it is in it", async () => {
++    const o = { title: "before" }, a = await page(V1, o);
++    const made = a.board.need();
++    o.title = "after"; // KiCad says so to nobody: nothing hears it yet
++    await made;
++    expect(a.title()).toBe("after");
++  });
++  it("what hangs on the document can't be set up: another window isn't given it", async () => {
++    const o = { broken: true }, a = await page(V1, o);
++    a.edit(3);
++    await expect(a.board.need()).rejects.toThrow("no presence");
++    const { connectKicadDoc } = await import("./index");
++    const other = await connectKicadDoc({ provider: { kind: "broadcastchannel", settleMs: 5 }, room: `local:p:${PATH}` });
++    expect(other.doc.store.clients.size).toBe(0);
++    other.provider.destroy();
++    o.broken = false;
++    await a.board.need();
++    expect(a.document()).toBe("1 2 3");
++  });
++  it("Board Setup is opened on a board without its document: KiCad reports from then on, and no document is made for it", async () => {
++    const o = { setup: false, settings: "a" }, a = await page(V1, o);
++    await later(600);
++    expect(a.reports()).toBe(false);
++    o.setup = true;
++    await later(400);
++    expect([a.reports(), a.board.state(), a.said]).toEqual([true, "none", []]);
++    o.settings = "b"; o.setup = false;
++    await later(400);
++    expect(a.said).toEqual([]);
++    a.edit(3);
++    await a.board.need();
++    expect(a.document()).toBe("1 2 3");
++  });
++  it("a setting changed otherwise is said; one that another window changed isn't", async () => {
++    const o = { settings: "a" }, a = await page(V1, o);
++    a.board.settingsReloaded(); o.settings = "b";
++    await later(400);
++    expect(a.said).toEqual([]);
++    await later(2200);
++    o.settings = "c";
++    await later(400);
++    expect(a.said).toEqual(["save-board"]);
++  });
++
++  it("two different items by one number: the agent has a document and can work; another window gets none, and both are told", async () => {
++    const a = await page(V1, { twice: segment(1, 0.9) });
++    await a.board.need();
++    a.edit(3); a.edit(1, 0.4);
++    expect([a.document(), a.board.state()]).toEqual(["1 2 3", "ready"]);
++    expect(a.said).toEqual([`same-number ${U(1)}`]);
++    const b = await page(V1);
++    expect([b.said, b.board.why()]).toEqual([["not-shared"], expect.stringMatching(/two different items of it have the same number/)]);
++    a.edit(4);
++    await later();
++    expect([b.kicad(), b.document()]).toEqual(["1 2", null]);
++  });
++
++  it("a drawing and a track by one number: the agent is told why it can't work, the user once; once one of them is gone, it can", async () => {
++    const o = { twice: segment(1).replace("(segment", "(gr_line") as string | undefined };
++    const a = await page(V1, o);
++    for (let n = 0; n < 2; n++) await expect(a.board.need()).rejects.toThrow(/gr_line and segment.*wrong one.*Delete one of the two/);
++    expect(a.said).toEqual([expect.stringMatching(/^mixed-up \S+ gr_line segment$/)]);
++    a.edit(3);
++    o.twice = undefined;
++    await a.board.need();
++    expect(a.document()).toBe("1 2 3");
++  });
++
++  it("the browser refuses the lock for a while: the board has its document all the same", async () => {
++    let n = 0;
++    vi.stubGlobal("navigator", { locks: { request: (...x: Parameters<typeof locks.request>) => (n++ < 3 ? Promise.reject(new TypeError("The provided callback is no longer runnable.")) : locks.request(...x)) } });
++    const a = await page(V1);
++    await a.board.need();
++    expect([a.document(), a.said]).toEqual(["1 2", []]);
++  });
++
++  /** A read-only window: the document as WasmTool connects it, and the word that it looks. */
++  async function viewer(text: string) {
++    vi.resetModules();
++    const files = await import("./is1-room-files"), { connectKicadDoc } = await import("./index"), { lookAtBoard } = await import("./is1-late-start");
++    files.openRoomFiles([PATH]);
++    files.roomFileOpened(PATH, new TextEncoder().encode(text));
++    vi.stubGlobal("__is1EcadReadOnly", true);
++    const s = await connectKicadDoc({ provider: { kind: "broadcastchannel", settleMs: 5 }, room: `local:p:${PATH}` });
++    vi.stubGlobal("__is1EcadReadOnly", false);
++    lookAtBoard({ scopeId: "local", projectId: "p", targetPath: PATH });
++    return () => (s.doc.store.clients.size ? yToDoc(s.doc).layout.flatMap((x) => ("item" in x ? [Number(x.item.slice(-12))] : [])).sort((a, b) => a - b).join(" ") : null);
++  }
++  it.each(["before", "after"])("a read-only window opened %s the one that edits: it has the unsaved work, without anything else asking for it", async (when) => {
++    const early = when === "before" ? await viewer(V1) : null;
++    const a = await page(V1);
++    a.edit(3);
++    const shows = early ?? (await viewer(V1));
++    await later(80);
++    expect(shows()).toBe("1 2 3");
++    a.edit(4);
++    await later();
++    expect(shows()).toBe("1 2 3 4");
++  });
++  it("the window that edits is closed with something unsaved, and a read-only one still has it: the next one that opens the board gets it, once, and they go on together", async () => {
++    const a = await page(V1), shows = await viewer(V1);
++    a.edit(3);
++    await later(80);
++    expect(shows()).toBe("1 2 3");
++    a.close();
++    await later();
++    const c = await page(V1);
++    expect([c.kicad(), c.document(), c.board.state(), c.said]).toEqual(["1 2 3", "1 2 3", "ready", []]);
++    c.edit(4);
++    await later();
++    expect(shows()).toBe("1 2 3 4");
++    const d = await page(V1); // asks c, which has the seat
++    expect([d.kicad(), d.said]).toEqual(["1 2 3 4", []]);
++    // Of another version: nothing of it.
++    c.close(); d.close();
++    await later();
++    const e = await page(file([segment(1)]));
++    expect([e.kicad(), e.board.state()]).toEqual(["1", "none"]);
++  });
++  /** The window that made the document is closed with something unsaved; the read-only one that has it is asleep. */
++  async function asleep() {
++    const a = await page(V1), before = new Set(open), shows = await viewer(V1), its = [...open].filter((c) => !before.has(c));
++    a.edit(3);
++    await later(80);
++    a.close();
++    for (const c of its) Fake.asleep.set(c, []);
++    return shows;
++  }
++  it("it is asleep and never answers: the board opens without, and doesn't wait for it", async () => {
++    await asleep();
++    const t0 = performance.now(), c = await page(V1);
++    expect(performance.now() - t0).toBeLessThan(1500);
++    c.edit(4);
++    await c.board.need();
++    expect([c.kicad(), c.document(), c.said]).toEqual(["1 2 4", "1 2 4", []]);
++  });
++  it("it answers late, and nothing was changed here: taken over, and they go on together", async () => {
++    const shows = await asleep(), c = await page(V1);
++    expect([c.kicad(), c.board.state()]).toEqual(["1 2", "none"]);
++    Fake.wake();
++    await later(80);
++    expect([c.kicad(), c.document(), c.board.state(), c.said]).toEqual(["1 2 3", "1 2 3", "ready", []]);
++    c.edit(4);
++    await later(80);
++    expect(shows()).toBe("1 2 3 4");
++  });
++  it.each([["changed", { edited: true }], ["changed and saved", {}]])("it answers late, and the board was %s here: nothing is mixed, and it is said", async (_, o) => {
++    const shows = await asleep(), c = await page(V1, o);
++    c.edit(4);
++    if (!("edited" in o)) await c.save(file([segment(1), segment(2), segment(4)]));
++    Fake.wake();
++    await later(80);
++    expect([c.kicad(), c.said, shows()]).toEqual(["1 2 4", ["apart"], "1 2 3"]);
++    await c.board.need();
++    await later(80);
++    expect([c.document(), c.kicad(), shows()]).toEqual(["1 2 4", "1 2 4", "1 2 3"]);
++  });
++  it("it answers late while KiCad is busy, and this board's own document was asked for at the same moment: one document, with the other window's changes", async () => {
++    const shows = await asleep(), o = { hangs: false }, c = await page(V1, o);
++    o.hangs = true;
++    const asked = c.board.need();
++    Fake.wake();
++    await later(250);
++    o.hangs = false;
++    const handle = await asked;
++    await later(150);
++    expect([c.kicad(), c.document(), c.board.state(), c.said]).toEqual(["1 2 3", "1 2 3", "ready", []]);
++    expect(await c.board.need()).toBe(handle);
++    c.edit(4);
++    await later(80);
++    expect([c.document(), shows()]).toEqual(["1 2 3 4", "1 2 3 4"]);
++  });
++  it.each(["at once", "late"])("it answers %s, and its document can't be taken over: said, and the board goes on", async (when) => {
++    await asleep();
++    if (when === "at once") Fake.wake();
++    const o = { broken: true }, c = await page(V1, o);
++    if (when === "late") { Fake.wake(); await later(80); }
++    expect(c.said).toEqual(["apart"]);
++    o.broken = false;
++    c.edit(5);
++    await c.board.need();
++    expect(c.document()).toBe(c.kicad());
++  });
++  it("it answers late, and there is a document here already: nothing is mixed, and it is said", async () => {
++    const heard: string[] = [];
++    vi.stubGlobal("dispatchEvent", (e: Event) => heard.push(e.type));
++    const shows = await asleep(), c = await page(V1);
++    await c.board.need();
++    c.edit(4);
++    expect(heard).toEqual([]);
++    Fake.wake();
++    await later(80);
++    expect([c.kicad(), c.document(), shows(), heard.includes("is1-room-apart")]).toEqual(["1 2 4", "1 2 4", "1 2 3", true]);
++  });
++  it("two read-only windows have different states of it: the next one gets one of them, whole", async () => {
++    const a = await page(V1), one = await viewer(V1);
++    a.edit(3);
++    await later(80);
++    a.close();
++    for (const c of open) Fake.asleep.set(c, []); // the first one is asleep for a while
++    const b = await page(V1), two = await viewer(V1);
++    b.edit(5);
++    await later(80);
++    b.close();
++    await later();
++    expect([one(), two()]).toEqual(["1 2 3", "1 2 5"]);
++    Fake.wake();
++    await later(80);
++    const c = await page(V1);
++    expect(["1 2 3", "1 2 5"]).toContain(c.kicad());
++    expect(c.document()).toBe(c.kicad());
++    c.edit(7);
++    await later();
++    expect([one(), two()].sort()).toEqual(c.kicad() === "1 2 3 7" ? ["1 2 3 7", "1 2 5"] : ["1 2 3", "1 2 5 7"]);
++  });
++  it("a read-only window of another version gets nothing, and no document is made for it", async () => {
++    const a = await page(V1), shows = await viewer(file([segment(9)]));
++    a.edit(3);
++    await later(80);
++    expect([shows(), a.board.state()]).toEqual([null, "none"]);
++  });
++
++  it("a read-only window of a board with two items by one number gets no document: it would show one of them only", async () => {
++    const a = await page(V1, { twice: segment(1, 0.9) }), shows = await viewer(V1);
++    await a.board.need();
++    a.edit(3);
++    await later(80);
++    expect([shows(), a.document()]).toEqual([null, "1 2 3"]);
++  });
++
++  it.each([["answers", false, null], ["is asleep while the board opens and gets its document", true, null], ["is asleep, and has something unsaved", true, [1, 2, 9]], ["is asleep, and has deleted something unsaved", true, [1]]])("an editor from before this has a document of its own of this version, and %s: shared, or each keeps its own; said only when there is something in it that isn't here", async (_, sleeps, unsaved: number[] | null) => {
++    const before = new Set(open);
++    const heard: string[] = [];
++    vi.stubGlobal("dispatchEvent", (e: Event) => heard.push(e.type));
++    const { doc } = await (async () => {
++      vi.resetModules();
++      const files = await import("./is1-room-files"), { connectKicadDoc } = await import("./index"), { docToY } = await import("@pcbjam/shared");
++      files.openRoomFiles([PATH]);
++      files.roomFileOpened(PATH, new TextEncoder().encode(V1));
++      const s = await connectKicadDoc({ provider: { kind: "broadcastchannel", settleMs: 5 }, room: `local:p:${PATH}` });
++      docToY(fileToDoc(unsaved ? file(unsaved.map((n) => segment(n))) : V1), s.doc);
++      return s;
++    })();
++    if (sleeps) for (const c of [...open].filter((x) => !before.has(x))) Fake.asleep.set(c, []);
++    const a = await page(V1);
++    expect(heard).toEqual([]);
++    await a.board.need();
++    Fake.wake();
++    await later();
++    a.edit(3);
++    await later();
++    expect(heard.includes("is1-room-apart")).toBe(!!unsaved);
++    expect(a.document()).toBe("1 2 3");
++    expect(yToDoc(doc).layout.filter((x) => "item" in x).length).toBe(unsaved ? unsaved.length : sleeps ? 2 : 3);
++  });
++
++  it("saved in one of two: a window that opens what was saved works with both, whoever has the seat by then", async () => {
++    const V2 = file([segment(1), segment(2), segment(3)]);
++    const a = await page(V1);
++    const b = await page(V1);
++    a.edit(3);
++    await a.save(V2);
++    await later();
++    a.board.stop(); // the seat is b's, which saved nothing itself
++    await later();
++    const c = await page(V2);
++    c.edit(4);
++    await later();
++    for (const w of [b, c]) expect([w.kicad(), w.document(), w.said]).toEqual(["1 2 3 4", "1 2 3 4", []]);
++  });
++
++  it("the draft was thrown away: who opens the version from before gets nothing of it", async () => {
++    const a = await page(V1), b = await page(V1);
++    a.edit(3);
++    await a.save(file([segment(1), segment(2), segment(3)]));
++    await later();
++    const c = await page(V1);
++    expect([c.kicad(), c.document()]).toEqual(["1 2", null]);
++    b.edit(4);
++    await later();
++    expect(c.kicad()).toBe("1 2");
++  });
++
++  it("two documents of the same version alive at once (one window went on alone): a third gets one of them, whole and once", async () => {
++    const a = await page(V1);
++    const b = await page(V1); // has a's, and keeps it
++    a.edit(3);
++    await later();
++    // c couldn't get it, and goes on alone, first in the line for the seat.
++    const real = Fake.prototype.postMessage;
++    Fake.prototype.postMessage = function (m) { if ((m as { t: string }).t === "made") return real.call(this, { ...(m as object), t: "nodoc", why: "it hangs" }); real.call(this, m); };
++    const c = await page(V1);
++    Fake.prototype.postMessage = real;
++    expect([c.said, c.board.why()]).toEqual([["not-shared"], expect.stringMatching(/hangs/)]);
++    c.edit(7);
++    a.board.stop();
++    await later();
++    b.board.stop(); // whoever is next
++    await later();
++    await c.board.need();
++    b.edit(8);
++    const d = await page(V1);
++    const [one, others] = d.kicad() === "1 2 7" ? [c, b] : [b, c];
++    const had = others.kicad();
++    expect([["1 2 7", "1 2 3 8"].includes(d.kicad()), d.document()]).toEqual([true, d.kicad()]);
++    d.edit(9);
++    await later();
++    expect([one.kicad(), one.document()]).toEqual([d.kicad(), d.kicad()]);
++    expect([others.kicad(), others.document()]).toEqual([had, had]);
++  });
++});
+diff --git a/web/standalone/src/wasm/collab/is1-room-windows.test.ts b/web/standalone/src/wasm/collab/is1-room-windows.test.ts
+index c0a39d7..5a40c17 100644
+--- a/web/standalone/src/wasm/collab/is1-room-windows.test.ts
++++ b/web/standalone/src/wasm/collab/is1-room-windows.test.ts
+@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+ import * as Y from "yjs";
+ import { docToFile, docToY, fileToDoc, sidecarCodecFor, yToDoc } from "@pcbjam/shared";
+ import { connectBroadcastChannel } from "./broadcast-transport";
+-import { channelOf, connectRoomWindows, type RoomWindows } from "./is1-room-windows";
++import { channelOf, connectRoomWindows, differs, type RoomWindows } from "./is1-room-windows";
+ import { notingSaves, openRoomFiles, roomFile, roomFileOpened, type Contents, type RoomFile } from "./is1-room-files";
+ 
+ /**
+@@ -117,6 +117,15 @@ describe("windows on the same contents", () => {
+ });
+ 
+ describe("a window that only looks (it never fills its document)", () => {
++  it("opened before the one that edits, whose document was made before it was shared: it follows all the same", async () => {
++    const view = await new Win("v1").open();
++    const a = new Win("v1");
++    put(a.doc, "file");
++    await a.open();
++    put(a.doc, "a1");
++    await later();
++    expect(has(view.doc)).toBe("a1 file");
++  });
+   it("was too busy to answer when the one that edits asked, which then went on alone: it follows from the next thing it hears", async () => {
+     const view = await new Win("v1").open();
+     const itsChannel = [...open][0]!;
+@@ -242,6 +251,27 @@ describe("one window at a time fills an empty document", () => {
+   });
+ });
+ 
++describe("whether another document says anything else", () => {
++  const make = (fill: (d: Y.Doc) => void) => { const d = new Y.Doc(); d.getMap("m"); d.getArray("l"); d.getText("t"); d.transact(() => fill(d)); return d; };
++  const base = (d: Y.Doc, order: string[] = ["a", "b"]) => { for (const k of order) { const m = new Y.Map(); for (const x of k === "a" ? ["p", "q"] : ["q", "p"]) m.set(x, 1); d.getMap("m").set(k, m); d.getArray("l").push([{ item: k }]); } d.getText("t").insert(0, "rules"); d.getMap("kdoc_meta").set("nonce", Math.random()); };
++  const more = (here: (d: Y.Doc) => void, there: (d: Y.Doc) => void) => differs(make(here), Y.encodeStateAsUpdate(make(there)));
++  it("the same in another order, made by somebody else: no", () => {
++    expect(more((d) => base(d), (d) => base(d, ["b", "a"]))).toBe(false);
++  });
++  it("one more, another value, one less there or here, other rules, something unknown, or only a part of it: yes", () => {
++    expect(more((d) => base(d), (d) => { base(d); d.getMap("m").set("c", 1); })).toBe(true);
++    expect(more((d) => base(d), (d) => { base(d); (d.getMap("m").get("a") as Y.Map<number>).set("p", 2); })).toBe(true);
++    expect(more((d) => { base(d); d.getMap("m").delete("b"); }, (d) => base(d))).toBe(true);
++    expect(more((d) => base(d), (d) => { base(d); d.getMap("m").delete("b"); d.getArray("l").delete(1); })).toBe(true); // deleted there, and not saved
++    expect(more((d) => base(d), (d) => { base(d); d.getArray("l").delete(1); })).toBe(true);
++    expect(more((d) => base(d), (d) => { base(d); d.getText("t").insert(5, "!"); })).toBe(true);
++    expect(more((d) => base(d), (d) => { base(d); d.getMap("new").set("x", 1); })).toBe(true);
++    const there = make((d) => base(d)), sv = Y.encodeStateVector(there);
++    there.getMap("m").set("c", 1);
++    expect(differs(make((d) => base(d)), Y.encodeStateAsUpdate(there, sv))).toBe(true);
++  });
++});
++
+ describe("windows on different contents never share", () => {
+   it.each([["the older one first", "v1", "v2"], ["the newer one first", "v2", "v1"]])("%s; nor do their later changes and saves", async (_, first, second) => {
+     const a = await new Win(first).open();
+diff --git a/web/standalone/src/wasm/collab/kicad-binding.test.ts b/web/standalone/src/wasm/collab/kicad-binding.test.ts
+index 5bce092..e227a6f 100644
+--- a/web/standalone/src/wasm/collab/kicad-binding.test.ts
++++ b/web/standalone/src/wasm/collab/kicad-binding.test.ts
+@@ -1,4 +1,4 @@
+-import { describe, expect, it } from "vitest";
++import { describe, expect, it, vi } from "vitest";
+ import * as Y from "yjs";
+ import {
+   docToFile,
+@@ -725,6 +725,49 @@ describe("bindKicadCollab — read-only viewer (read-only-viewer)", () => {
+     expect(ydocHasState(b)).toBe(false);
+   });
+ 
++  it.each([true, false])("a document that comes after the viewer opened: only what differs from its file goes to its editor (file read: %s)", (file) => {
++    const { a, b } = pair();
++    const writer = new FakeEditor(), viewer = new FakeEditor();
++    const OTHER = FP.replaceAll("fp-1", "fp-2").replaceAll("pad-1", "pad-2");
++    for (const e of [writer, viewer]) { seedEditor(e, FP); seedEditor(e, OTHER); }
++    bindKicadCollab(b, viewer, { readOnly: true }).seed(file ? { root: "kicad_pcb", layout: [], items: {} } : undefined);
++    writer.localUpsert(`(pad "2" smd (at 7 7) (uuid "pad-2"))`, "fp-2"); // not saved, before there is a document
++    const before = viewer.applied.length;
++    bindKicadCollab(a, writer).seed();
++    const sent = viewer.applied.slice(before).map((x) => JSON.stringify(x)).join();
++    expect(viewer.store["pad-2"]!.body).toEqual(writer.store["pad-2"]!.body);
++    expect(sent).toContain("fp-2");
++    expect(sent).not.toContain("fp-1");
++    writer.localUpsert(`(pad "1" smd (at 5 5) (uuid "pad-1"))`, "fp-1");
++    expect(viewer.store["pad-1"]!.body).toEqual(writer.store["pad-1"]!.body);
++  });
++
++  it("the document comes later, and KiCad's board can't be read then: said once, nothing goes onto the old board, and the next change takes all", () => {
++    const { a, b } = pair();
++    const writer = new FakeEditor(), viewer = new FakeEditor(), said: string[] = [];
++    vi.stubGlobal("dispatchEvent", (e: CustomEvent<{ why: string }>) => said.push(e.detail.why));
++    for (const e of [writer, viewer]) seedEditor(e, FP);
++    bindKicadCollab(b, viewer, { readOnly: true }).seed();
++    const whole = viewer.snapshotItems.bind(viewer);
++    let broken: (() => string) | null = () => "no JSON";
++    viewer.snapshotItems = () => (broken ? broken() : whole());
++    const move = (at: number) => writer.localUpsert(`(pad "1" smd (at ${at} 0) (uuid "pad-1"))`, "fp-1");
++    move(3); // before there is a document
++    const bound = bindKicadCollab(a, writer);
++    bound.seed();
++    broken = () => { throw new Error("memory"); };
++    move(4);
++    expect([viewer.applied, said]).toEqual([[], ["old-state"]]);
++    broken = null;
++    move(5);
++    expect(viewer.store["pad-1"]!.body).toEqual(writer.store["pad-1"]!.body);
++    const n = viewer.applied.length;
++    move(6);
++    expect([viewer.applied.length, said.length]).toEqual([n + 1, 1]);
++    expect(viewer.store["pad-1"]!.body).toEqual(writer.store["pad-1"]!.body);
++    vi.unstubAllGlobals();
++  });
++
+   it("local edits never reach the doc (inert DOWN hook)", () => {
+     const { a, b } = pair();
+     const writer = new FakeEditor();
+diff --git a/web/standalone/src/wasm/collab/kicad-binding.ts b/web/standalone/src/wasm/collab/kicad-binding.ts
+index 3942de8..325edbe 100644
+--- a/web/standalone/src/wasm/collab/kicad-binding.ts
++++ b/web/standalone/src/wasm/collab/kicad-binding.ts
+@@ -102,6 +102,10 @@ export interface KicadBinding {
+    * last saw it (the sheet pool's parked-dirty tracking).
+    */
+   seed(seedDoc?: KicadDoc, opts?: SeedOptions): void;
++  /** Instead of `seed`: the document was made from this editor's own snapshot, whose items `view` holds (iS1). */
++  begin(view: Record<string, KicadItem>): void;
++  /** What KiCad reports, as its hook hands it over (iS1: what waited while the document was made). */
++  report(json: string): void;
+   destroy(): void;
+   /**
+    * What the native editor last agreed the items and library definitions were
+@@ -224,6 +228,9 @@ export function bindKicadCollab(
+   // to trap eeschema's paste path in the real app). seed()'s adopt branch covers
+   // everything those early events contained.
+   let seeded = false;
++  // iS1: a read-only editor on a room without a document yet.
++  let unfilled = false;
++  let saidOld = false;
+   // Flipped by destroy(): the DOWN hook (window.kicadCollab.onItems) can't be
+   // unregistered from the C++ side, so a stale emit after destroy — e.g. in the
+   // sheet-switch gap, when C++ has already rebaselined to the NEW sheet — must
+@@ -328,7 +335,7 @@ export function bindKicadCollab(
+     cwarn("wire entry skipped (un-resolvable):", err, w.sexpr.slice(0, 200));
+ 
+   // DOWN: local editor change → Y.Doc
+-  bridge.onItems((json: string) => {
++  const report = (json: string): void => {
+     if (readOnly) {
+       // viewer: local state never reaches the doc. That there IS local state means a control
+       // got past the lock (fork on edit, the safety net). A closed binding says so too: while
+@@ -415,7 +422,8 @@ export function bindKicadCollab(
+     } catch (err) {
+       cwarn("⬇ onItems from wasm: batch failed to apply", err);
+     }
+-  });
++  };
++  bridge.onItems(report);
+ 
+   /** Hand a Y → editor payload to the bridge and keep the native view honest. */
+   const sendToEditor = (wire: ItemsWireDelta, view: Record<string, KicadItem>, why: string): void => {
+@@ -452,6 +460,25 @@ export function bindKicadCollab(
+   const observer = (events: Y.YEvent<Y.Map<unknown>>[], txn: Y.Transaction) => {
+     if (txn.origin === ORIGIN) return; // our own echo — ignore
+     if (!seeded) return; // pre-seed state sync — seed()'s adopt covers it
++    if (unfilled) {
++      // iS1: a viewer opened before the document was there gets all of it now. Its editor shows the file already: compared as at the
++      // opening, and only the difference applied. Item by item KiCad took minutes for a board of 90,000 tracks, and the page stood still.
++      // A RULE that hangs on this: a document is shared whole or not at all (is1-late-start.ts). What it doesn't have yet, this removes.
++      if (!ydocHasState(doc)) return;
++      try {
++        seed();
++      } catch (err) {
++        cwarn("viewer: the document couldn't be taken over", err);
++        nativeView = undefined;
++      }
++      if (nativeView) unfilled = false;
++      else if (!saidOld) {
++        // KiCad's board can't be read: tried again at the next change, and never changes on an old board without a word.
++        saidOld = true;
++        globalThis.dispatchEvent?.(new CustomEvent("is1-ecad:notice", { detail: { why: "old-state" } }));
++      }
++      return;
++    }
+     const delta = deltaFromYEvents(items, events);
+     if (isEmptyKicadDelta(delta)) return;
+     const view = itemsView();
+@@ -716,6 +743,7 @@ export function bindKicadCollab(
+         // opened; when a writer later seeds this room, the (now-open) UP
+         // observer streams their state in.
+         clog("seed: read-only viewer on an empty room - not seeding");
++        unfilled = true;
+         return;
+       }
+       // First tab, file-seeded: write the FULL doc (meta + layout + items) so
+@@ -778,6 +806,7 @@ export function bindKicadCollab(
+     if (!hasState) {
+       if (readOnly) {
+         clog("seed: read-only viewer on an empty room - not snapshot-seeding");
++        unfilled = true;
+         return;
+       }
+       // First tab, no file source: seed the shared doc from the editor model.
+@@ -859,6 +888,12 @@ export function bindKicadCollab(
+ 
+   return {
+     seed,
++    begin: (view) => {
++      nativeView = view;
++      nativeLibDefs = new Map();
++      seeded = true;
++    },
++    report,
+     nativeBaseline: () =>
+       nativeView
+         ? { view: { ...nativeView }, ...(nativeLibDefs ? { libDefs: new Map(nativeLibDefs) } : {}) }

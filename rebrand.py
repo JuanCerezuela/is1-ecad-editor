@@ -114,6 +114,10 @@ if need(f'{SA}/src/main.tsx'):
     # Two windows on different versions of a file never share its document (patches/pcbjam/0015 uses these two).
     write(f'{SA}/src/wasm/collab/is1-room-files.ts', ours('room-files.ts'), 'which contents of a file this window works on (new)')
     write(f'{SA}/src/wasm/collab/is1-room-windows.ts', ours('room-windows.ts'), 'only windows on the same contents share a document (new)')
+    # A board opens and is edited before its shared document is made (patches/pcbjam/0016 has the calls).
+    write(f'{SA}/src/wasm/collab/is1-late-document.ts', ours('late-document.ts'), 'when a board gets its shared document, and which window makes it (new)')
+    write(f'{SA}/src/wasm/collab/is1-late-board.ts', ours('late-board.ts'), "the document from KiCad's own state, in slices (new)")
+    write(f'{SA}/src/wasm/collab/is1-late-start.ts', ours('late-start.ts'), 'a board opened without its document, or with that of another window (new)')
     # The library editors' files (.kicad_sym, .kicad_mod, lib tables, .kicad_dru) go through the save hook too.
     write(f'{SA}/src/lib/is1-project-file-sync.ts', ours('project-file-sync.ts'), 'library and table files saved like documents (new)')
 # The company ECAD library (iS1 PDM's vault, /api/v1/ecad/api/company-libs) in the global library

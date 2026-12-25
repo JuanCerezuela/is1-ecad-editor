@@ -4,7 +4,11 @@
 //
 // To the parent (targetOrigin = location.origin), all with source: "is1-ecad":
 //   { type: "ready", app }                         the editor can be used (load trace ui:ready)
+//   { type: "document", state, error? }            the board's shared document, which comes after "ready" (is1-late-document.ts):
+//                                                  "none" (a big board: when something needs it), "building", "ready", "failed"
 //   { type: "dirty", dirty, app, file? }           the open document's modified state changed
+//   { type: "settings", why, file, project }       what became of the project's settings, where the user must know (SETTINGS below)
+//   { type: "notice", why, uuid?, one?, other? }   what else the user must know (NOTICES below)
 //   { type: "revision", revision, at }              the open design changed, by whoever and however (undo too), last at
 //                                                  that time; at most 4 a second, the number only grows
 //   { type: "check", run, state, started, phase?, phase_index?, phase_count?, percent?, cancelling? }
@@ -34,6 +38,7 @@
 //   save-failed and dirty carry blocked: [paths]   files the editor will not save again this session
 //                                                  (a newer version on the server): offer "download"
 // From the parent (event.origin === location.origin, event.source === window.parent):
+//   { target: "is1-ecad", type: "show-sheet", file }   goes to that sheet of the open schematic; answered with { type: "sheet", file, ok }
 //   { target: "is1-ecad", type: "save" }           what Ctrl+S does (KiCad's common.Control.save)
 //   { type: "query" } (target optional)            answered with a "dirty" message
 //   { target: "is1-ecad", type: "download" }       the blocked files as the editor holds them now
@@ -170,6 +175,53 @@ export function hostCheck(event: object): void {
 /** The design's shared document (the editor's Y.Doc; a read-only view has none of its own). */
 type SharedDoc = { on?(event: "update", fn: () => void): void };
 const sharedDoc = () => (window as unknown as { __pcbjamCollabDoc?: SharedDoc | null }).__pcbjamCollabDoc ?? null;
+/** A board's document that comes after the board (is1-late-start.ts); null: the document comes with the opening. */
+interface Later { state(): "none" | "building" | "ready" | "failed"; why(): string | null; onDemand: boolean; need(): Promise<unknown> }
+let later: Later | null = null;
+let preparing: { remove(): void } | null = null;
+/** Told by WasmTool when the board is open, and whenever its document's state changes. */
+export function hostDocument(now: Later | null): void {
+  later = now;
+  const state = now?.state() ?? null;
+  // Said over a big board only: a small one's is there in a moment.
+  if (state === "building" && now!.onDemand) preparing ??= hostNotice("preparing", {}, 10 * 60_000);
+  else {
+    preparing?.remove();
+    preparing = null;
+  }
+  if (now) post({ type: "document", state, ...(now.why() ? { error: now.why() } : {}) });
+}
+/** KiCad changed the board while there is no document to say so. */
+export function hostBoardTouched(): void {
+  docChanges++;
+  tellRevision();
+}
+/** The document is there, or can't be; `ms`: how long to wait at most. Has it made when nothing did yet. */
+export async function documentNeeded(ms: number): Promise<void> {
+  if (!later || later.state() === "ready") return;
+  const late = later;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<never>((_, no) => {
+    timer = setTimeout(() => no(new Error("The board is still being prepared for the agent (it is a large one); try again in a minute")), ms);
+  });
+  try {
+    await Promise.race([
+      late.need().catch((e: unknown) => {
+        throw new Error(`The board couldn't be prepared for the agent: ${e instanceof Error ? e.message : String(e)}. Drawing and saving go on${(e as { lasting?: boolean } | null)?.lasting ? "" : "; reopening the board may help"}`);
+      }),
+      slow,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/** Another window has a document of its own of the same file (is1-room-windows.ts `APART`): said once in a while, not for each file. */
+let apartSaid = -Infinity;
+globalThis.addEventListener?.("is1-room-apart", () => {
+  if (Date.now() - apartSaid < 60_000) return;
+  apartSaid = Date.now();
+  hostNotice("apart");
+});
 let docSeen: SharedDoc | null = null;
 let docChanges = 0;
 let settingsSeen: string | null = null;
@@ -229,6 +281,8 @@ const DOC_DUE_MS = 15_000;
 let readyAt = 0;
 function docDue(): boolean {
   if (sharedDoc() || (window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true) return false;
+  // A big board has none until something asks; one that failed doesn't come.
+  if (later && (later.state() === "failed" || (later.onDemand && later.state() === "none"))) return false;
   return !!currentRoute().file && Date.now() - readyAt < DOC_DUE_MS;
 }
 
@@ -263,14 +317,19 @@ function readTitle(): void {
   const was = titleDirty;
   titleDirty = /^\s*\*/.test(document.title);
   if (titleDirty && !was) ledger.mark(ownFiles());
+  // Without a document nothing else says that the board changed: what was checked before counts no more.
+  if (titleDirty && !was && later && !sharedDoc()) {
+    docChanges++;
+    tellRevision();
+  }
   // The mark is gone: by a save, whose file is on its way by now, or it was never sent.
   if (was && !titleDirty) for (const f of ownFiles()) if (ledger.written(f) && !uploading.has(f)) owe(f);
   update();
 }
 
 /** A short notice over the editor (left out of problem-report screenshots), for what the user must know. */
-export function showNotice(text: string, kind: "error" | "info" = "info", ms = 12_000): void {
-  if (typeof document === "undefined" || !document.body) return;
+export function showNotice(text: string, kind: "error" | "info" = "info", ms = 12_000): { remove(): void } {
+  if (typeof document === "undefined" || !document.body) return { remove: () => undefined };
   let box = document.getElementById("is1-notices");
   if (!box) {
     box = document.createElement("div");
@@ -287,6 +346,7 @@ export function showNotice(text: string, kind: "error" | "info" = "info", ms = 1
   n.onclick = () => n.remove();
   box.appendChild(n);
   setTimeout(() => n.remove(), ms);
+  return n;
 }
 
 /** The save sink starts uploading a file KiCad saved. */
@@ -370,6 +430,9 @@ export function hostNotSaved(path: string, reason: string, code: string): void {
   refused(path, { kind: "error", message: reason, code });
 }
 
+/** What the editor itself shows of such a save: nothing where the page says it (`save-failed`), else the same plain words. */
+export const saveFailureWords = (path: string, outcome: SaveOutcomeLike): string => (embedded() ? "" : notSavedMessage(path, outcome));
+
 function refused(path: string, outcome: SaveOutcomeLike | unknown): void {
   const o: SaveOutcomeLike =
     outcome && typeof outcome === "object" && typeof (outcome as SaveOutcomeLike).kind === "string"
@@ -389,12 +452,66 @@ function refused(path: string, outcome: SaveOutcomeLike | unknown): void {
   } else showNotice(message, "error", 30_000);
 }
 
+/**
+ * What became of the project's settings (settings-save.ts), where the user must know: the page says it in their language, an editor on its
+ * own in English. `project`: the project's own settings file.
+ */
+const SETTINGS = {
+  "same-setting": (f: string) => `The same setting was changed in another window or on another computer. ${f} now has the value saved here.`,
+  "first-kept": (f: string) => `${f} was saved in another window or on another computer first. Its values stay where this project had none before: look at your settings, and change them again if they differ.`,
+  "put-back": (f: string) => `A setting changed in another window has its earlier value again, saved from here (${f}). Change it once more if you want the other one.`,
+  "own-project": (f: string, p: string) => `Settings not saved: KiCad keeps them in a project file named like the opened file (${f}), and this project's is ${p}. Open the schematic or board of that name to change the project's settings.`,
+};
+export function hostSettings(why: keyof typeof SETTINGS, path: string, project = ""): void {
+  const name = (p: string) => p.split("/").pop() ?? p;
+  if (embedded()) post({ type: "settings", why, file: name(path), project: name(project) });
+  else showNotice(SETTINGS[why](name(path), name(project)), why === "own-project" ? "error" : "info", 30_000);
+}
+
+/** What else the user must know: the page says it in their language, an editor on its own in English. */
+const NOTICES = {
+  preparing: () => "Preparing the board for the agent and other windows. You can go on working.",
+  apart: () => "Another window has this file open, with changes that aren't shown here and may not be saved. If you have changed nothing here, reload this page to get them. Otherwise look at that window before you close it.",
+  "old-state": () => "This window shows an old state of the design. Reload the page to see the current one.",
+  "save-board": () => "You changed a setting of the project. Save the board now (Ctrl+S): until then, a change made in the schematic's window can replace it.",
+  "same-number": (p: NoticeOf) => `Two different items of this board have the same number (${p.uuid}). The agent sees only the last of them, and other windows don't get your changes before you save.`,
+  "mixed-up": (p: NoticeOf) => `The agent can't work on this board: two different items have the same number (${p.uuid}: ${p.one} and ${p.other}), so a change could hit the wrong one. Delete one of the two and draw it again. You can go on drawing and saving.`,
+  "not-shared": () => "The board is open in another window too, and the two can't show each other's changes. Close one of them.",
+};
+export type NoticeWhy = keyof typeof NOTICES;
+export interface NoticeOf { uuid?: string; one?: string; other?: string }
+export function hostNotice(why: NoticeWhy, of: NoticeOf = {}, ms = 30_000): { remove(): void } {
+  if (!embedded()) return showNotice(NOTICES[why](of), why === "old-state" ? "error" : "info", ms);
+  post({ type: "notice", why, ...of });
+  return { remove: () => undefined };
+}
+
+/** Shows a sheet of the open schematic. False: it has none in that file. */
+function showSheet(path: string): boolean {
+  const mod = (window as unknown as { Module?: { kicadSheetsGetTree?(): unknown; kicadSheetsEnter?(path: string): unknown } }).Module;
+  try {
+    const raw = mod?.kicadSheetsGetTree?.();
+    const tree = (typeof raw === "string" ? JSON.parse(raw) : raw) as { sheets?: { path?: unknown; file?: unknown }[] } | null | undefined;
+    const sheet = tree?.sheets?.find((s) => typeof s.path === "string" && s.file === locateFile?.(path));
+    if (!sheet) return false;
+    mod!.kicadSheetsEnter?.(sheet.path as string);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Told when the page wants everything saved (settings-save.ts). */
+const beforeSave = new Set<() => void>();
+export const onHostSave = (fn: () => void): void => void beforeSave.add(fn);
+
 /** The wasm instance died: the host should offer a reload, not a save. */
 export function hostError(message: string): void {
   post({ type: "error", message: message.slice(0, 500) });
 }
 
 function save(): void {
+  for (const fn of beforeSave) fn();
   const mod = (window as unknown as { Module?: { kicadTestRunAction?: (name: string) => boolean } }).Module;
   let ok = false;
   try {
@@ -641,8 +758,9 @@ export function initHostBridge(): void {
     // The library editors' files (libraries, lib tables, rules) saved like documents.
     startProjectFileSync();
     window.addEventListener("is1-ecad:notice", (e) => {
-      const d = (e as CustomEvent<{ text?: unknown; kind?: unknown }>).detail;
-      if (d && typeof d.text === "string") showNotice(d.text, d.kind === "error" ? "error" : "info");
+      const d = (e as CustomEvent<{ text?: unknown; kind?: unknown; why?: unknown }>).detail;
+      if (d && typeof d.why === "string" && Object.hasOwn(NOTICES, d.why)) hostNotice(d.why as NoticeWhy);
+      else if (d && typeof d.text === "string") showNotice(d.text, d.kind === "error" ? "error" : "info");
     });
   }
   if (started || !embedded()) return;
@@ -650,7 +768,7 @@ export function initHostBridge(): void {
 
   window.addEventListener("message", (event: MessageEvent) => {
     if (event.origin !== location.origin || event.source !== window.parent) return;
-    const data = event.data as { target?: unknown; type?: unknown; id?: unknown; tool?: unknown; args?: unknown; d?: unknown; n?: unknown } | null;
+    const data = event.data as { target?: unknown; type?: unknown; id?: unknown; tool?: unknown; args?: unknown; d?: unknown; n?: unknown; file?: unknown } | null;
     // "query" may come without a target; everything else must name the editor.
     if (!data || typeof data !== "object" || (data.target !== undefined && data.target !== SOURCE)) return;
     if (data.type === "query") {
@@ -661,6 +779,7 @@ export function initHostBridge(): void {
     if (data.target !== SOURCE) return;
     if (data.type === "spacemouse" || data.type === "spacemouse-button") spaceMouse(data);
     else if (data.type === "save") save();
+    else if (data.type === "show-sheet" && typeof data.file === "string") post({ type: "sheet", file: data.file, ok: showSheet(data.file) });
     else if (data.type === "download") void download();
     else if (data.type === "settle") settle.watch("ask", typeof data.id === "string" || typeof data.id === "number" ? data.id : undefined);
     else if (data.type === "tools") {

@@ -69,6 +69,11 @@ test("a track deleted between the export and the import of routes: refused, unle
   assert.match(routesRefused(exported, print(doc), false)!, /changed since export_dsn/);
   assert.equal(routesRefused(exported, print(doc), true), null);
   assert.equal(routesRefused(undefined, print(doc), false), null);
+  // No document, then or now: nobody can tell, so it isn't done unasked.
+  for (const given of [exported, undefined]) {
+    assert.match(routesRefused(given, null, false)!, /can't be told/);
+    assert.equal(routesRefused(given, null, true), null);
+  }
 });
 
 test("the project's settings and its design rules belong to it: changed, added or gone", () => {

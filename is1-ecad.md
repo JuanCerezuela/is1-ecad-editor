@@ -527,7 +527,11 @@ Editor to page, all with `source: "is1-ecad"`:
 | Message | When |
 |---|---|
 | `{type: "ready", app}` | the editor can be used (load trace `ui:ready`) |
+| `{type: "document", state, error?}` | the board's shared document, which comes after `ready`: `"none"` (a file above 10 MB: made when something needs it), `"building"`, `"ready"`, `"failed"` (drawing and saving go on; `error` says why) |
 | `{type: "dirty", dirty, app, file?}` | the modified state changes, and in answer to `query` |
+| `{type: "settings", why, file, project}` | what became of the project's settings where the user must know: `"same-setting"`, `"first-kept"`, `"put-back"`, `"own-project"` (`ecadSettingsSaid.ts`) |
+| `{type: "notice", why, uuid?, one?, other?}` | what else the user must know, said by the page in their language (`noticeSaid`): `"preparing"`, `"apart"`, `"old-state"`, `"save-board"`, `"same-number"`, `"mixed-up"`, `"not-shared"` |
+| `{type: "sheet", file, ok}` | in answer to `{type: "show-sheet", file}`: the sheet is shown; `ok: false`: the open schematic has none in that file |
 | `{type: "saved", files: [paths], at, dirty}` | the PDM committed the PUT of these files (a save), sent as soon as the last upload of that save is confirmed; until then the document counts as unsaved (`dirty`) |
 | `{type: "error", message}` | the wasm instance died (a terminal error); also if `save` cannot run |
 | `{type: "stalled", seconds, on, dirty}` | KiCad has been stuck 20 s: a handler parked with no dialog open, no loop turning (the paste-move's sleeps) and no wait resolving; the page shows "The editor stopped responding" with Save and reload; a save that can't get through (KiCad's save runs on its own loop) is said, with Reload without saving |

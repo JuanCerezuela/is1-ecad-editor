@@ -1,0 +1,20 @@
+iS1: KiCad doesn't ask about the user's own violation severities ("... changed outside the Setup dialog. Do you wish to reload them?")
+
+Leaving the page "Violation Severity" of Schematic or Board Setup writes the page into the settings (PAGED_DIALOG::onPageChanging calls its
+TransferDataFromWindow). The page's idle handler then finds the settings different from what it had loaded, and asks. Yes and No both keep
+the change, so nothing is lost; the question is wrong. What the page writes itself now counts as loaded.
+
+Not applied by scripts/build-is1-ecad.sh, which takes patches/kicad: for the next build of the engine, to be moved there with the next number.
+Not compiled or tried yet.
+
+--- a/common/dialogs/panel_setup_severities.cpp
++++ b/common/dialogs/panel_setup_severities.cpp
+@@ -288,5 +288,8 @@
+         m_severities[ pinMapCode ] = severity;
+     }
+ 
++    // iS1: these are this dialog's own changes (leaving the page writes them), not ones made outside it: checkReload() would ask about them.
++    m_lastLoaded = m_severities;
++
+     return true;
+ }

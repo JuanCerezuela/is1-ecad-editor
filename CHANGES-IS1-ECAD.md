@@ -549,6 +549,11 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     A window that has a document already (it went on alone, or took one) takes another only from a window it knows, so that nothing shows
     twice; a save counts for every window that shares the document. The channel has a new name: a window
     with an older editor, left open over an update, neither hears these windows nor is heard; the new one loads from iS1 PDM.
+    A window that only looks and was too busy (KiCad loads) to answer the one that edits asks again when it hears a change, and follows from
+    then on. Two windows opened at the same moment both found no document and both filled one from the file (a rules file had every rule
+    twice): now one at a time does (a Web Lock, asked for right before the file is filled in: the provider's `activate`), and the next one
+    looks again first. A read-only window never takes that turn. If the window whose turn it is hangs, or the browser refuses the lock five
+    times, the next one goes on alone after 12 s at most, and the two never share: a hung window can't keep another from opening.
     Presence and comments keep their channels. Tests: `is1-room-windows.test.ts` in the patch.
 69. **Board Setup, net classes and rules are saved** (2026-12-23; is1.38, web part; `settings-save.ts`, patch 0017). PCBJam
     keeps `.kicad_pro` and `.kicad_dru` in a room that its server stores, and doesn't send them; in iS1 PDM that room is only in the
@@ -567,3 +572,46 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     `is1-settings-said.test.ts` (with the real host bridge), `save-flow-settings.test.ts`.
 70. **The log button** (2026-12-23; is1.39, web part). "console (N)" at the lower left covered the X and Z coordinates of
     KiCad's status line. It is there while the editor loads and after a failure, not over an open drawing.
+71. **The project's settings between windows and computers** (2026-12-23; for the next build, web part; `settings-save.ts`, patch 0018). A window
+    that hears another one's change of the settings counts as unsaved until the server has it (looked up after 2 s, or at once with "Save to
+    PDM"). What KiCad writes here is saved, also where it brings back a value from before another window's change (a dialog that was open
+    meanwhile does): that is said, for only the user knows which one is meant. Rules heard and rules saved at once: both.
+    Changes heard one after the other each get there; where both changed the same entry of a list without names, the one saved
+    last stands, and it is said (entries added to the list stay). The room keeps such a list whole, so two windows adding to it within a moment
+    lost one entry without a word: a save is now put into what the room has by then, and what was saved here in the last 1.5 s goes back in
+    where another window's write took it out, an older editor's too (`sidecar-rooms.ts`, patch 0020). In a new
+    project KiCad's defaults never take the place of a value saved first on another computer; net class patterns and exclusions of both stay. What the user must know goes to the page as `{type: "settings", why}` and is said in their
+    language. A sheet below the root is shown in the project's schematic (`{type: "show-sheet"}`), not opened as a project of its own; a
+    board or schematic named otherwise than the project: the page says where its settings would have to go.
+    A save the server didn't take is said once, by the page; the editor's own red bar and status line ("local base …, server …") say
+    nothing beside it, and without the page the same plain words (`saveFailureWords`, patch 0021).
+    For the next engine build: `patches/next-engine/is1-setup-severities-own-change.patch` (not applied, not compiled).
+    A project file that KiCad never wrote in full (a new project): its default written over what another window had set is said, too (0022).
+72. **A board opens before its shared document is made** (2026-12-23; for the next build, web part;
+    `patches/pcbjam/0019-is1-board-opens-before-its-document.patch`, `late-document.ts`, `late-board.ts`, `late-start.ts`). PCBJam
+    held the page for the whole of it: for KiCad's Jetson demo board (84.8 MB, 376,771 items) 26 of the 38 s to "ready". Now "ready"
+    comes when KiCad is. The document follows right after it, in slices; for a board file above 10 MB only when something needs it
+    (the agent, a check, a second window, the schematic beside it). It is made from KiCad's snapshot at that moment, written once
+    (before: the file's items, then KiCad's over them), with KiCad's own header over the file's; changes reported meanwhile wait and
+    are applied after it. An item that can't be read: no document (another window would delete it from its board). Two different
+    top-level items of one kind by one number: the document has the last of them, as before, and is for this window and its agent alone.
+    Of different kinds (a track and a drawing, or a footprint's pad): no document, for KiCad finds an item by its number and the agent
+    would change the wrong one. The user is told either way. It is made before it is shared, so nothing of it is encoded for nobody (it was a 287 MB message).
+    One window makes it, the one that holds the room's Web Lock. A second one asks at the room's door (`openDoor`, `askAtDoor`), is
+    shown without it when that one was silent for 25 s (its page hangs), or not done after 90 s, else gets it as any file's document (68).
+    A read-only window says at the door that it looks, so a big board gets its document for it, too. A lock the browser refuses is asked
+    for again until it comes. If another window has a document of its own of the same contents (an older editor), the page says so. A window that made its document before it shares it counts as having
+    one: it takes no other. The page hears `{type: "document", state}`. A view reads the file's header only.
+    Without a document (it can't be made) DRC, Gerbers and all that KiCad does itself go on; only what reads or changes the document says why
+    it can't. Tracks from an autorouter are then applied only when the user says so, for nobody can tell whether the board changed.
+    KiCad writes Board Setup into the project's file with OK only once its snapshot was taken: on a board without its document it is taken when
+    Board Setup opens (`watchSetup`), else a change of the schematic's in that file would undo it. Another dialog that changes a setting
+    (a net class assigned): the user is told to save the board. For the next engine build: `checkProject` before the snapshot's baseline.
+    Tests: `late-document.test.ts`; `is1-late-board.test.ts` `is1-late-start.test.ts` and `is1-late-agent.test.ts` in the patch; `e2e/ecad-late-document.e2e.ts`.
+    A read-only window opened before the one that edits is not known to it then: it follows because it asks again when it hears a change (68).
+    A board that is opened first asks (0.3 s) whether another window has a document of the same contents: the one that made it can be closed,
+    and a read-only one still has it, with what was never saved. Only then it opens without. A window that was asleep and answers later: taken
+    over while nothing was changed here (`listenOn`), else said, unless it says the same (`differs`).
+    A read-only window that gets the document after it opened compares it with its own board and takes only what differs (`kicad-binding.ts`):
+    all of it, item by item, held the page for minutes on a board of 90,000 tracks (seen in a browser).
+    So a document is shared whole or not at all. If KiCad's board can't be read then, the window says that it shows an old state, and tries again.

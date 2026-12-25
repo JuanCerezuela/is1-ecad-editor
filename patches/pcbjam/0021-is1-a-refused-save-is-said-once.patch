@@ -1,0 +1,136 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index 36a29b3..3ead972 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -36,6 +36,7 @@ import { useThemeValue } from "@/lib/theme";
+ import { bootKicadTool } from "@/wasm/boot";
+ import { waitForEditorFrame, is1InputDialogUp } from "@/wasm/open-flow";
+ import { mergeSettings } from "@/lib/is1-settings-save";
++import { saveFailureWords } from "@/lib/host-bridge";
+ import {
+   autoDownloadEnabled,
+   isWasmDownloaded,
+@@ -1725,6 +1726,7 @@ export function WasmTool({
+             : {
+                 // Durable per-path block (409 conflict / unknown commit
+                 // state): surface it as the persistent save-blocked banner.
++                says: saveFailureWords, // iS1
+                 onBlocked: (block: SaveBlock) => setSaveBlocked(block),
+                 onNotSaved: hostNotSaved,
+                 // A sheet created mid-session ("Add Sheet") saves to a new .kicad_sch path the
+@@ -2218,7 +2220,7 @@ export function WasmTool({
+             onTargetChanged: (c) => {
+               const who = c.by ?? "a collaborator";
+               setStatus(
+-                `${c.path} was updated by ${who} (rev ${c.revision}) - reload to see it; your next save will report a conflict`,
++                `${c.path} was updated by ${who} - reload to see it; your next save will report a conflict`,
+               );
+             },
+             onListingStale: () => append("[files] hint gap - project listing is stale until reload"),
+diff --git a/web/standalone/src/lib/is1-settings-said.test.ts b/web/standalone/src/lib/is1-settings-said.test.ts
+index 1193095..d91309c 100644
+--- a/web/standalone/src/lib/is1-settings-said.test.ts
++++ b/web/standalone/src/lib/is1-settings-said.test.ts
+@@ -26,7 +26,7 @@ const pro = (o: object) => `${JSON.stringify(o, null, 2)}\n`;
+ const turns = async () => { for (let i = 0; i < 60; i++) await new Promise((r) => setImmediate(r)); };
+ 
+ /** The editor in the PDM's page: `told` is what the page hears. */
+-async function editor() {
++async function editor(o: { alone?: boolean } = {}) {
+   vi.resetModules();
+   vi.doMock("@/lib/config", () => ({
+     API_BASE_URL: "http://pdm", PROJECT_SOURCE_KIND: "remote", PROJECT_MANIFEST_URL: "", LOCAL_PROJECTS_ENABLED: false, LOCAL_FOLDERS_ENABLED: false,
+@@ -43,6 +43,9 @@ async function editor() {
+     readdir: () => [], isDir: () => false,
+   };
+   const win = { FS, location: { search: "", pathname: "/" }, parent: { postMessage: (m: never) => told.push(m) }, kicadCollab: {} as { onSave?(p: string): void } };
++  if (o.alone) (win as { parent: unknown }).parent = win;
++  /** What the editor itself shows in the end: its status line, and the bar that stays. */
++  const shows = { line: "", bar: "" };
+   vi.stubGlobal("window", win); vi.stubGlobal("FS", FS); vi.stubGlobal("location", { origin: "http://pdm", search: "", pathname: "/", href: "http://pdm/" }); vi.stubGlobal("document", { title: "x" });
+   const bridge = await import("./host-bridge"), api = await import("./api"), S = await import("./is1-settings-save"), { registerSaveHook } = await import("@/wasm/save-flow");
+   bridge.setHostFileLocator(at);
+@@ -52,7 +55,7 @@ async function editor() {
+     mem.set(at(p), { text: files[p]!.text, time });
+   }
+   registerSaveHook(win as never, {
+-    slug: "s", log: () => undefined, onStatus: () => undefined,
++    slug: "s", log: () => undefined, onStatus: (t) => (shows.line = t), onBlocked: (b) => (shows.bar = b.message), says: bridge.saveFailureWords, // as WasmTool has it
+     saveBytes: async (p, bytes, signal) => { // as ToolPage has it
+       if (S.isSettingsFile(p)) return S.saveSettings("s", p, bytes, signal);
+       S.saveOwedSettings("s");
+@@ -64,7 +67,7 @@ async function editor() {
+   });
+   vi.stubGlobal("kicadCollab", win.kicadCollab);
+   return {
+-    told,
++    told, shows,
+     write: (p: string, text = mem.get(at(p))!.text) => void mem.set(at(p), { text, time: (time += 10) }),
+     says: (p: string) => win.kicadCollab.onSave!(at(p)),
+     /** What the page heard of saves, six seconds later. */
+@@ -79,6 +82,21 @@ beforeEach(() => {
+ });
+ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("@/lib/config"); vi.doUnmock("./error-reporting"); });
+ 
++it.each([
++  ["a newer one is on the server", () => void (files[SCH]!.revision = 1798054410265), "Not saved: a newer version of p.kicad_sch is on the server. Download your version so nothing is lost, then reload to see the newer one.", true],
++  ["the server refuses it", () => void vi.stubGlobal("fetch", async () => new Response("{}", { status: 403 })), "Not saved: the server refused to save p.kicad_sch (HTTP 403). Your changes are still in this tab: keep it open.", false],
++])("not saved (%s): the page says it and the editor shows nothing beside it; on its own the editor says the same, without numbers of its own", async (_, then, words, stays) => {
++  for (const alone of [false, true]) {
++    files[SCH] = { text: "(kicad_sch)", revision: 7 }; vi.stubGlobal("fetch", server);
++    const e = await editor({ alone });
++    then();
++    e.write(SCH, "(kicad_sch 2)"); e.says(SCH);
++    await e.heard();
++    expect(e.told.filter((m) => m.type === "save-failed").map((m) => (m as { message?: string }).message)).toEqual(alone ? [] : [words]);
++    expect(e.shows).toEqual({ line: alone ? words : "", bar: alone && stays ? words : "" });
++  }
++});
++
+ it.each([["with a word of it", true], ["without a word", false]])("the schematic is saved, and KiCad writes the same settings again while they are on their way (%s): one 'saved' with both, no failure", async (_, says) => {
+   const e = await editor();
+   held = [];
+diff --git a/web/standalone/src/wasm/save-flow.ts b/web/standalone/src/wasm/save-flow.ts
+index 0cbe269..62b3222 100644
+--- a/web/standalone/src/wasm/save-flow.ts
++++ b/web/standalone/src/wasm/save-flow.ts
+@@ -121,6 +121,8 @@ export function registerSaveHook(
+      * KiCad shows the document as saved, so whoever shows the state must hear of it (iS1).
+      */
+     onNotSaved?: (relPath: string, message: string, code: NotSavedCode) => void;
++    /** iS1: a save that wasn't taken, in the user's words; "": the page around the editor says it. */
++    says?: (relPath: string, outcome: SaveOutcome) => string;
+     /** Durable per-path safety block; only hook retirement clears it. */
+     onBlocked?: (block: SaveBlock) => void;
+     /**
+@@ -259,13 +261,14 @@ export function registerSaveHook(
+               };
+               blockedPaths.set(relPath, block);
+               opts.log(`[save] BLOCKED ${relPath}: ${block.message}`);
+-              opts.onBlocked?.(block);
++              const said = opts.says?.(relPath, outcome) ?? block.message;
++              if (said) opts.onBlocked?.({ ...block, message: said });
+               if (terminalGeneration === statusGeneration) {
+-                opts.onStatus(block.message);
++                opts.onStatus(said);
+               }
+             } else if (terminalGeneration === statusGeneration) {
+               opts.onStatus(
+-                outcome.message ?? `Save failed: ${relPath} - see console`,
++                opts.says?.(relPath, outcome) ?? outcome.message ?? `Save failed: ${relPath} - see console`,
+               );
+             }
+             return;
+@@ -297,9 +300,10 @@ export function registerSaveHook(
+             message: `Save state unknown: ${relPath} - reload or save a copy`,
+           };
+           blockedPaths.set(relPath, block);
+-          opts.onBlocked?.(block);
++          const said = opts.says?.(relPath, block) ?? block.message;
++          if (said) opts.onBlocked?.({ ...block, message: said });
+           if (terminalGeneration === statusGeneration) {
+-            opts.onStatus(block.message);
++            opts.onStatus(said);
+           }
+         },
+       )

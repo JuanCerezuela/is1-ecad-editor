@@ -539,3 +539,14 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     the editor's memory. The host bridge compares the file as KiCad last wrote it with what was sent (`save-failure.ts` `SaveLedger`):
     written and not sent, given up, or saved again behind an upload: still unsaved, and after 5 s "save-failed". `save-failed` and
     `dirty` say why (`why`, `status`), for the page's own words; the refused files are what "Download my version" gives.
+68. **Two versions of a file in two windows never merge** (2026-12-23; for the next build, web part; `room-files.ts`, `room-windows.ts`,
+    patch 0015). The windows of one browser share a file's document over a `BroadcastChannel`. A window that still showed version 1
+    gave its document to one that opened a colleague's version 2, and Save to PDM checked version 1 in over it, without a conflict.
+    Boards, schematics, project, rules and drawing sheet files: a window says which contents it opened or saved last (SHA-256 of the
+    bytes from or to iS1 PDM) and is answered only by one on the same; an answer names its receiver and the contents; a change is taken
+    only from a window known from such an answer (names by chance, so a thrown-away draft doesn't come back). The asking window waits
+    for a large document's answer (up to 15 s), and gives what it wrote before it was answered.
+    A window that has a document already (it went on alone, or took one) takes another only from a window it knows, so that nothing shows
+    twice; a save counts for every window that shares the document. The channel has a new name: a window
+    with an older editor, left open over an update, neither hears these windows nor is heard; the new one loads from iS1 PDM.
+    Presence and comments keep their channels. Tests: `is1-room-windows.test.ts` in the patch.

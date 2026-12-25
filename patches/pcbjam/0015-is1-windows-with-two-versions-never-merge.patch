@@ -1,0 +1,465 @@
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+index c8a779f..5bcf94a 100644
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1,5 +1,6 @@
+ import { withBase } from "@/lib/base-path";
+ import { hostNotSaved } from "@/lib/host-bridge";
++import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
+ import * as React from "react";
+ import {
+   commentAuthorColors,
+@@ -562,7 +563,7 @@ export function WasmTool({
+       }),
+     [],
+   );
+-  const saveBytes = React.useMemo(() => fenceGuarded(saveBytesProp), [saveBytesProp]);
++  const saveBytes = React.useMemo(() => notingSaves(fenceGuarded(saveBytesProp)), [saveBytesProp]);
+   const saveOutput = React.useMemo(() => fenceGuarded(saveOutputProp), [saveOutputProp]);
+   // Editor lifecycle for the loading chrome: false until the tool has booted +
+   // opened (covers the big WASM-compile freeze with a full-screen overlay).
+@@ -1164,6 +1165,8 @@ export function WasmTool({
+     const dockOwner = {};
+ 
+     const win = window as ToolWindow;
++    // iS1: the project's files, before the first of them is fetched (which version this window works on, is1-room-files.ts).
++    openRoomFiles(files.map((f) => f.path));
+ 
+     // OOM recovery (feature 0002): watch for soft aborts + a stale hard-kill
+     // sentinel, respawning a fresh tab (capped). If the chain is already
+diff --git a/web/standalone/src/wasm/collab/is1-room-windows.test.ts b/web/standalone/src/wasm/collab/is1-room-windows.test.ts
+new file mode 100644
+index 0000000..6f1f00d
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-room-windows.test.ts
+@@ -0,0 +1,376 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import * as Y from "yjs";
++import { docToFile, docToY, fileToDoc, sidecarCodecFor, yToDoc } from "@pcbjam/shared";
++import { connectBroadcastChannel } from "./broadcast-transport";
++import { channelOf, connectRoomWindows, type RoomWindows } from "./is1-room-windows";
++import { notingSaves, openRoomFiles, roomFile, roomFileOpened, type Contents, type RoomFile } from "./is1-room-files";
++
++/**
++ * Channels of one browser: delivered later, in order, never to the sender. By default before any timer can end, so that no test depends on
++ * how fast the machine is; `slowly` puts a task between, as a browser does.
++ */
++const open = new Set<Fake>();
++let slowly = false;
++class Fake {
++  onmessage: ((e: { data: unknown }) => void) | null = null;
++  constructor(readonly name: string) { open.add(this); }
++  postMessage(m: unknown) {
++    for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); const give = () => void (open.has(c) && c.onmessage?.({ data })); slowly ? setTimeout(give, 0) : queueMicrotask(give); }
++  }
++  close() { open.delete(this); }
++}
++const ROOM = "local:p:b.kicad_pcb";
++/** Everything said is heard and answered. */
++const later = () => new Promise((r) => setTimeout(r, 0));
++const put = (d: Y.Doc, k: string, v: unknown = 1) => d.transact(() => d.getMap("m").set(k, v), "own");
++const has = (d: Y.Doc) => Object.keys(d.getMap("m").toJSON()).sort().join(" ");
++
++/** A window: what it opened, its document, and its save. `editor: "before"`: one from before this. */
++class Win {
++  doc = new Y.Doc();
++  tell = new Set<(now: Contents) => void>();
++  windows!: RoomWindows;
++  constructor(public contents: string | null, readonly of?: () => Contents) {}
++  file: RoomFile = { contents: () => this.of?.() ?? Promise.resolve(this.contents), onSaved: (t) => (this.tell.add(t), () => void this.tell.delete(t)) };
++  start() { this.windows = connectRoomWindows(this.doc, ROOM, this.file); return this; }
++  async open() { this.start(); await this.windows.whenAnswered(5); return this; }
++  save(contents: string) { this.contents = contents; for (const t of this.tell) t(Promise.resolve(contents)); }
++}
++beforeEach(() => vi.stubGlobal("BroadcastChannel", Fake));
++afterEach(() => { slowly = false; open.clear(); vi.useRealTimers(); vi.unstubAllGlobals(); });
++
++describe("windows on the same contents", () => {
++  it("the second gets what the first changed and didn't save, and from then on each one's changes reach the other; a third too", async () => {
++    const a = await new Win("v1").open();
++    put(a.doc, "a1");
++    const b = await new Win("v1").open();
++    expect(has(b.doc)).toBe("a1");
++    put(a.doc, "a2"); put(b.doc, "b1");
++    await later();
++    const c = await new Win("v1").open();
++    put(c.doc, "c1"); put(b.doc, "b2"); put(a.doc, "a3");
++    await later();
++    for (const w of [a, b, c]) expect(has(w.doc)).toBe("a1 a2 a3 b1 b2 c1");
++  });
++
++  it("three open at the same moment and write at once: all have all", async () => {
++    const all = [1, 2, 3].map(() => new Win("v1").start());
++    all.forEach((w, i) => put(w.doc, `early${i}`));
++    await Promise.all(all.map((w) => w.windows.whenAnswered(5)));
++    all.forEach((w, i) => put(w.doc, `late${i}`));
++    await later();
++    for (const w of all) expect(has(w.doc)).toBe("early0 early1 early2 late0 late1 late2");
++  });
++
++  it("one saved: who opens what it saved works with it, and with everybody it shares with", async () => {
++    const a = await new Win("v1").open(), b = await new Win("v1").open();
++    put(a.doc, "a1");
++    await later();
++    a.save("v2");
++    await later();
++    const c = await new Win("v2").open();
++    expect(has(c.doc)).toBe("a1");
++    a.windows.destroy();
++    const d = await new Win("v2").open(); // answered by b and c, which saved nothing themselves
++    put(b.doc, "b1"); put(d.doc, "d1");
++    await later();
++    for (const w of [b, c, d]) expect(has(w.doc)).toBe("a1 b1 d1");
++  });
++
++  it("the first one edits without a pause while the second takes its document: nothing falls into the gap, both ways", async () => {
++    slowly = true;
++    const a = await new Win("v1").open();
++    let n = 0;
++    const editing = setInterval(() => put(a.doc, `e${n++}`), 1);
++    await later();
++    const b = new Win("v1").start();
++    const too = setInterval(() => put(b.doc, `f${n++}`), 1);
++    await b.windows.whenAnswered(5);
++    await vi.waitFor(() => expect(n).toBeGreaterThan(20), 4000);
++    clearInterval(editing); clearInterval(too);
++    await vi.waitFor(() => expect(has(b.doc)).toBe(has(a.doc)), 4000);
++    expect(has(a.doc).split(" ").length).toBe(n);
++  });
++
++  it("what the newcomer wrote before it was answered isn't lost, also when a change of the first comes in between", async () => {
++    const slow: { go?: (v: string) => void } = {};
++    const a = await new Win("v1").open();
++    put(a.doc, "a0");
++    a.save("v1");
++    a.tell.forEach((t) => t(new Promise((r) => (slow.go = r)))); // its answer takes a while
++    const b = new Win("v1").start();
++    put(b.doc, "early");
++    await later();
++    put(a.doc, "a1");
++    await later();
++    put(b.doc, "between");
++    slow.go!("v1");
++    await b.windows.whenAnswered(5);
++    put(b.doc, "after");
++    await later();
++    expect(has(a.doc)).toBe("a0 a1 after between early");
++    expect(has(b.doc)).toBe(has(a.doc));
++  });
++});
++
++describe("windows on different contents never share", () => {
++  it.each([["the older one first", "v1", "v2"], ["the newer one first", "v2", "v1"]])("%s; nor do their later changes and saves", async (_, first, second) => {
++    const a = await new Win(first).open();
++    put(a.doc, "a1");
++    const b = await new Win(second).open();
++    put(b.doc, "b1"); put(a.doc, "a2");
++    await later();
++    a.save("v3"); b.save("v4");
++    put(a.doc, "a3"); put(b.doc, "b2");
++    await later();
++    expect([has(a.doc), has(b.doc)]).toEqual(["a1 a2 a3", "b1 b2"]);
++  });
++
++  it("an answer for a third window isn't taken", async () => {
++    const a = await new Win("v1").open();
++    put(a.doc, "a1");
++    const [b, c] = await Promise.all([new Win("v2").open(), new Win("v1").open()]);
++    expect([has(b!.doc), has(c!.doc)]).toEqual(["", "a1"]);
++  });
++
++  it("a draft was thrown away: a window that opens the version before it gets nothing of it, from nobody, now or later", async () => {
++    const a = await new Win("v1").open(), b = await new Win("v1").open();
++    put(a.doc, "draft");
++    await later();
++    a.save("draft of v1");
++    await later();
++    const c = await new Win("v1").open();
++    put(a.doc, "more"); put(b.doc, "more too"); put(c.doc, "c1");
++    await later();
++    expect(has(c.doc)).toBe("c1");
++    expect(has(a.doc)).toBe("draft more more too");
++    expect(has(b.doc)).toBe("draft more more too");
++  });
++
++  it("contents that aren't known are nobody's", async () => {
++    const a = await new Win(null).open();
++    put(a.doc, "a1");
++    const b = await new Win(null).open(), c = await new Win("v1").open();
++    await later();
++    expect([has(b.doc), has(c.doc)]).toEqual(["", ""]);
++  });
++});
++
++describe("two documents of the same contents", () => {
++  /** Filled from the file: each window that does it makes its own copy of everything. */
++  const fill = (d: Y.Doc) => d.transact(() => d.getArray("parts").push(["R1", "C1"]), "own");
++  const parts = (d: Y.Doc) => (d.getArray("parts").toJSON() as string[]).join(" ");
++
++  it.each([["the one that hung answers last", false], ["it answers first", true]])("A hangs, B went on alone, C asks both, %s: C has one content once, and nobody gets it twice later", async (_, first) => {
++    const a = await new Win("v1").open();
++    fill(a.doc);
++    let wake = (_: string) => {};
++    a.tell.forEach((t) => t(new Promise((r) => (wake = r))));
++    vi.useFakeTimers();
++    const b = new Win("v1").start(), waited = b.windows.whenAnswered(5);
++    await vi.advanceTimersByTimeAsync(15_100);
++    await waited;
++    expect(parts(b.doc)).toBe("");
++    fill(b.doc);
++    // C's question to B is held up, or that to A, so either answer can be the first.
++    let answer = (_: string) => {};
++    if (first) b.tell.forEach((t) => t(new Promise((r) => (answer = r))));
++    const c = new Win("v1").start(), found = c.windows.whenAnswered(5);
++    await vi.advanceTimersByTimeAsync(10);
++    wake("v1");
++    await vi.advanceTimersByTimeAsync(10);
++    answer("v1");
++    await vi.advanceTimersByTimeAsync(10);
++    await found;
++    for (const w of [a, b, c]) expect(parts(w.doc)).toBe("R1 C1");
++    put(a.doc, "a1"); put(b.doc, "b1"); put(c.doc, "c1");
++    await vi.advanceTimersByTimeAsync(10);
++    for (const w of [a, b, c]) expect(parts(w.doc)).toBe("R1 C1");
++    expect([has(a.doc), has(b.doc), has(c.doc)]).toEqual(first ? ["a1 c1", "b1", "a1 c1"] : ["a1", "b1 c1", "b1 c1"]);
++  });
++
++  it("the late answer finds the window filled from its file: left out", async () => {
++    const a = await new Win("v1").open();
++    fill(a.doc);
++    let wake = (_: string) => {};
++    a.tell.forEach((t) => t(new Promise((r) => (wake = r))));
++    vi.useFakeTimers();
++    const b = new Win("v1").start();
++    void b.windows.whenAnswered(5).then(() => fill(b.doc));
++    await vi.advanceTimersByTimeAsync(16_000);
++    wake("v1");
++    await vi.advanceTimersByTimeAsync(10);
++    put(b.doc, "b1"); put(a.doc, "a1");
++    await vi.advanceTimersByTimeAsync(10);
++    expect([parts(a.doc), parts(b.doc), has(a.doc), has(b.doc)]).toEqual(["R1 C1", "R1 C1", "a1", "b1"]);
++  });
++
++  it("two that share both answer: one content once, and all three share", async () => {
++    const a = await new Win("v1").open();
++    fill(a.doc);
++    const b = await new Win("v1").open(), c = await new Win("v1").open();
++    put(a.doc, "a1"); put(b.doc, "b1"); put(c.doc, "c1");
++    await later();
++    for (const w of [a, b, c]) expect([parts(w.doc), has(w.doc)]).toEqual(["R1 C1", "a1 b1 c1"]);
++  });
++});
++
++describe("a window with an editor from before this, left open over an update", () => {
++  /** The transport as every editor up to is1.36 has it: it answers and hears anybody on the room's own name. */
++  const before = () => { const doc = new Y.Doc(); connectBroadcastChannel(doc, ROOM); return doc; };
++
++  it("two such windows did mix two versions (what this is about)", async () => {
++    const a = before();
++    put(a, "version 1");
++    const b = before();
++    await later();
++    expect(has(b)).toBe("version 1");
++  });
++
++  it("it was there first: the new one opens its file alone, and neither hears the other", async () => {
++    const old = before();
++    put(old, "old1");
++    const b = await new Win("v2").open();
++    put(b.doc, "b1"); put(old, "old2");
++    await later();
++    const c = await new Win("v2").open(); // two new ones speak: the old one hears nothing of it
++    put(c.doc, "c1"); b.save("v3");
++    await later();
++    expect(has(old)).toBe("old1 old2");
++    for (const w of [b, c]) expect(has(w.doc)).toBe("b1 c1");
++  });
++
++  it("it comes after (a page kept by the browser): the same, whatever contents it has", async () => {
++    const b = await new Win("v1").open();
++    put(b.doc, "b1");
++    const old = before();
++    put(old, "old1");
++    await later();
++    expect([has(b.doc), has(old)]).toEqual(["b1", "old1"]);
++    expect(channelOf(ROOM)).not.toBe(ROOM);
++  });
++});
++
++describe("waiting for the answer", () => {
++  it("a large document's answer takes longer than the fixed wait: it is waited for, and nothing is filled from the file meanwhile", async () => {
++    const a = await new Win("v1").open();
++    put(a.doc, "a1");
++    a.tell.forEach((t) => t(new Promise((r) => setTimeout(() => r("v1"), 120))));
++    const b = await new Win("v1").open();
++    expect(has(b.doc)).toBe("a1");
++  });
++
++  it("nobody there, or only on other contents: the short wait", async () => {
++    await new Win("v1").open();
++    vi.useFakeTimers();
++    let done = false;
++    void new Win("v2").open().then(() => (done = true));
++    await vi.advanceTimersByTimeAsync(5);
++    expect(done).toBe(true);
++  });
++
++  it("the one that looks never answers: this window goes on alone after 15 s", async () => {
++    vi.useFakeTimers();
++    const dead = new Fake(channelOf(ROOM));
++    dead.onmessage = (e) => { const m = e.data as { t: string; from: string }; if (m.t === "query") dead.postMessage({ t: "hold", from: "dead", to: m.from }); };
++    const b = new Win("v1").start();
++    let done = false;
++    void b.windows.whenAnswered(5).then(() => (done = true));
++    await vi.advanceTimersByTimeAsync(14_000);
++    expect(done).toBe(false);
++    await vi.advanceTimersByTimeAsync(2_000);
++    expect(done).toBe(true);
++  });
++
++  it("closed while it waits: it ends, and says nothing more", async () => {
++    const a = await new Win("v1").open();
++    a.tell.forEach((t) => t(new Promise(() => undefined)));
++    const b = new Win("v1").start();
++    const waiting = b.windows.whenAnswered(5);
++    await later();
++    b.windows.destroy();
++    await waiting;
++    expect(open.size).toBe(1);
++  });
++});
++
++describe("the files themselves, through the provider the editor uses", () => {
++  const text = (s: string) => new TextEncoder().encode(s);
++  const U = "00000000-0000-4000-8000-000000000001";
++  const FILES: Record<string, (v: string) => string> = {
++    "b.kicad_pcb": (v) => `(kicad_pcb (version 20260206) (generator "pcbnew") (layers (0 "F.Cu" signal)) (segment (start 1 0) (end 1 5) (width ${v}) (layer "F.Cu") (net "GND") (uuid "${U}")))`,
++    "b.kicad_sch": (v) => `(kicad_sch (version 20260206) (generator "eeschema") (uuid "${U.replace(/1$/, "9")}") (paper "A4") (text "${v}" (at 1 1 0) (uuid "${U}")))`,
++    "b.kicad_pro": (v) => `{\n  "erc": {\n    "clearance": ${v}\n  }\n}\n`,
++    "b.kicad_dru": (v) => `(version 1)\n(rule a (constraint clearance (min ${v}mm)))\n`,
++  };
++  const provider = { kind: "broadcastchannel", settleMs: 5 } as const;
++  /** Opens the file as WasmTool does: the page's list, the bytes from iS1 PDM, then the room. Each window is a page of its own. */
++  async function page(path: string, bytes: string) {
++    vi.resetModules();
++    const files = await import("./is1-room-files");
++    const collab = await import("./index");
++    files.openRoomFiles([path]);
++    files.roomFileOpened(path, text(bytes));
++    const session = await collab.connectKicadDoc({ provider, room: `local:p:${path}` });
++    const codec = sidecarCodecFor(path);
++    const empty = codec ? codec.isEmpty(session.doc) : session.doc.store.clients.size === 0;
++    if (empty) codec ? codec.patch(session.doc, bytes, undefined, "seed") : docToY(fileToDoc(bytes), session.doc);
++    return { empty, files, doc: session.doc, shows: () => (codec ? codec.render(session.doc)! : docToFile(yToDoc(session.doc))) };
++  }
++
++  it.each(Object.keys(FILES))("%s: a window still shows version 1, version 2 is opened: it holds version 2, the first one version 1", async (path) => {
++    const [v1, v2] = [FILES[path]!("0.11"), FILES[path]!("0.22")];
++    const one = await page(path, v1), two = await page(path, v2);
++    await later();
++    expect(two.empty).toBe(true);
++    expect(two.shows()).toContain("0.22");
++    expect(two.shows()).not.toContain("0.11");
++    expect(one.shows()).toContain("0.11");
++    const three = await page(path, v2);
++    expect(three.empty).toBe(false); // the same version: shared as ever
++  });
++
++  it("a save iS1 PDM took counts, a refused one doesn't", async () => {
++    const path = "b.kicad_pro";
++    openRoomFiles([path]);
++    const [v1, v2, v3] = [text("1"), text("2"), text("3")];
++    const now = () => roomFile(`local:p:${path}`)!.contents();
++    expect(await now()).toBeNull(); // in the project, not opened here
++    roomFileOpened(path, v1);
++    const first = await now();
++    let answer = "conflict";
++    const told: Contents[] = [];
++    const end = roomFile(`local:p:${path}`)!.onSaved((c) => told.push(c));
++    const save = notingSaves(async (_path: string, _bytes: Uint8Array, _signal: AbortSignal) => ({ kind: answer }));
++    await save(path, v2, undefined as never);
++    expect([await now(), told.length]).toEqual([first, 0]);
++    answer = "committed";
++    await save(path, v2, undefined as never);
++    expect(await now()).not.toBe(first);
++    expect(await told[0]).toBe(await now());
++    end();
++    await save(path, v3, undefined as never);
++    expect(told.length).toBe(1);
++  });
++
++  it("a window it shares with saved: its own later rooms of that file ask with what was saved, too", async () => {
++    const path = "b.kicad_pro", room = `local:p:${path}`;
++    openRoomFiles([path]);
++    roomFileOpened(path, text("1"));
++    const here = connectRoomWindows(new Y.Doc(), room, roomFile(room)!);
++    await here.whenAnswered(5);
++    const other: RoomFile = { contents: roomFile(room)!.contents, onSaved: (t) => ((tell = t), () => undefined) };
++    let tell = (_: Contents) => {};
++    const there = connectRoomWindows(new Y.Doc(), room, other);
++    await there.whenAnswered(5);
++    tell(Promise.resolve("saved there"));
++    await later();
++    expect(await roomFile(room)!.contents()).toBe("saved there");
++  });
++
++  it("a file the project doesn't have: windows agree on that; presence and comments are of no file", async () => {
++    openRoomFiles(["b.kicad_pcb"]);
++    expect(await roomFile("local:p:b.kicad_dru")!.contents()).toBe("none");
++    for (const room of ["local:p:~presence", "local:p:~comments", "r"]) expect(roomFile(room)).toBeNull();
++  });
++});
+diff --git a/web/standalone/src/wasm/collab/provider.ts b/web/standalone/src/wasm/collab/provider.ts
+index f28854f..3442848 100644
+--- a/web/standalone/src/wasm/collab/provider.ts
++++ b/web/standalone/src/wasm/collab/provider.ts
+@@ -5,6 +5,8 @@ import { SYNC_BUILD_PARAM, noteSyncSocketClose, syncBuildParam, syncHeld, whenSy
+ import { copyGeneration, copySegment } from "@/lib/copy-context";
+ import { connectBroadcastChannel } from "./broadcast-transport";
+ import { connectAwarenessBroadcast } from "./awareness-bc";
++import { roomFile } from "./is1-room-files";
++import { channelOf, connectRoomWindows } from "./is1-room-windows";
+ 
+ /**
+  * A Y.Doc transport, normalized across backends. The reconciler/seed logic only
+@@ -98,14 +100,17 @@ function broadcastChannelProvider(
+   room: string,
+   settleMs: number,
+ ): YjsProvider {
+-  const transport = connectBroadcastChannel(doc, room);
++  // iS1: a file's document is shared only by windows on the same contents of the file (is1-room-windows.ts).
++  const file = roomFile(room);
++  const windows = file && connectRoomWindows(doc, room, file);
++  const transport = windows ?? connectBroadcastChannel(doc, room);
+   // Presence sidecar over its own channel — the doc transport stays untouched.
+   const awareness = new Awareness(doc);
+-  const awarenessRelay = connectAwarenessBroadcast(awareness, `${room}:awareness`);
++  const awarenessRelay = connectAwarenessBroadcast(awareness, `${windows ? channelOf(room) : room}:awareness`);
+   return {
+     // No server to sync with — keep the original seed-once heuristic: give a
+     // peer tab a moment to answer the state query before deciding seed/adopt.
+-    whenSynced: () => new Promise((resolve) => setTimeout(resolve, settleMs)),
++    whenSynced: () => windows?.whenAnswered(settleMs) ?? new Promise((resolve) => setTimeout(resolve, settleMs)),
+     destroy: () => {
+       awarenessRelay.destroy();
+       awareness.destroy();
+diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
+index 8834ea4..371f520 100644
+--- a/web/standalone/src/wasm/kicad-runner.ts
++++ b/web/standalone/src/wasm/kicad-runner.ts
+@@ -8,6 +8,7 @@ import { mark } from "./load-trace";
+ import { deferBoardModelPrescan, prescanBoardModels } from "./libs/models-bridge";
+ import { openFileInTool } from "./open-flow";
+ import { isLocalSettingsPath, viewerLocalSettings } from "@/lib/viewer-local-settings";
++import { roomFileOpened } from "./collab/is1-room-files";
+ import { installLazyDirs, type LazyDirs, type LazyFs } from "./lazy-dirs";
+ import {
+   dropBundledLibRows,
+@@ -219,6 +220,7 @@ async function syncProjectToMemfs(win: ToolWindow, opts: DriveOptions): Promise<
+   const listed = opts.files.map((f) => f.path);
+   const tableCtx = { projectDir: projectDirFor(listed, opts.targetPath), paths: listed };
+   const stageOne = (path: string, bytes: Uint8Array): void => {
++    roomFileOpened(path, bytes); // iS1: which version this window works on
+     bytes = dropBundledLibRows(path, bytes, tableCtx);
+     if (opts.viewerLocalSettings && isLocalSettingsPath(path)) {
+       const stripped = viewerLocalSettings(bytes);

@@ -1,0 +1,823 @@
+diff --git a/pcbnew/CMakeLists.txt b/pcbnew/CMakeLists.txt
+index 7ff02a26..2a10a2c2 100644
+--- a/pcbnew/CMakeLists.txt
++++ b/pcbnew/CMakeLists.txt
+@@ -444,6 +444,7 @@ set( PCBNEW_CLASS_SRCS
+     pcb_layer_box_selector.cpp
+     pcb_edit_frame.cpp
+     signal_chains.cpp                                # iS1 ECAD Editor
++    is1_impedance.cpp                                # iS1 ECAD Editor: impedance profiles, shared
+     pcb_plotter.cpp
+     pcbnew_config.cpp
+     pcbnew_jobs_handler.cpp
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp b/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
+index e2ea8a3d..5905667a 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
++++ b/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
+@@ -38,6 +38,7 @@
+ #include <wx/button.h>
+ #include <wx/utils.h>
+ #include <board_stackup_manager/stackup_predefined_prms.h>
++#include <is1_impedance.h>
+ #include <widgets/ui_common.h>
+ 
+ PANEL_SETUP_TUNING_PROFILE_INFO::PANEL_SETUP_TUNING_PROFILE_INFO( wxWindow*                    aParentWindow,
+@@ -826,15 +827,9 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::calculateTrackParametersForCell( const int
+ }
+ 
+ 
+-bool PANEL_SETUP_TUNING_PROFILE_INFO::buildCrossSection( int aRow, FS2D_CROSS_SECTION& aCs, wxString& aError ) const
++bool PANEL_SETUP_TUNING_PROFILE_INFO::rowGeometry( int aRow, IS1_IMPEDANCE::ROW_GEOMETRY& aGeometry,
++                                                   wxString& aError ) const
+ {
+-    const EDA_IU_SCALE& iuScale = m_parentPanel->m_unitsProvider->GetIuScale();
+-
+-    auto metres = [&]( int aIU )
+-    {
+-        return iuScale.IUTomm( aIU ) / 1000.0;
+-    };
+-
+     auto layerOf = [&]( int aCol, PCB_LAYER_ID& aLayer ) -> bool
+     {
+         const wxString name = m_trackPropagationGrid->GetCellValue( aRow, aCol );
+@@ -846,296 +841,73 @@ bool PANEL_SETUP_TUNING_PROFILE_INFO::buildCrossSection( int aRow, FS2D_CROSS_SE
+         return true;
+     };
+ 
+-    PCB_LAYER_ID signalLayer = UNDEFINED_LAYER;
+-    PCB_LAYER_ID topReference = UNDEFINED_LAYER;
+-    PCB_LAYER_ID bottomReference = UNDEFINED_LAYER;
+-
+-    if( !layerOf( TRACK_GRID_SIGNAL_LAYER, signalLayer ) )
+-    {
+-        aError = _( "Signal layer not found in stackup" );
+-        return false;
+-    }
++    aGeometry = IS1_IMPEDANCE::ROW_GEOMETRY();
+ 
+-    layerOf( TRACK_GRID_TOP_REFERENCE, topReference );
+-    layerOf( TRACK_GRID_BOTTOM_REFERENCE, bottomReference );
+-
+-    const BOARD_STACKUP                     stackup = m_parentPanel->GetStackup();
+-    const std::vector<BOARD_STACKUP_ITEM*>& list = stackup.GetList();
+-    const int                               sig = getStackupLayerId( list, signalLayer );
+-    const int topIdx = topReference != UNDEFINED_LAYER ? getStackupLayerId( list, topReference ) : -1;
+-    const int botIdx = bottomReference != UNDEFINED_LAYER ? getStackupLayerId( list, bottomReference ) : -1;
+-
+-    if( sig < 0 )
++    if( !layerOf( TRACK_GRID_SIGNAL_LAYER, aGeometry.Signal ) )
+     {
+         aError = _( "Signal layer not found in stackup" );
+         return false;
+     }
+ 
+-    if( topReference != UNDEFINED_LAYER && ( topIdx < 0 || topIdx >= sig ) )
+-    {
+-        aError = _( "Top reference layer must be above signal layer in board stackup" );
+-        return false;
+-    }
+-
+-    if( bottomReference != UNDEFINED_LAYER && ( botIdx < 0 || botIdx <= sig ) )
+-    {
+-        aError = _( "Bottom reference layer must be below signal layer in board stackup" );
+-        return false;
+-    }
+-
+-    auto isPrepreg = [&]( int aIdx )
+-    {
+-        return aIdx >= 0 && aIdx < (int) list.size() && list[aIdx]->GetType() == BS_ITEM_TYPE_DIELECTRIC
+-               && list[aIdx]->GetTypeName().CmpNoCase( KEY_PREPREG ) == 0;
+-    };
+-
+-    auto material = [&]( int aIdx ) -> FS2D_DIELECTRIC
+-    {
+-        const BOARD_STACKUP_ITEM* item = list[aIdx];
+-        return { 0.0, std::max( 1.0, item->GetEpsilonR( 0 ) ), std::max( 0.0, item->GetLossTangent( 0 ) ) };
+-    };
+-
+-    // The fill of a copper layer's own band (between its tracks): the resin of an adjacent
+-    // prepreg, else the dielectric on aSide.
+-    auto copperFill = [&]( int aIdx, int aSide ) -> FS2D_DIELECTRIC
+-    {
+-        for( int n : { aIdx - 1, aIdx + 1 } )
+-        {
+-            if( isPrepreg( n ) )
+-                return material( n );
+-        }
+-
+-        for( int n = aIdx + aSide; n >= 0 && n < (int) list.size(); n += aSide )
+-        {
+-            if( list[n]->GetType() == BS_ITEM_TYPE_DIELECTRIC )
+-                return material( n );
+-        }
+-
+-        return { 0.0, 1.0, 0.0 };
+-    };
+-
+-    // One side of the track, outward from it: dielectric slabs up to the reference plane (or
+-    // the board's face). A solder mask right on the track's face is its conformal coating.
+-    struct SIDE
+-    {
+-        std::vector<FS2D_DIELECTRIC> Slabs;
+-        bool                         Plane = false;
+-        const BOARD_STACKUP_ITEM*    Mask = nullptr;
+-    };
++    layerOf( TRACK_GRID_TOP_REFERENCE, aGeometry.Top );
++    layerOf( TRACK_GRID_BOTTOM_REFERENCE, aGeometry.Bottom );
+ 
+-    auto walk = [&]( int aStep, int aRefIdx ) -> SIDE
++    auto unit = [&]( int aCol )
+     {
+-        SIDE side;
+-        side.Plane = aRefIdx >= 0;
+-
+-        for( int i = sig + aStep; i >= 0 && i < (int) list.size() && i != aRefIdx; i += aStep )
+-        {
+-            const BOARD_STACKUP_ITEM* item = list[i];
+-
+-            if( !item->IsEnabled() )
+-                continue;
+-
+-            switch( item->GetType() )
+-            {
+-            case BS_ITEM_TYPE_DIELECTRIC:
+-            {
+-                const int n = item->GetSublayersCount();
+-
+-                for( int k = 0; k < n; ++k )
+-                {
+-                    const int sub = aStep > 0 ? k : n - 1 - k;
+-                    side.Slabs.push_back( { metres( item->GetThickness( sub ) ), std::max( 1.0, item->GetEpsilonR( sub ) ),
+-                                            std::max( 0.0, item->GetLossTangent( sub ) ) } );
+-                }
+-
+-                break;
+-            }
+-
+-            case BS_ITEM_TYPE_COPPER:
+-            {
+-                // A copper layer that isn't a reference: its band is mostly resin. An outer one is
+-                // left out (the solder mask lies on the dielectric there).
+-                const bool outer = item->GetBrdLayerId() == F_Cu || item->GetBrdLayerId() == B_Cu;
+-
+-                if( !outer )
+-                {
+-                    FS2D_DIELECTRIC fill = copperFill( i, aStep );
+-                    fill.Thickness = metres( item->GetThickness() );
+-                    side.Slabs.push_back( fill );
+-                }
+-
+-                break;
+-            }
+-
+-            case BS_ITEM_TYPE_SOLDERMASK:
+-                if( side.Slabs.empty() && !side.Plane )
+-                    side.Mask = item;   // on the track's own face: conformal
+-                else
+-                    side.Slabs.push_back( { metres( item->GetThickness() ), std::max( 1.0, item->GetEpsilonR() ),
+-                                            std::max( 0.0, item->GetLossTangent() ) } );
+-
+-                break;
+-
+-            default: break;   // silkscreen, paste
+-            }
+-        }
+-
+-        return side;
++        return std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, aCol ).value_or( 0 ) );
+     };
+ 
+-    const SIDE up = walk( -1, topIdx );   // towards the front
+-    const SIDE down = walk( +1, botIdx );
+-
+-    // The solver's frame has the open face (if any) above the track: a back-side line is seen
+-    // from below.
+-    const bool  backOuter = signalLayer == B_Cu;
+-    const SIDE& below = backOuter ? up : down;
+-    const SIDE& above = backOuter ? down : up;
+-    const bool  outer = signalLayer == F_Cu || signalLayer == B_Cu;
+-
+-    aCs = FS2D_CROSS_SECTION();
+-
+-    for( auto it = below.Slabs.rbegin(); it != below.Slabs.rend(); ++it )
+-        aCs.Layers.push_back( *it );
+-
+-    aCs.TraceY = 0.0;
+-
+-    for( const FS2D_DIELECTRIC& slab : aCs.Layers )
+-        aCs.TraceY += slab.Thickness;
+-
+-    aCs.TraceThickness = metres( list[sig]->GetThickness() );
+-
+-    if( !outer )
+-    {
+-        FS2D_DIELECTRIC band = copperFill( sig, -1 );
+-        band.Thickness = aCs.TraceThickness;
+-        aCs.Layers.push_back( band );
+-    }
+-
+-    for( const FS2D_DIELECTRIC& slab : above.Slabs )
+-        aCs.Layers.push_back( slab );
+-
+-    aCs.BottomPlane = below.Plane;
+-    aCs.TopPlane = above.Plane;
++    aGeometry.Width = unit( TRACK_GRID_TRACK_WIDTH );
++    aGeometry.Gap = unit( TRACK_GRID_TRACK_GAP );
++    aGeometry.CoplanarGap = unit( TRACK_GRID_COPLANAR_GAP );
++    return true;
++}
+ 
+-    if( outer && above.Mask )
+-    {
+-        aCs.MaskThickness = metres( above.Mask->GetThickness() );
+-        aCs.MaskEpsilonR = std::max( 1.0, above.Mask->GetEpsilonR() );
+-        aCs.MaskLossTangent = std::max( 0.0, above.Mask->GetLossTangent() );
+-    }
+ 
+-    const bool differential = m_type->GetSelection() != 0;
+-    aCs.Differential = differential;
+-    aCs.TraceWidth = metres( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, TRACK_GRID_TRACK_WIDTH )
+-                                                  .value_or( 0 ) ) );
+-    aCs.Gap = differential ? metres( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, TRACK_GRID_TRACK_GAP )
+-                                                         .value_or( 0 ) ) )
+-                           : 0.0;
+-    aCs.CoplanarGap = metres( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, TRACK_GRID_COPLANAR_GAP )
+-                                                   .value_or( 0 ) ) );
+-    aCs.Conductivity = 1.0 / RHO;
+-    aCs.Frequency = getLossFrequency();
++// iS1 ECAD Editor: the cross-section and the sizing are IS1_IMPEDANCE's (pcbnew/is1_impedance.cpp),
++// shared with the agent's engine operations.
++bool PANEL_SETUP_TUNING_PROFILE_INFO::buildCrossSection( int aRow, FS2D_CROSS_SECTION& aCs, wxString& aError ) const
++{
++    IS1_IMPEDANCE::ROW_GEOMETRY geometry;
+ 
+-    if( !aCs.BottomPlane && !aCs.TopPlane && aCs.CoplanarGap <= 0.0 )
+-    {
+-        aError = _( "Choose a reference layer, or a coplanar gap for a coplanar line" );
++    if( !rowGeometry( aRow, geometry, aError ) )
+         return false;
+-    }
+ 
+-    return true;
++    return IS1_IMPEDANCE::BuildCrossSection( m_parentPanel->GetStackup(), geometry, m_type->GetSelection() != 0,
++                                             getLossFrequency(), aCs, aError );
+ }
+ 
+ 
+ bool PANEL_SETUP_TUNING_PROFILE_INFO::solveRow( int aRow, CalculationType aType, wxString& aError )
+ {
+-    const EDA_IU_SCALE& iuScale = m_parentPanel->m_unitsProvider->GetIuScale();
+-    FS2D_CROSS_SECTION  cs;
++    IS1_IMPEDANCE::ROW_GEOMETRY geometry;
+ 
+-    if( !buildCrossSection( aRow, cs, aError ) )
++    if( !rowGeometry( aRow, geometry, aError ) )
+         return false;
+ 
+-    const FIELD_SOLVER_2D solver;
+-    FS2D_RESULT           result;
+-    std::string           error;
+-    const double          targetZ = getTargetImpedance();
+-    wxBusyCursor          busy;
+-
+-    if( aType == CalculationType::WIDTH || aType == CalculationType::GAP )
+-    {
+-        if( targetZ <= 0 )
+-        {
+-            aError = _( "Target impedance must be greater than 0" );
+-            return false;
+-        }
+-    }
+-
+-    if( aType == CalculationType::WIDTH )
+-    {
+-        if( cs.Differential && cs.Gap <= 0.0 )
+-        {
+-            // No gap yet: start from the height over the nearest reference plane.
+-            const double h = cs.BottomPlane ? cs.TraceY : 0.0;
+-            double       stack = 0.0;
+-
+-            for( const FS2D_DIELECTRIC& slab : cs.Layers )
+-                stack += slab.Thickness;
+-
+-            const double hTop = cs.TopPlane ? stack - cs.TraceY - cs.TraceThickness : 0.0;
+-            cs.Gap = std::max( 50e-6, ( h > 0.0 && hTop > 0.0 ) ? std::min( h, hTop ) : std::max( h, hTop ) );
+-        }
++    const bool differential = m_type->GetSelection() != 0;
+ 
+-        if( !solver.SynthesizeWidth( cs, targetZ, &result, &error ) )
+-        {
+-            aError = wxString::FromUTF8( error );
+-            return false;
+-        }
+-    }
+-    else if( aType == CalculationType::GAP )
+-    {
+-        if( !cs.Differential )
+-            return true;
++    if( aType == CalculationType::GAP && !differential )
++        return true;
+ 
+-        if( cs.TraceWidth <= 0.0 )
+-        {
+-            aError = _( "Width must be greater than 0 to calculate diff pair gap" );
+-            return false;
+-        }
++    const IS1_IMPEDANCE::SOLVE solve = aType == CalculationType::WIDTH ? IS1_IMPEDANCE::SOLVE::WIDTH
++                                       : aType == CalculationType::GAP ? IS1_IMPEDANCE::SOLVE::GAP
++                                                                       : IS1_IMPEDANCE::SOLVE::ANALYSE;
++    FS2D_RESULT  result;
++    wxBusyCursor busy;
+ 
+-        if( !solver.SynthesizeGap( cs, targetZ, &result, &error ) )
+-        {
+-            aError = wxString::FromUTF8( error );
+-            return false;
+-        }
+-    }
+-    else
++    if( !IS1_IMPEDANCE::SolveRow( m_parentPanel->GetStackup(), geometry, differential, getLossFrequency(),
++                                  getTargetImpedance(), solve, result, aError ) )
+     {
+-        if( cs.TraceWidth <= 0.0 )
+-        {
+-            aError = _( "Width must be greater than 0 to calculate delay" );
+-            return false;
+-        }
+-
+-        result = solver.Analyse( cs );
+-
+-        if( !result.Ok )
+-        {
+-            aError = wxString::FromUTF8( result.Error );
+-            return false;
+-        }
++        return false;
+     }
+ 
+-    m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_WIDTH, iuScale.mmToIU( cs.TraceWidth * 1000.0 ) );
+-
+-    if( cs.Differential )
+-        m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_GAP, iuScale.mmToIU( cs.Gap * 1000.0 ) );
++    m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_WIDTH, geometry.Width );
+ 
+-    // ps/cm from s/m
+-    const double psPerCm = result.DelayPerMetre * 1e12 / 100.0;
+-    m_trackPropagationGrid->SetUnitValue(
+-            aRow, TRACK_GRID_DELAY,
+-            static_cast<int>( EDA_UNIT_UTILS::UI::FromUserUnit( iuScale, EDA_UNITS::PS_PER_CM, psPerCm ) ) );
++    if( differential )
++        m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_GAP, geometry.Gap );
+ 
++    m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_DELAY, geometry.Delay );
+     showRowResult( aRow, result );
+     return true;
+ }
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profile_info.h b/pcbnew/dialogs/panel_setup_tuning_profile_info.h
+index eee971a8..3e3f0206 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profile_info.h
++++ b/pcbnew/dialogs/panel_setup_tuning_profile_info.h
+@@ -31,6 +31,7 @@
+ #include <transline_calculations/microstrip.h>
+ #include <transline_calculations/stripline.h>
+ #include <transline_calculations/field_solver_2d.h>
++#include <is1_impedance.h>
+ #include <widgets/unit_binder.h>
+ #include <board_stackup_manager/board_stackup.h>
+ #include <layer_ids.h>
+@@ -227,6 +228,9 @@ private:
+      */
+     bool buildCrossSection( int aRow, FS2D_CROSS_SECTION& aCs, wxString& aError ) const;
+ 
++    /// The layers and sizes of a grid row
++    bool rowGeometry( int aRow, IS1_IMPEDANCE::ROW_GEOMETRY& aGeometry, wxString& aError ) const;
++
+     /// Solve a grid row with the field solver: synthesize its width (or a pair's gap) for the
+     /// target impedance, or analyse it (DELAY); fills the row's sizes, delay and results.
+     bool solveRow( int aRow, CalculationType aType, wxString& aError );
+diff --git a/pcbnew/is1_impedance.cpp b/pcbnew/is1_impedance.cpp
+new file mode 100644
+index 00000000..44e22a35
+--- /dev/null
++++ b/pcbnew/is1_impedance.cpp
+@@ -0,0 +1,343 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#include <is1_impedance.h>
++
++#include <algorithm>
++
++#include <base_units.h>
++#include <board_stackup_manager/board_stackup.h>
++#include <board_stackup_manager/stackup_predefined_prms.h>
++#include <eda_units.h>
++#include <wx/translation.h>
++
++
++namespace
++{
++
++int stackupIndex( const std::vector<BOARD_STACKUP_ITEM*>& aList, PCB_LAYER_ID aLayer )
++{
++    for( size_t i = 0; i < aList.size(); ++i )
++    {
++        if( aList[i]->GetBrdLayerId() == aLayer )
++            return static_cast<int>( i );
++    }
++
++    return -1;
++}
++
++} // namespace
++
++
++bool IS1_IMPEDANCE::BuildCrossSection( const BOARD_STACKUP& aStackup, const ROW_GEOMETRY& aRow, bool aDifferential,
++                                       double aFrequency, FS2D_CROSS_SECTION& aCs, wxString& aError )
++{
++    auto metres = [&]( int aIU )
++    {
++        return pcbIUScale.IUTomm( aIU ) / 1000.0;
++    };
++
++    const PCB_LAYER_ID signalLayer = aRow.Signal;
++    const PCB_LAYER_ID topReference = aRow.Top;
++    const PCB_LAYER_ID bottomReference = aRow.Bottom;
++
++    if( signalLayer == UNDEFINED_LAYER )
++    {
++        aError = _( "Signal layer not found in stackup" );
++        return false;
++    }
++
++    const BOARD_STACKUP&                    stackup = aStackup;
++    const std::vector<BOARD_STACKUP_ITEM*>& list = stackup.GetList();
++    const int                               sig = stackupIndex( list, signalLayer );
++    const int topIdx = topReference != UNDEFINED_LAYER ? stackupIndex( list, topReference ) : -1;
++    const int botIdx = bottomReference != UNDEFINED_LAYER ? stackupIndex( list, bottomReference ) : -1;
++
++    if( sig < 0 )
++    {
++        aError = _( "Signal layer not found in stackup" );
++        return false;
++    }
++
++    if( topReference != UNDEFINED_LAYER && ( topIdx < 0 || topIdx >= sig ) )
++    {
++        aError = _( "Top reference layer must be above signal layer in board stackup" );
++        return false;
++    }
++
++    if( bottomReference != UNDEFINED_LAYER && ( botIdx < 0 || botIdx <= sig ) )
++    {
++        aError = _( "Bottom reference layer must be below signal layer in board stackup" );
++        return false;
++    }
++
++    auto isPrepreg = [&]( int aIdx )
++    {
++        return aIdx >= 0 && aIdx < (int) list.size() && list[aIdx]->GetType() == BS_ITEM_TYPE_DIELECTRIC
++               && list[aIdx]->GetTypeName().CmpNoCase( KEY_PREPREG ) == 0;
++    };
++
++    auto material = [&]( int aIdx ) -> FS2D_DIELECTRIC
++    {
++        const BOARD_STACKUP_ITEM* item = list[aIdx];
++        return { 0.0, std::max( 1.0, item->GetEpsilonR( 0 ) ), std::max( 0.0, item->GetLossTangent( 0 ) ) };
++    };
++
++    // The fill of a copper layer's own band (between its tracks): the resin of an adjacent
++    // prepreg, else the dielectric on aSide.
++    auto copperFill = [&]( int aIdx, int aSide ) -> FS2D_DIELECTRIC
++    {
++        for( int n : { aIdx - 1, aIdx + 1 } )
++        {
++            if( isPrepreg( n ) )
++                return material( n );
++        }
++
++        for( int n = aIdx + aSide; n >= 0 && n < (int) list.size(); n += aSide )
++        {
++            if( list[n]->GetType() == BS_ITEM_TYPE_DIELECTRIC )
++                return material( n );
++        }
++
++        return { 0.0, 1.0, 0.0 };
++    };
++
++    // One side of the track, outward from it: dielectric slabs up to the reference plane (or
++    // the board's face). A solder mask right on the track's face is its conformal coating.
++    struct SIDE
++    {
++        std::vector<FS2D_DIELECTRIC> Slabs;
++        bool                         Plane = false;
++        const BOARD_STACKUP_ITEM*    Mask = nullptr;
++    };
++
++    auto walk = [&]( int aStep, int aRefIdx ) -> SIDE
++    {
++        SIDE side;
++        side.Plane = aRefIdx >= 0;
++
++        for( int i = sig + aStep; i >= 0 && i < (int) list.size() && i != aRefIdx; i += aStep )
++        {
++            const BOARD_STACKUP_ITEM* item = list[i];
++
++            if( !item->IsEnabled() )
++                continue;
++
++            switch( item->GetType() )
++            {
++            case BS_ITEM_TYPE_DIELECTRIC:
++            {
++                const int n = item->GetSublayersCount();
++
++                for( int k = 0; k < n; ++k )
++                {
++                    const int sub = aStep > 0 ? k : n - 1 - k;
++                    side.Slabs.push_back( { metres( item->GetThickness( sub ) ), std::max( 1.0, item->GetEpsilonR( sub ) ),
++                                            std::max( 0.0, item->GetLossTangent( sub ) ) } );
++                }
++
++                break;
++            }
++
++            case BS_ITEM_TYPE_COPPER:
++            {
++                // A copper layer that isn't a reference: its band is mostly resin. An outer one is
++                // left out (the solder mask lies on the dielectric there).
++                const bool outer = item->GetBrdLayerId() == F_Cu || item->GetBrdLayerId() == B_Cu;
++
++                if( !outer )
++                {
++                    FS2D_DIELECTRIC fill = copperFill( i, aStep );
++                    fill.Thickness = metres( item->GetThickness() );
++                    side.Slabs.push_back( fill );
++                }
++
++                break;
++            }
++
++            case BS_ITEM_TYPE_SOLDERMASK:
++                if( side.Slabs.empty() && !side.Plane )
++                    side.Mask = item;   // on the track's own face: conformal
++                else
++                    side.Slabs.push_back( { metres( item->GetThickness() ), std::max( 1.0, item->GetEpsilonR() ),
++                                            std::max( 0.0, item->GetLossTangent() ) } );
++
++                break;
++
++            default: break;   // silkscreen, paste
++            }
++        }
++
++        return side;
++    };
++
++    const SIDE up = walk( -1, topIdx );   // towards the front
++    const SIDE down = walk( +1, botIdx );
++
++    // The solver's frame has the open face (if any) above the track: a back-side line is seen
++    // from below.
++    const bool  backOuter = signalLayer == B_Cu;
++    const SIDE& below = backOuter ? up : down;
++    const SIDE& above = backOuter ? down : up;
++    const bool  outer = signalLayer == F_Cu || signalLayer == B_Cu;
++
++    aCs = FS2D_CROSS_SECTION();
++
++    for( auto it = below.Slabs.rbegin(); it != below.Slabs.rend(); ++it )
++        aCs.Layers.push_back( *it );
++
++    aCs.TraceY = 0.0;
++
++    for( const FS2D_DIELECTRIC& slab : aCs.Layers )
++        aCs.TraceY += slab.Thickness;
++
++    aCs.TraceThickness = metres( list[sig]->GetThickness() );
++
++    if( !outer )
++    {
++        FS2D_DIELECTRIC band = copperFill( sig, -1 );
++        band.Thickness = aCs.TraceThickness;
++        aCs.Layers.push_back( band );
++    }
++
++    for( const FS2D_DIELECTRIC& slab : above.Slabs )
++        aCs.Layers.push_back( slab );
++
++    aCs.BottomPlane = below.Plane;
++    aCs.TopPlane = above.Plane;
++
++    if( outer && above.Mask )
++    {
++        aCs.MaskThickness = metres( above.Mask->GetThickness() );
++        aCs.MaskEpsilonR = std::max( 1.0, above.Mask->GetEpsilonR() );
++        aCs.MaskLossTangent = std::max( 0.0, above.Mask->GetLossTangent() );
++    }
++
++    const bool differential = aDifferential;
++    aCs.Differential = differential;
++    aCs.TraceWidth = metres( std::max( 0, aRow.Width ) );
++    aCs.Gap = differential ? metres( std::max( 0, aRow.Gap ) ) : 0.0;
++    aCs.CoplanarGap = metres( std::max( 0, aRow.CoplanarGap ) );
++    aCs.Conductivity = COPPER_CONDUCTIVITY;
++    aCs.Frequency = aFrequency > 0.0 ? aFrequency : 1e9;
++
++    if( !aCs.BottomPlane && !aCs.TopPlane && aCs.CoplanarGap <= 0.0 )
++    {
++        aError = _( "Choose a reference layer, or a coplanar gap for a coplanar line" );
++        return false;
++    }
++
++    return true;
++}
++
++
++
++bool IS1_IMPEDANCE::SolveRow( const BOARD_STACKUP& aStackup, ROW_GEOMETRY& aRow, bool aDifferential, double aFrequency,
++                              double aTargetZ, SOLVE aType, FS2D_RESULT& aResult, wxString& aError )
++{
++    const EDA_IU_SCALE& iuScale = pcbIUScale;
++    FS2D_CROSS_SECTION  cs;
++
++    if( !BuildCrossSection( aStackup, aRow, aDifferential, aFrequency, cs, aError ) )
++        return false;
++
++    const FIELD_SOLVER_2D solver;
++    FS2D_RESULT           result;
++    std::string           error;
++    const double          targetZ = aTargetZ;
++
++    if( aType == SOLVE::WIDTH || aType == SOLVE::GAP )
++    {
++        if( targetZ <= 0 )
++        {
++            aError = _( "Target impedance must be greater than 0" );
++            return false;
++        }
++    }
++
++    if( aType == SOLVE::WIDTH )
++    {
++        if( cs.Differential && cs.Gap <= 0.0 )
++        {
++            // No gap yet: start from the height over the nearest reference plane.
++            const double h = cs.BottomPlane ? cs.TraceY : 0.0;
++            double       stack = 0.0;
++
++            for( const FS2D_DIELECTRIC& slab : cs.Layers )
++                stack += slab.Thickness;
++
++            const double hTop = cs.TopPlane ? stack - cs.TraceY - cs.TraceThickness : 0.0;
++            cs.Gap = std::max( 50e-6, ( h > 0.0 && hTop > 0.0 ) ? std::min( h, hTop ) : std::max( h, hTop ) );
++        }
++
++        if( !solver.SynthesizeWidth( cs, targetZ, &result, &error ) )
++        {
++            aError = wxString::FromUTF8( error );
++            return false;
++        }
++    }
++    else if( aType == SOLVE::GAP )
++    {
++        if( !cs.Differential )
++        {
++            aError = _( "Only a differential pair has a gap" );
++            return false;
++        }
++
++        if( cs.TraceWidth <= 0.0 )
++        {
++            aError = _( "Width must be greater than 0 to calculate diff pair gap" );
++            return false;
++        }
++
++        if( !solver.SynthesizeGap( cs, targetZ, &result, &error ) )
++        {
++            aError = wxString::FromUTF8( error );
++            return false;
++        }
++    }
++    else
++    {
++        if( cs.TraceWidth <= 0.0 || ( cs.Differential && cs.Gap <= 0.0 ) )
++        {
++            aError = _( "Width must be greater than 0 to calculate delay" );
++            return false;
++        }
++
++        result = solver.Analyse( cs );
++
++        if( !result.Ok )
++        {
++            aError = wxString::FromUTF8( result.Error );
++            return false;
++        }
++    }
++
++    aRow.Width = iuScale.mmToIU( cs.TraceWidth * 1000.0 );
++
++    if( cs.Differential )
++        aRow.Gap = iuScale.mmToIU( cs.Gap * 1000.0 );
++
++    // ps/cm from s/m
++    const double psPerCm = result.DelayPerMetre * 1e12 / 100.0;
++    aRow.Delay = static_cast<int>( EDA_UNIT_UTILS::UI::FromUserUnit( iuScale, EDA_UNITS::PS_PER_CM, psPerCm ) );
++    aResult = result;
++    return true;
++}
+diff --git a/pcbnew/is1_impedance.h b/pcbnew/is1_impedance.h
+new file mode 100644
+index 00000000..9d81c2e4
+--- /dev/null
++++ b/pcbnew/is1_impedance.h
+@@ -0,0 +1,71 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#ifndef IS1_IMPEDANCE_H
++#define IS1_IMPEDANCE_H
++
++#include <layer_ids.h>
++#include <wx/string.h>
++#include <transline_calculations/field_solver_2d.h>
++
++class BOARD_STACKUP;
++
++/**
++ * iS1 ECAD Editor: one row of an impedance (tuning) profile on the 2D field solver, shared by
++ * Board Setup's Impedance Profiles page and the agent's engine operations: the cross-section of a
++ * signal layer between its reference layers on a stackup, and the synthesis of its sizes.
++ */
++namespace IS1_IMPEDANCE
++{
++
++constexpr double COPPER_CONDUCTIVITY = 1.0 / 1.72e-8;   ///< S/m
++
++struct ROW_GEOMETRY
++{
++    PCB_LAYER_ID Signal = UNDEFINED_LAYER;
++    PCB_LAYER_ID Top = UNDEFINED_LAYER;      ///< reference above; UNDEFINED_LAYER: none
++    PCB_LAYER_ID Bottom = UNDEFINED_LAYER;   ///< reference below; UNDEFINED_LAYER: none
++    int          Width = 0;                  ///< IU
++    int          Gap = 0;                    ///< IU, a pair's gap
++    int          CoplanarGap = 0;            ///< IU, 0: no coplanar ground
++    int          Delay = 0;                  ///< out: the unit delay (KiCad's PS_PER_CM internal units)
++};
++
++enum class SOLVE
++{
++    WIDTH,      ///< the width for the target impedance (a pair keeps its gap, or starts from the height)
++    GAP,        ///< a pair's gap for the target at its width
++    ANALYSE     ///< the sizes as they are
++};
++
++/// The solver's cross-section of a row on aStackup; false with aError when it can't be made.
++bool BuildCrossSection( const BOARD_STACKUP& aStackup, const ROW_GEOMETRY& aRow, bool aDifferential,
++                        double aFrequency, FS2D_CROSS_SECTION& aCs, wxString& aError );
++
++/**
++ * Size (or analyse) a row: aRow's Width, Gap and Delay are updated, aResult is the line's
++ * impedance, effective Dk, delay and loss at aFrequency.
++ */
++bool SolveRow( const BOARD_STACKUP& aStackup, ROW_GEOMETRY& aRow, bool aDifferential, double aFrequency,
++               double aTargetZ, SOLVE aType, FS2D_RESULT& aResult, wxString& aError );
++
++} // namespace IS1_IMPEDANCE
++
++#endif

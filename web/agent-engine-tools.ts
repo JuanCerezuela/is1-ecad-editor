@@ -27,6 +27,7 @@ import { projectSource } from "@/lib/project-source";
 import { hostSaved, hostSaveFailed } from "./host-bridge";
 import { memfsProjectDir } from "@/wasm/constants";
 import { indexedItemNames } from "@/wasm/libs/is1-lazy-libs";
+import { highSpeedTools } from "./agent-high-speed-tools";
 
 type Args = Record<string, unknown>;
 type Json = Record<string, unknown>;
@@ -1079,6 +1080,9 @@ async function importProject(a: Args): Promise<unknown> {
   const uploaded = await uploadProjectFiles([...written].sort((x, y) => order(x) - order(y)));
   return { ...answer, uploaded };
 }
+
+// High-speed design (patch 0012): impedance profiles and signal chains (agent-high-speed-tools.ts).
+ENGINE_TOOLS.push(...highSpeedTools({ engine, need, confirm: (message) => window.confirm(message) }));
 
 export function engineToolSpecs(): ToolSpec[] {
   return ENGINE_TOOLS.map(({ name, description, input_schema, effect }) => ({ name, description, input_schema, effect: effect as Effect }));

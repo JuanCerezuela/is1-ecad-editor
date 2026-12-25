@@ -1,0 +1,1111 @@
+diff --git a/pcbnew/dialogs/panel_setup_signal_chains.cpp b/pcbnew/dialogs/panel_setup_signal_chains.cpp
+index 38b4b83d..2a999242 100644
+--- a/pcbnew/dialogs/panel_setup_signal_chains.cpp
++++ b/pcbnew/dialogs/panel_setup_signal_chains.cpp
+@@ -56,11 +56,19 @@ PANEL_SETUP_SIGNAL_CHAINS::PANEL_SETUP_SIGNAL_CHAINS( wxWindow* aParentWindow, P
+                "Limit: Length or Delay. Min and Max check the chain's length (or delay); chains in the same "
+                "Match Group must not differ by more than the Tolerance.\n"
+                "Add from Net... (or Route > Create Signal Chain in the board editor) follows a net through 2-pin "
+-               "series parts; for a differential pair it makes both chains in one group." ) );
++               "series parts and through connectors whose mate is known (field Mate: J4, or "
++               "other_board.kicad_pcb:J1); for a differential pair it makes both chains in one group. A net of "
++               "another board of the project is written other_board.kicad_pcb:NET." ) );
+     help->SetFont( KIUI::GetInfoFont( this ) );
+     help->Wrap( FromDIP( 720 ) );
+     mainSizer->Add( help, 0, wxEXPAND | wxALL, 5 );
+ 
++    // Where the last chain made here stopped at a connector, and why.
++    m_notes = new wxStaticText( this, wxID_ANY, wxEmptyString );
++    m_notes->SetForegroundColour( wxColour( 0xB0, 0x50, 0x00 ) );
++    m_notes->Hide();
++    mainSizer->Add( m_notes, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 5 );
++
+     m_grid = new WX_GRID( this, wxID_ANY );
+     m_grid->CreateGrid( 0, COL_COUNT );
+     m_grid->SetColLabelValue( COL_NAME, _( "Name" ) );
+@@ -273,7 +281,7 @@ bool PANEL_SETUP_SIGNAL_CHAINS::rowToChain( int aRow, SIGNAL_CHAIN& aChain, wxSt
+ 
+     for( const wxString& net : aChain.m_Nets )
+     {
+-        if( !m_frame->GetBoard()->FindNet( net ) )
++        if( !SIGNAL_CHAINS::NetExists( m_frame->GetBoard(), net ) )
+         {
+             aError = wxString::Format( _( "Signal chain %s: the board has no net %s." ), aChain.m_Name, net );
+             return false;
+@@ -311,6 +319,8 @@ bool PANEL_SETUP_SIGNAL_CHAINS::TransferDataToWindow()
+     for( const SIGNAL_CHAIN& chain : m_frame->GetBoard()->GetDesignSettings().m_SignalChains )
+         appendRow( chain );
+ 
++    showNotes( SIGNAL_CHAINS::TakePendingNotes() );
++
+     // Chains from Route > Create Signal Chain: shown here, kept on OK.
+     for( const SIGNAL_CHAIN& chain : SIGNAL_CHAINS::TakePending() )
+     {
+@@ -441,13 +451,16 @@ void PANEL_SETUP_SIGNAL_CHAINS::onAddFromNet( wxCommandEvent& aEvent )
+ 
+     std::vector<SIGNAL_CHAIN> chains;
+     wxString                  error;
++    wxString                  notes;
+ 
+-    if( !SIGNAL_CHAINS::ChainsFromNet( board, board->FindNet( dlg.GetStringSelection() ), chains, error ) )
++    if( !SIGNAL_CHAINS::ChainsFromNet( board, board->FindNet( dlg.GetStringSelection() ), chains, error, &notes ) )
+     {
+         DisplayErrorMessage( wxGetTopLevelParent( this ), error );
+         return;
+     }
+ 
++    showNotes( notes );
++
+     std::vector<SIGNAL_CHAIN> existing;
+ 
+     for( int row = 0; row < m_grid->GetNumberRows(); ++row )
+@@ -476,6 +489,15 @@ void PANEL_SETUP_SIGNAL_CHAINS::onAddFromNet( wxCommandEvent& aEvent )
+ }
+ 
+ 
++void PANEL_SETUP_SIGNAL_CHAINS::showNotes( const wxString& aNotes )
++{
++    m_notes->SetLabel( aNotes );
++    m_notes->Wrap( FromDIP( 720 ) );
++    m_notes->Show( !aNotes.IsEmpty() );
++    Layout();
++}
++
++
+ void PANEL_SETUP_SIGNAL_CHAINS::onDelete( wxCommandEvent& aEvent )
+ {
+     m_grid->OnDeleteRows(
+diff --git a/pcbnew/dialogs/panel_setup_signal_chains.h b/pcbnew/dialogs/panel_setup_signal_chains.h
+index 57ac15ce..b5bb1b34 100644
+--- a/pcbnew/dialogs/panel_setup_signal_chains.h
++++ b/pcbnew/dialogs/panel_setup_signal_chains.h
+@@ -29,6 +29,7 @@ class PCB_EDIT_FRAME;
+ class WX_GRID;
+ class wxButton;
+ class wxGridEvent;
++class wxStaticText;
+ 
+ /**
+  * iS1 ECAD Editor: Board Setup › Design Rules › Signal Chains. One row per chain: its nets from
+@@ -67,6 +68,8 @@ private:
+     bool parseValue( const wxString& aText, bool aTimeDomain, int& aValue ) const;
+     std::vector<wxString> rowNets( int aRow ) const;
+ 
++    void showNotes( const wxString& aNotes );
++
+     void onAdd( wxCommandEvent& aEvent );
+     void onAddFromNet( wxCommandEvent& aEvent );
+     void onDelete( wxCommandEvent& aEvent );
+@@ -77,6 +80,7 @@ private:
+     wxButton*       m_addButton;
+     wxButton*       m_addFromNetButton;
+     wxButton*       m_deleteButton;
++    wxStaticText*   m_notes = nullptr;
+ };
+ 
+ #endif
+diff --git a/pcbnew/drc/drc_test_provider_matched_length.cpp b/pcbnew/drc/drc_test_provider_matched_length.cpp
+index 1ac04c3e..78cc4b11 100644
+--- a/pcbnew/drc/drc_test_provider_matched_length.cpp
++++ b/pcbnew/drc/drc_test_provider_matched_length.cpp
+@@ -24,6 +24,7 @@
+ #include <drc/drc_test_provider.h>
+ #include <drc/drc_length_report.h>
+ #include <length_delay_calculation/length_delay_calculation.h>
++#include <signal_chains.h>   // iS1 ECAD Editor
+ 
+ #include <connectivity/connectivity_data.h>
+ #include <connectivity/from_to_cache.h>
+@@ -393,6 +394,19 @@ void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION
+             sum.from = sum.to = chain.m_Name;
+     }
+ 
++    // iS1 ECAD Editor: a chain through a connector to another board of the project adds its nets'
++    // routed length there (signal_chains.cpp).
++    for( const auto& [chainIndex, mergedAt] : mergedIndex )
++    {
++        const int64_t remote = SIGNAL_CHAINS::MeasureRemote( m_board, chains[chainIndex].m_Nets );
++
++        if( remote > 0 )
++        {
++            merged[mergedAt].totalRoute += static_cast<double>( remote );
++            merged[mergedAt].total += static_cast<double>( remote );
++        }
++    }
++
+     aConnections = std::move( merged );
+ }
+ 
+diff --git a/pcbnew/signal_chains.cpp b/pcbnew/signal_chains.cpp
+index f2437e79..b2793c09 100644
+--- a/pcbnew/signal_chains.cpp
++++ b/pcbnew/signal_chains.cpp
+@@ -22,59 +22,153 @@
+ 
+ #include <algorithm>
+ #include <map>
++#include <memory>
++#include <mutex>
+ #include <set>
+ 
+ #include <board.h>
+ #include <board_design_settings.h>
+ #include <footprint.h>
++#include <ki_exception.h>
+ #include <netinfo.h>
+ #include <pad.h>
++#include <pcb_field.h>
+ #include <pcb_track.h>
+ #include <zone.h>
+ #include <length_delay_calculation/length_delay_calculation.h>
++#include <pcb_io/pcb_io_mgr.h>
++#include <wx/dir.h>
++#include <wx/filefn.h>
++#include <wx/filename.h>
+ #include <wx/regex.h>
+ #include <wx/translation.h>
+ 
+ 
+-const SIGNAL_CHAIN* SIGNAL_CHAINS::FindChain( const BOARD* aBoard, const wxString& aNetName )
++namespace
+ {
+-    if( !aBoard || aNetName.IsEmpty() )
++
++const wxString REMOTE_SEPARATOR = wxS( ".kicad_pcb:" );
++
++
++/// Another board of the project folder, loaded for its nets and lengths (kept while its file is
++/// unchanged).
++struct LOADED_BOARD
++{
++    time_t                 Modified = 0;
++    wxULongLong            Size = 0;
++    std::shared_ptr<BOARD> Board;
++};
++
++std::mutex                            s_boardsMutex;
++std::map<wxString, LOADED_BOARD>      s_boards;
++
++
++wxString folderOf( const BOARD* aBoard )
++{
++    return wxFileName( aBoard->GetFileName() ).GetPath();
++}
++
++
++wxString fileNameOf( const BOARD* aBoard )
++{
++    return wxFileName( aBoard->GetFileName() ).GetFullName();
++}
++
++
++/// "daughter" or "daughter.kicad_pcb" -> "daughter.kicad_pcb"
++wxString boardFileName( const wxString& aName )
++{
++    wxString name = aName;
++    name.Trim().Trim( false );
++
++    if( !name.Lower().EndsWith( wxS( ".kicad_pcb" ) ) )
++        name << wxS( ".kicad_pcb" );
++
++    return name;
++}
++
++
++/// The board file aFile of aBoard's folder; nullptr with aError when it can't be read.
++std::shared_ptr<BOARD> projectBoard( const BOARD* aBoard, const wxString& aFile, wxString* aError )
++{
++    const wxString   folder = folderOf( aBoard );
++    const wxFileName fn( folder, aFile );
++    const wxString   path = fn.GetFullPath();
++
++    if( folder.IsEmpty() || !fn.FileExists() )
++    {
++        if( aError )
++            *aError = wxString::Format( _( "the board %s is not in the project folder" ), aFile );
++
+         return nullptr;
++    }
+ 
+-    for( const SIGNAL_CHAIN& chain : aBoard->GetDesignSettings().m_SignalChains )
++    const time_t      modified = wxFileModificationTime( path );
++    const wxULongLong size = fn.GetSize();
++
++    std::lock_guard<std::mutex> lock( s_boardsMutex );
++    auto                        it = s_boards.find( path );
++
++    if( it != s_boards.end() && it->second.Modified == modified && it->second.Size == size )
++        return it->second.Board;
++
++    try
+     {
+-        if( std::find( chain.m_Nets.begin(), chain.m_Nets.end(), aNetName ) != chain.m_Nets.end() )
+-            return &chain;
++        std::shared_ptr<BOARD> board( PCB_IO_MGR::Load( PCB_IO_MGR::KICAD_SEXP, path ) );
++
++        if( board )
++        {
++            board->SetFileName( path );
++            s_boards[path] = { modified, size, board };
++        }
++
++        return board;
++    }
++    catch( const IO_ERROR& ioe )
++    {
++        if( aError )
++            *aError = wxString::Format( _( "the board %s could not be read (%s)" ), aFile, ioe.What() );
++    }
++    catch( ... )
++    {
++        if( aError )
++            *aError = wxString::Format( _( "the board %s could not be read" ), aFile );
+     }
+ 
+     return nullptr;
+ }
+ 
+ 
+-void SIGNAL_CHAINS::Measure( BOARD* aBoard, const std::vector<wxString>& aNets, int64_t& aLength, int64_t& aDelay )
++/// The other boards of aBoard's folder (file names).
++std::vector<wxString> siblingBoards( const BOARD* aBoard )
+ {
+-    aLength = 0;
+-    aDelay = 0;
++    std::vector<wxString> names;
++    const wxString        folder = folderOf( aBoard );
+ 
+-    if( !aBoard || aNets.empty() )
+-        return;
++    if( folder.IsEmpty() || !wxDir::Exists( folder ) )
++        return names;
+ 
+-    std::set<int> netCodes;
++    wxDir    dir( folder );
++    wxString name;
+ 
+-    for( const wxString& name : aNets )
++    for( bool ok = dir.GetFirst( &name, wxS( "*.kicad_pcb" ), wxDIR_FILES ); ok; ok = dir.GetNext( &name ) )
+     {
+-        if( NETINFO_ITEM* net = aBoard->FindNet( name ) )
+-        {
+-            if( net->GetNetCode() > 0 )
+-                netCodes.insert( net->GetNetCode() );
+-        }
++        if( name != fileNameOf( aBoard ) && !name.StartsWith( wxS( "_autosave-" ) ) && !name.EndsWith( wxS( "~" ) ) )
++            names.push_back( name );
+     }
+ 
++    std::sort( names.begin(), names.end() );
++    return names;
++}
++
++
++void measureNets( BOARD* aBoard, const std::set<int>& aNetCodes, bool aDelay, int64_t& aLength, int64_t& aDelayOut )
++{
+     std::map<int, std::vector<const BOARD_CONNECTED_ITEM*>> items;
+ 
+     for( PCB_TRACK* track : aBoard->Tracks() )
+     {
+-        if( netCodes.count( track->GetNetCode() ) )
++        if( aNetCodes.count( track->GetNetCode() ) )
+             items[track->GetNetCode()].push_back( track );
+     }
+ 
+@@ -82,7 +176,7 @@ void SIGNAL_CHAINS::Measure( BOARD* aBoard, const std::vector<wxString>& aNets,
+     {
+         for( PAD* pad : fp->Pads() )
+         {
+-            if( netCodes.count( pad->GetNetCode() ) )
++            if( aNetCodes.count( pad->GetNetCode() ) )
+                 items[pad->GetNetCode()].push_back( pad );
+         }
+     }
+@@ -106,12 +200,133 @@ void SIGNAL_CHAINS::Measure( BOARD* aBoard, const std::vector<wxString>& aNets,
+                 lengthItems.emplace_back( lengthItem );
+         }
+ 
+-        LENGTH_DELAY_STATS details = calc->CalculateLengthDetails( lengthItems, opts, nullptr, nullptr,
+-                                                                   LENGTH_DELAY_LAYER_OPT::NO_LAYER_DETAIL,
+-                                                                   LENGTH_DELAY_DOMAIN_OPT::WITH_DELAY_DETAIL );
++        LENGTH_DELAY_STATS details = calc->CalculateLengthDetails(
++                lengthItems, opts, nullptr, nullptr, LENGTH_DELAY_LAYER_OPT::NO_LAYER_DETAIL,
++                aDelay ? LENGTH_DELAY_DOMAIN_OPT::WITH_DELAY_DETAIL : LENGTH_DELAY_DOMAIN_OPT::NO_DELAY_DETAIL );
+         aLength += details.TotalLength();
+-        aDelay += details.TotalDelay();
++
++        if( aDelay )
++            aDelayOut += details.TotalDelay();
++    }
++}
++
++} // namespace
++
++
++bool SIGNAL_CHAINS::SplitRemoteNet( const wxString& aNet, wxString& aBoardFile, wxString& aNetName )
++{
++    const int at = aNet.Find( REMOTE_SEPARATOR );
++
++    if( at == wxNOT_FOUND || at == 0 )
++        return false;
++
++    aBoardFile = aNet.Left( at + REMOTE_SEPARATOR.length() - 1 );
++    aNetName = aNet.Mid( at + REMOTE_SEPARATOR.length() );
++    return !aNetName.IsEmpty();
++}
++
++
++bool SIGNAL_CHAINS::NetExists( BOARD* aBoard, const wxString& aNet )
++{
++    if( !aBoard )
++        return false;
++
++    if( aBoard->FindNet( aNet ) )
++        return true;
++
++    wxString file, name;
++
++    if( !SplitRemoteNet( aNet, file, name ) )
++        return false;
++
++    if( file == fileNameOf( aBoard ) )
++        return aBoard->FindNet( name ) != nullptr;
++
++    std::shared_ptr<BOARD> other = projectBoard( aBoard, file, nullptr );
++    return other && other->FindNet( name );
++}
++
++
++const SIGNAL_CHAIN* SIGNAL_CHAINS::FindChain( const BOARD* aBoard, const wxString& aNetName )
++{
++    if( !aBoard || aNetName.IsEmpty() )
++        return nullptr;
++
++    for( const SIGNAL_CHAIN& chain : aBoard->GetDesignSettings().m_SignalChains )
++    {
++        if( std::find( chain.m_Nets.begin(), chain.m_Nets.end(), aNetName ) != chain.m_Nets.end() )
++            return &chain;
++    }
++
++    return nullptr;
++}
++
++
++void SIGNAL_CHAINS::Measure( BOARD* aBoard, const std::vector<wxString>& aNets, int64_t& aLength, int64_t& aDelay )
++{
++    aLength = 0;
++    aDelay = 0;
++
++    if( !aBoard || aNets.empty() )
++        return;
++
++    std::set<int> netCodes;
++
++    for( const wxString& name : aNets )
++    {
++        if( NETINFO_ITEM* net = aBoard->FindNet( name ) )
++        {
++            if( net->GetNetCode() > 0 )
++                netCodes.insert( net->GetNetCode() );
++        }
++    }
++
++    measureNets( aBoard, netCodes, true, aLength, aDelay );
++    aLength += MeasureRemote( aBoard, aNets );
++}
++
++
++int64_t SIGNAL_CHAINS::MeasureRemote( BOARD* aBoard, const std::vector<wxString>& aNets )
++{
++    if( !aBoard )
++        return 0;
++
++    std::map<wxString, std::vector<wxString>> byBoard;
++
++    for( const wxString& net : aNets )
++    {
++        wxString file, name;
++
++        if( !aBoard->FindNet( net ) && SplitRemoteNet( net, file, name ) && file != fileNameOf( aBoard ) )
++            byBoard[file].push_back( name );
++    }
++
++    int64_t length = 0;
++
++    for( const auto& [file, names] : byBoard )
++    {
++        std::shared_ptr<BOARD> other = projectBoard( aBoard, file, nullptr );
++
++        if( !other )
++            continue;
++
++        std::set<int> netCodes;
++
++        for( const wxString& name : names )
++        {
++            if( NETINFO_ITEM* net = other->FindNet( name ) )
++            {
++                if( net->GetNetCode() > 0 )
++                    netCodes.insert( net->GetNetCode() );
++            }
++        }
++
++        int64_t otherLength = 0, unused = 0;
++        measureNets( other.get(), netCodes, false, otherLength, unused );
++        length += otherLength;
+     }
++
++    return length;
+ }
+ 
+ 
+@@ -133,10 +348,38 @@ void SIGNAL_CHAINS::MeasureOthers( BOARD* aBoard, const SIGNAL_CHAIN& aChain, co
+ namespace
+ {
+ 
+-struct SERIES_EDGE
++/// A node of the walk: a net on one of the boards (0: the board being edited).
++using NODE = int64_t;
++
++constexpr NODE nodeOf( int aBoard, int aNet )
++{
++    return static_cast<NODE>( aBoard ) * 1000000000LL + aNet;
++}
++
++constexpr int boardOf( NODE aNode )
++{
++    return static_cast<int>( aNode / 1000000000LL );
++}
++
++constexpr int netOf( NODE aNode )
+ {
+-    FOOTPRINT* Part;
+-    int        Other;   ///< the net on the part's other pad
++    return static_cast<int>( aNode % 1000000000LL );
++}
++
++
++struct EDGE
++{
++    wxString Part;    ///< the series part's reference, or "J3↔daughter.kicad_pcb:J1" for a connector
++    NODE     Other;   ///< the net on the part's other pad (the mating pin's net)
++};
++
++
++struct WALK_BOARD
++{
++    BOARD*                           Board = nullptr;
++    std::shared_ptr<BOARD>           Keep;     ///< a loaded board of the project
++    wxString                         File;     ///< empty: the board being edited
++    std::map<int, std::vector<PAD*>> Pads;
+ };
+ 
+ 
+@@ -165,11 +408,82 @@ bool looksLikeSupply( BOARD* aBoard, int aNetCode, const std::map<int, std::vect
+     return it != aPads.end() && it->second.size() > 8;
+ }
+ 
++
++/// A connector: a field Mate, a connector reference (J1, P2, X3, CN4, CON5, XS1, XP1) or a
++/// footprint of a Connector library.
++bool isConnector( const FOOTPRINT* aFp )
++{
++    if( aFp->HasField( wxS( "Mate" ) ) )
++        return true;
++
++    static wxRegEx ref( wxS( "^(J|P|X|CN|CON|XS|XP|XJ)[0-9]+$" ), wxRE_ADVANCED | wxRE_ICASE );
++
++    if( ref.Matches( aFp->GetReference() ) )
++        return true;
++
++    return aFp->GetFPID().GetLibNickname().wx_str().Lower().Contains( wxS( "connector" ) );
++}
++
++
++wxString fieldText( const FOOTPRINT* aFp, const wxString& aName )
++{
++    const PCB_FIELD* field = aFp->GetField( aName );
++    wxString         text = field ? field->GetText() : wxString();
++    text.Trim().Trim( false );
++    return text;
++}
++
++
++/// A Mate field: "J4" (same board) or "daughter.kicad_pcb:J1" / "daughter:J1".
++void parseMate( const wxString& aText, wxString& aFile, wxString& aRef )
++{
++    aFile.clear();
++    aRef = aText;
++
++    const int colon = aText.Find( ':', true );
++
++    if( colon != wxNOT_FOUND )
++    {
++        aFile = boardFileName( aText.Left( colon ) );
++        aRef = aText.Mid( colon + 1 );
++    }
++
++    aRef.Trim().Trim( false );
++}
++
++
++/// The pad of aMate that mates with aPad of aConnector: the same number, or reversed.
++PAD* matingPad( const FOOTPRINT* aConnector, const PAD* aPad, const FOOTPRINT* aMate )
++{
++    const wxString pins = fieldText( aConnector, wxS( "Mate Pins" ) ).Lower();
++    wxString       number = aPad->GetNumber();
++
++    if( pins.StartsWith( wxS( "rev" ) ) || pins.StartsWith( wxS( "mirr" ) ) )
++    {
++        long n = 0, highest = 0;
++
++        if( number.ToLong( &n ) )
++        {
++            for( PAD* p : aConnector->Pads() )
++            {
++                long m = 0;
++
++                if( p->GetNumber().ToLong( &m ) )
++                    highest = std::max( highest, m );
++            }
++
++            number = wxString::Format( wxS( "%ld" ), highest + 1 - n );
++        }
++    }
++
++    return aMate->FindPadByNumber( number );
++}
++
+ } // namespace
+ 
+ 
+ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vector<SIGNAL_CHAIN>& aChains,
+-                                   wxString& aError )
++                                   wxString& aError, wxString* aNotes )
+ {
+     aChains.clear();
+ 
+@@ -179,31 +493,217 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+         return false;
+     }
+ 
+-    std::map<int, std::vector<PAD*>> pads;
++    std::vector<WALK_BOARD> boards;
++    std::set<wxString>      notes;
+ 
+-    for( FOOTPRINT* fp : aBoard->Footprints() )
++    // References into it stay valid while boards are added (at most this many).
++    constexpr size_t MAX_BOARDS = 32;
++    boards.reserve( MAX_BOARDS );
++
++    auto addBoard = [&]( BOARD* aWalkBoard, std::shared_ptr<BOARD> aKeep, const wxString& aFile ) -> int
+     {
+-        for( PAD* pad : fp->Pads() )
++        WALK_BOARD wb;
++        wb.Board = aWalkBoard;
++        wb.Keep = std::move( aKeep );
++        wb.File = aFile;
++
++        for( FOOTPRINT* fp : aWalkBoard->Footprints() )
+         {
+-            if( pad->GetNetCode() > 0 )
+-                pads[pad->GetNetCode()].push_back( pad );
++            for( PAD* pad : fp->Pads() )
++            {
++                if( pad->GetNetCode() > 0 )
++                    wb.Pads[pad->GetNetCode()].push_back( pad );
++            }
+         }
+-    }
+ 
+-    // The 2-pin series parts on a net: footprints whose pads with nets are on exactly two nets, one
+-    // pad each (a resistor, a capacitor, a ferrite bead, a jumper).
+-    auto seriesEdges = [&]( int aNetCode )
++        boards.push_back( std::move( wb ) );
++        return static_cast<int>( boards.size() ) - 1;
++    };
++
++    addBoard( aBoard, nullptr, wxEmptyString );
++    const wxString ownFile = fileNameOf( aBoard );
++
++    // The walk's index of a board of the project (loaded when first needed); -1 with aWhy.
++    auto boardIndex = [&]( const wxString& aFile, wxString* aWhy ) -> int
++    {
++        if( aFile.IsEmpty() || aFile == ownFile )
++            return 0;
++
++        for( size_t i = 1; i < boards.size(); ++i )
++        {
++            if( boards[i].File == aFile )
++                return static_cast<int>( i );
++        }
++
++        if( boards.size() >= MAX_BOARDS )
++        {
++            if( aWhy )
++                *aWhy = _( "the project has too many boards to follow" );
++
++            return -1;
++        }
++
++        std::shared_ptr<BOARD> other = projectBoard( aBoard, aFile, aWhy );
++
++        if( !other )
++            return -1;
++
++        return addBoard( other.get(), other, aFile );
++    };
++
++    auto fileOf = [&]( int aIdx ) -> wxString
+     {
+-        std::vector<SERIES_EDGE> edges;
+-        std::set<FOOTPRINT*>     seen;
++        return aIdx == 0 ? ownFile : boards[aIdx].File;
++    };
++
++    auto netName = [&]( NODE aNode ) -> wxString
++    {
++        const WALK_BOARD& wb = boards[boardOf( aNode )];
++        NETINFO_ITEM*     net = wb.Board->FindNet( netOf( aNode ) );
++
++        if( !net )
++            return wxString();
+ 
+-        for( PAD* pad : pads[aNetCode] )
++        return wb.File.IsEmpty() ? net->GetNetname() : wb.File + wxS( ":" ) + net->GetNetname();
++    };
++
++    auto partName = [&]( int aIdx, const FOOTPRINT* aFp ) -> wxString
++    {
++        return aIdx == 0 ? aFp->GetReference() : boards[aIdx].File + wxS( ":" ) + aFp->GetReference();
++    };
++
++    // The mating connector of aFp (on board aIdx): its Mate field, or a connector of this board or
++    // of another board of the folder that names it. nullptr with aWhy.
++    auto findMate = [&]( int aIdx, const FOOTPRINT* aFp, int& aMateIdx, wxString& aWhy ) -> FOOTPRINT*
++    {
++        const wxString mate = fieldText( aFp, wxS( "Mate" ) );
++
++        if( !mate.IsEmpty() )
+         {
+-            FOOTPRINT* fp = pad->GetParentFootprint();
++            wxString file, ref;
++            parseMate( mate, file, ref );
++
++            // "J4" is on the connector's own board.
++            aMateIdx = file.IsEmpty() ? aIdx : boardIndex( file, &aWhy );
++
++            if( aMateIdx < 0 )
++                return nullptr;
++
++            if( FOOTPRINT* fp = boards[aMateIdx].Board->FindFootprintByReference( ref ) )
++                return fp;
++
++            aWhy = wxString::Format( _( "its mate %s (field Mate) is not on %s" ), ref, fileOf( aMateIdx ) );
++            return nullptr;
++        }
++
++        // A connector that names this one: on the same board, then on the other boards of the folder.
++        auto namesThis = [&]( const FOOTPRINT* aOther, int aOtherIdx )
++        {
++            wxString file, ref;
++            parseMate( fieldText( aOther, wxS( "Mate" ) ), file, ref );
++
++            if( ref != aFp->GetReference() )
++                return false;
++
++            return file.IsEmpty() ? aOtherIdx == aIdx : file == fileOf( aIdx );
++        };
++
++        std::vector<wxString> files = siblingBoards( aBoard );
++        files.insert( files.begin(), ownFile );
++
++        for( const wxString& file : files )
++        {
++            const int idx = boardIndex( file, nullptr );
++
++            if( idx < 0 )
++                continue;
++
++            for( FOOTPRINT* other : boards[idx].Board->Footprints() )
++            {
++                if( other != aFp && other->HasField( wxS( "Mate" ) ) && namesThis( other, idx ) )
++                {
++                    aMateIdx = idx;
++                    return other;
++                }
++            }
++        }
++
++        aWhy = _( "its mating connector is not known in the project: give it the field Mate (e.g. J4 on this "
++                  "board, or other_board.kicad_pcb:J1)" );
++        return nullptr;
++    };
++
++    auto edgesOf = [&]( NODE aNode ) -> std::vector<EDGE>
++    {
++        const int         idx = boardOf( aNode );
++        const int         code = netOf( aNode );
++        WALK_BOARD&       wb = boards[idx];
++        std::vector<EDGE> edges;
++        std::set<const FOOTPRINT*> seen;
++        std::set<NODE>             reached;
++
++        const std::vector<PAD*> padsOnNet = wb.Pads[code];
++
++        for( PAD* pad : padsOnNet )
++        {
++            const FOOTPRINT* fp = pad->GetParentFootprint();
+ 
+             if( !fp || !seen.insert( fp ).second )
+                 continue;
+ 
++            if( isConnector( fp ) )
++            {
++                // Its pins of this net (usually one).
++                for( PAD* pin : fp->Pads() )
++                {
++                    if( pin->GetNetCode() != code )
++                        continue;
++
++                    int        mateIdx = -1;
++                    wxString   why;
++                    FOOTPRINT* mate = findMate( idx, fp, mateIdx, why );
++                    WALK_BOARD& mb = boards[std::max( 0, mateIdx )];   // (boards may have grown)
++
++                    if( !mate )
++                    {
++                        notes.insert( wxString::Format( _( "The chain stops at %s pin %s (net %s): %s." ),
++                                                        partName( idx, fp ), pin->GetNumber(),
++                                                        netName( aNode ), why ) );
++                        continue;
++                    }
++
++                    PAD* matePad = matingPad( fp, pin, mate );
++
++                    if( !matePad || matePad->GetNetCode() <= 0 )
++                    {
++                        notes.insert( wxString::Format( _( "The chain stops at %s pin %s (net %s): pin %s of its mate "
++                                                           "%s is not connected." ),
++                                                        partName( idx, fp ), pin->GetNumber(), netName( aNode ),
++                                                        matePad ? matePad->GetNumber() : pin->GetNumber(),
++                                                        partName( mateIdx, mate ) ) );
++                        continue;
++                    }
++
++                    if( looksLikeSupply( mb.Board, matePad->GetNetCode(), mb.Pads ) )
++                        continue;
++
++                    const NODE other = nodeOf( mateIdx, matePad->GetNetCode() );
++
++                    if( other != aNode && reached.insert( other ).second )
++                    {
++                        // The same name whichever side the walk came from: the open board's (or the
++                        // first loaded board's) connector first, "J1↔daughter.kicad_pcb:J2".
++                        const wxString here = partName( idx, fp ), there = partName( mateIdx, mate );
++                        const wxString pair = idx <= mateIdx ? here + wxS( "↔" ) + there : there + wxS( "↔" ) + here;
++                        edges.push_back( { pair, other } );
++                    }
++                }
++
++                continue;
++            }
++
++            // The 2-pin series parts on a net: footprints whose pads with nets are on exactly two
++            // nets, one pad each (a resistor, a capacitor, a ferrite bead, a jumper).
+             std::vector<PAD*> connected;
+ 
+             for( PAD* p : fp->Pads() )
+@@ -215,25 +715,19 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+             if( connected.size() != 2 || connected[0]->GetNetCode() == connected[1]->GetNetCode() )
+                 continue;
+ 
+-            const int other = connected[0]->GetNetCode() == aNetCode ? connected[1]->GetNetCode()
+-                                                                      : connected[0]->GetNetCode();
++            const int otherNet = connected[0]->GetNetCode() == code ? connected[1]->GetNetCode()
++                                                                     : connected[0]->GetNetCode();
+ 
+-            if( !looksLikeSupply( aBoard, other, pads ) )
+-                edges.push_back( { fp, other } );
++            if( !looksLikeSupply( wb.Board, otherNet, wb.Pads ) && reached.insert( nodeOf( idx, otherNet ) ).second )
++                edges.push_back( { partName( idx, fp ), nodeOf( idx, otherNet ) } );
+         }
+ 
+         return edges;
+     };
+ 
+-    auto netName = [&]( int aNetCode ) -> wxString
++    auto hasPinType = [&]( NODE aNode, std::initializer_list<const wchar_t*> aTypes )
+     {
+-        NETINFO_ITEM* net = aBoard->FindNet( aNetCode );
+-        return net ? net->GetNetname() : wxString();
+-    };
+-
+-    auto hasPinType = [&]( int aNetCode, std::initializer_list<const wchar_t*> aTypes )
+-    {
+-        for( PAD* pad : pads[aNetCode] )
++        for( PAD* pad : boards[boardOf( aNode )].Pads[netOf( aNode )] )
+         {
+             for( const wchar_t* type : aTypes )
+             {
+@@ -247,27 +741,29 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+ 
+     auto chainOf = [&]( NETINFO_ITEM* aStart, SIGNAL_CHAIN& aChain ) -> bool
+     {
+-        if( looksLikeSupply( aBoard, aStart->GetNetCode(), pads ) )
++        if( looksLikeSupply( aBoard, aStart->GetNetCode(), boards[0].Pads ) )
+         {
+             aError = wxString::Format( _( "Net %s looks like a supply or ground net." ), aStart->GetNetname() );
+             return false;
+         }
+ 
+-        // The nets reachable through series parts, at most 32.
+-        std::map<int, std::vector<SERIES_EDGE>> graph;
+-        std::vector<int>                        queue = { aStart->GetNetCode() };
++        const NODE start = nodeOf( 0, aStart->GetNetCode() );
++
++        // The nets reachable through series parts and mated connectors, at most 48.
++        std::map<NODE, std::vector<EDGE>> graph;
++        std::vector<NODE>                 queue = { start };
+ 
+-        while( !queue.empty() && graph.size() < 32 )
++        while( !queue.empty() && graph.size() < 48 )
+         {
+-            const int net = queue.back();
++            const NODE net = queue.back();
+             queue.pop_back();
+ 
+             if( graph.count( net ) )
+                 continue;
+ 
+-            graph[net] = seriesEdges( net );
++            graph[net] = edgesOf( net );
+ 
+-            for( const SERIES_EDGE& edge : graph[net] )
++            for( const EDGE& edge : graph[net] )
+             {
+                 if( !graph.count( edge.Other ) )
+                     queue.push_back( edge.Other );
+@@ -280,8 +776,8 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+             {
+                 wxString parts;
+ 
+-                for( const SERIES_EDGE& edge : edges )
+-                    parts << ( parts.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) << edge.Part->GetReference();
++                for( const EDGE& edge : edges )
++                    parts << ( parts.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) << edge.Part;
+ 
+                 aError = wxString::Format( _( "Net %s branches to %zu series parts (%s): a signal chain is one "
+                                               "path from driver to receiver." ),
+@@ -290,44 +786,48 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+             }
+         }
+ 
+-        if( graph[aStart->GetNetCode()].empty() )
++        if( graph[start].empty() )
+         {
+-            aError = wxString::Format( _( "Net %s has no 2-pin series part (resistor, capacitor) to another "
+-                                          "signal net." ),
++            aError = wxString::Format( _( "Net %s has no 2-pin series part (resistor, capacitor) or mated connector "
++                                          "to another signal net." ),
+                                        aStart->GetNetname() );
++
++            for( const wxString& note : notes )
++                aError << wxS( "\n" ) << note;
++
+             return false;
+         }
+ 
+         // One end, then the path from it.
+-        int end = aStart->GetNetCode();
+-        int previous = -1;
++        NODE end = start;
++        NODE previous = -1;
+ 
+         for( size_t guard = 0; guard < graph.size(); ++guard )
+         {
+-            int next = -1;
++            NODE next = -1;
+ 
+-            for( const SERIES_EDGE& edge : graph[end] )
++            for( const EDGE& edge : graph[end] )
+             {
+                 if( edge.Other != previous )
+                     next = edge.Other;
+             }
+ 
+-            if( next < 0 || next == aStart->GetNetCode() )
++            if( next < 0 || next == start )
+                 break;
+ 
+             previous = end;
+             end = next;
+         }
+ 
+-        std::vector<int>        nets = { end };
+-        std::vector<FOOTPRINT*> parts;
++        std::vector<NODE>     nets = { end };
++        std::vector<wxString> parts;
+         previous = -1;
+ 
+         for( size_t guard = 0; guard < graph.size(); ++guard )
+         {
+-            const SERIES_EDGE* step = nullptr;
++            const EDGE* step = nullptr;
+ 
+-            for( const SERIES_EDGE& edge : graph[nets.back()] )
++            for( const EDGE& edge : graph[nets.back()] )
+             {
+                 if( edge.Other != previous && std::find( nets.begin(), nets.end(), edge.Other ) == nets.end() )
+                     step = &edge;
+@@ -355,13 +855,18 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+ 
+         aChain = SIGNAL_CHAIN();
+ 
+-        for( int net : nets )
++        for( NODE net : nets )
+             aChain.m_Nets.push_back( netName( net ) );
+ 
+-        for( FOOTPRINT* part : parts )
+-            aChain.m_Parts.push_back( part->GetReference() );
++        aChain.m_Parts = parts;
++
++        wxString base = aChain.m_Nets.front();
++        wxString file, name;
++
++        if( SplitRemoteNet( base, file, name ) )
++            base = name;
+ 
+-        aChain.m_Name = UniqueName( aBoard, aChains, aChain.m_Nets.front() );
++        aChain.m_Name = UniqueName( aBoard, aChains, base );
+         return true;
+     };
+ 
+@@ -401,6 +906,14 @@ bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vecto
+             c.m_Group = group;
+     }
+ 
++    if( aNotes )
++    {
++        aNotes->clear();
++
++        for( const wxString& note : notes )
++            *aNotes << ( aNotes->IsEmpty() ? wxString() : wxString( wxS( "\n" ) ) ) << note;
++    }
++
+     return true;
+ }
+ 
+@@ -439,11 +952,21 @@ wxString SIGNAL_CHAINS::UniqueName( const BOARD* aBoard, const std::vector<SIGNA
+ 
+ 
+ static std::vector<SIGNAL_CHAIN> s_pendingChains;
++static wxString                  s_pendingNotes;
+ 
+ 
+-void SIGNAL_CHAINS::SetPending( const std::vector<SIGNAL_CHAIN>& aChains )
++void SIGNAL_CHAINS::SetPending( const std::vector<SIGNAL_CHAIN>& aChains, const wxString& aNotes )
+ {
+     s_pendingChains = aChains;
++    s_pendingNotes = aNotes;
++}
++
++
++wxString SIGNAL_CHAINS::TakePendingNotes()
++{
++    wxString notes;
++    notes.swap( s_pendingNotes );
++    return notes;
+ }
+ 
+ 
+diff --git a/pcbnew/signal_chains.h b/pcbnew/signal_chains.h
+index ce00dd08..35583e7c 100644
+--- a/pcbnew/signal_chains.h
++++ b/pcbnew/signal_chains.h
+@@ -40,9 +40,25 @@ namespace SIGNAL_CHAINS
+ /// The chain a net belongs to, or nullptr.
+ const SIGNAL_CHAIN* FindChain( const BOARD* aBoard, const wxString& aNetName );
+ 
+-/// The routed length (IU) and delay (attoseconds) of the given nets together.
++/// The routed length (IU) and delay (attoseconds) of the given nets together. A net of another
++/// board of the project ("<board file>:<net>") adds its length on that board (no delay: that board's
++/// own time-domain settings are not loaded).
+ void Measure( BOARD* aBoard, const std::vector<wxString>& aNets, int64_t& aLength, int64_t& aDelay );
+ 
++/// The length (IU) of the chain's nets on other boards of the project (what DRC adds to the nets
++/// it measures on this board).
++int64_t MeasureRemote( BOARD* aBoard, const std::vector<wxString>& aNets );
++
++/**
++ * A net of another board in a chain is written "<board file>:<net>", e.g.
++ * "daughter.kicad_pcb:/USB_D+": the board file in the same folder as this board.
++ * @return true (with the file and the net's name) for such a net.
++ */
++bool SplitRemoteNet( const wxString& aNet, wxString& aBoardFile, wxString& aNetName );
++
++/// A net of this board, or of another board of the project that has it.
++bool NetExists( BOARD* aBoard, const wxString& aNet );
++
+ /// The length and delay of the chain's nets except aExcept (what the length tuner adds to a net).
+ void MeasureOthers( BOARD* aBoard, const SIGNAL_CHAIN& aChain, const wxString& aExcept, int64_t& aLength,
+                     int64_t& aDelay );
+@@ -52,18 +68,29 @@ void MeasureOthers( BOARD* aBoard, const SIGNAL_CHAIN& aChain, const wxString& a
+  * driver (a net with an output pin, else the end found first) to the receiver. For a net of a
+  * differential pair, the chains of both nets, in one matched-length group named after the pair.
+  * Nets that look like supplies (zones, power names, many pads) end the walk.
++ *
++ * Connectors (references J, P, X, CN, CON..., footprints of a Connector library or with a "Mate"
++ * field) are followed to their mating connector when it is known in the project: the connector's
++ * field "Mate" names it ("J4" on this board, a cable; "daughter.kicad_pcb:J1" on another board of
++ * the project folder), or a connector of another board names this one in its own Mate field. The
++ * mating pin has the same number (field "Mate Pins" = "reverse": pin n mates with pin N+1-n). A
++ * connector whose mate is not known ends the chain; aNotes then says where and why.
+  * @return false with aError when no chain can be made (no series part, a branch).
+  */
+-bool ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vector<SIGNAL_CHAIN>& aChains, wxString& aError );
++bool ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vector<SIGNAL_CHAIN>& aChains, wxString& aError,
++                    wxString* aNotes = nullptr );
+ 
+ /// A chain name not used yet, from aBase.
+ wxString UniqueName( const BOARD* aBoard, const std::vector<SIGNAL_CHAIN>& aMore, const wxString& aBase );
+ 
+ /// Chains made by the wizard in the board editor, for the Signal Chains page of Board Setup to show
+ /// (and add when the dialog's OK is pressed).
+-void SetPending( const std::vector<SIGNAL_CHAIN>& aChains );
++void SetPending( const std::vector<SIGNAL_CHAIN>& aChains, const wxString& aNotes = wxEmptyString );
+ std::vector<SIGNAL_CHAIN> TakePending();
+ 
++/// Where the wizard's chains stopped at a connector, and why (taken once).
++wxString TakePendingNotes();
++
+ } // namespace SIGNAL_CHAINS
+ 
+ #endif
+diff --git a/pcbnew/tools/board_editor_control.cpp b/pcbnew/tools/board_editor_control.cpp
+index ca735c52..3c0c9fc9 100644
+--- a/pcbnew/tools/board_editor_control.cpp
++++ b/pcbnew/tools/board_editor_control.cpp
+@@ -623,17 +623,19 @@ int BOARD_EDITOR_CONTROL::CreateSignalChain( const TOOL_EVENT& aEvent )
+ 
+     std::vector<SIGNAL_CHAIN> chains;
+     wxString                  error;
++    wxString                  notes;
+ 
+-    if( !SIGNAL_CHAINS::ChainsFromNet( board(), net, chains, error ) )
++    if( !SIGNAL_CHAINS::ChainsFromNet( board(), net, chains, error, &notes ) )
+     {
+         DisplayErrorMessage( frame, error );
+         return 0;
+     }
+ 
+-    // Shown on Board Setup's Signal Chains page, kept with OK.
+-    SIGNAL_CHAINS::SetPending( chains );
++    // Shown on Board Setup's Signal Chains page, kept with OK (with where it stopped at a connector).
++    SIGNAL_CHAINS::SetPending( chains, notes );
+     frame->ShowBoardSetupDialog( _( "Signal Chains" ) );
+     SIGNAL_CHAINS::TakePending();
++    SIGNAL_CHAINS::TakePendingNotes();
+     return 0;
+ }
+ 

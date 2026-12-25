@@ -1,0 +1,2474 @@
+diff --git a/pcbnew/board_design_settings.cpp b/pcbnew/board_design_settings.cpp
+index f769089..5d8fc8b 100644
+--- a/pcbnew/board_design_settings.cpp
++++ b/pcbnew/board_design_settings.cpp
+@@ -208,7 +208,9 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
+     m_DRCSeverities[DRCE_NONMIRRORED_TEXT_ON_BACK_LAYER] = RPT_SEVERITY_WARNING;
+ 
+     m_DRCSeverities[DRCE_MISSING_TUNING_PROFILE] = RPT_SEVERITY_WARNING;
+-    m_DRCSeverities[DRCE_TUNING_PROFILE_IMPLICIT_RULES] = RPT_SEVERITY_IGNORE;
++    // iS1 ECAD Editor: a track whose width (or a pair whose gap) differs from its net class's
++    // impedance profile on its layer is an error (KiCad: ignored, the profile only sizes the router).
++    m_DRCSeverities[DRCE_TUNING_PROFILE_IMPLICIT_RULES] = RPT_SEVERITY_ERROR;
+ 
+     m_DRCSeverities[DRCE_TRACK_NOT_CENTERED_ON_VIA] = RPT_SEVERITY_IGNORE;
+ 
+diff --git a/pcbnew/dialogs/dialog_board_setup.cpp b/pcbnew/dialogs/dialog_board_setup.cpp
+index 4598b49..21ec2b0 100644
+--- a/pcbnew/dialogs/dialog_board_setup.cpp
++++ b/pcbnew/dialogs/dialog_board_setup.cpp
+@@ -116,6 +116,30 @@ DIALOG_BOARD_SETUP::DIALOG_BOARD_SETUP( PCB_EDIT_FRAME* aFrame, wxWindow* aParen
+                 return new PANEL_SETUP_BOARD_STACKUP( aParent, m_frame, m_layers, m_boardFinish );
+             },  _( "Physical Stackup" ) );
+ 
++    // iS1 ECAD Editor: the tuning profiles (impedance profiles, from the 2D field solver of the
++    // physical stackup) next to the stackup they are computed from.
++    m_tuningProfilesPage = m_treebook->GetPageCount();
++    m_treebook->AddLazySubPage(
++            [this]( wxWindow* aParent ) -> wxWindow*
++            {
++                BOARD* board = m_frame->GetBoard();
++                auto*  panel = new PANEL_SETUP_TUNING_PROFILES( aParent, m_frame, board,
++                                                                m_frame->Prj().GetProjectFile().TuningProfileParameters() );
++
++                // The solver uses the stackup as edited on its page, before the dialog is closed.
++                panel->SetStackupProvider(
++                        [this]( BOARD_STACKUP& aStackup ) -> bool
++                        {
++                            auto* stackupPage = static_cast<PANEL_SETUP_BOARD_STACKUP*>(
++                                    m_treebook->GetResolvedPage( m_physicalStackupPage ) );
++
++                            return stackupPage && stackupPage->GetEditedStackup( aStackup );
++                        } );
++
++                return panel;
++            },
++            _( "Impedance Profiles" ) );
++
+     m_boardFinishPage = m_treebook->GetPageCount();
+     m_treebook->AddLazySubPage(
+             [this]( wxWindow* aParent ) -> wxWindow*
+@@ -196,16 +220,6 @@ DIALOG_BOARD_SETUP::DIALOG_BOARD_SETUP( PCB_EDIT_FRAME* aFrame, wxWindow* aParen
+                                                         bds.m_SkewMeanderSettings );
+             }, _( "Length-tuning Patterns" ) );
+ 
+-    m_tuningProfilesPage = m_treebook->GetPageCount();
+-    m_treebook->AddLazySubPage(
+-            [this]( wxWindow* aParent ) -> wxWindow*
+-            {
+-                BOARD* board = m_frame->GetBoard();
+-                return new PANEL_SETUP_TUNING_PROFILES( aParent, m_frame, board,
+-                                                        m_frame->Prj().GetProjectFile().TuningProfileParameters() );
+-            },
+-            _( "Tuning Profiles" ) );
+-
+     m_netclassesPage = m_treebook->GetPageCount();
+     m_treebook->AddLazySubPage(
+             [this]( wxWindow* aParent ) -> wxWindow*
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index a482581..91c1b87 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -783,6 +783,7 @@ set ( COMMON_TRANSLINE_CALCULATION_SRCS
+     transline_calculations/coupled_microstrip.cpp
+     transline_calculations/stripline.cpp
+     transline_calculations/coupled_stripline.cpp
++    transline_calculations/field_solver_2d.cpp   # iS1 ECAD Editor: impedance profiles
+     )
+ 
+ set( COMMON_IMPORT_GFX_SRCS
+diff --git a/common/project/tuning_profiles.cpp b/common/project/tuning_profiles.cpp
+index 8acc0d3..26e7128 100644
+--- a/common/project/tuning_profiles.cpp
++++ b/common/project/tuning_profiles.cpp
+@@ -83,6 +83,10 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+             layer_json["diff_pair_gap"] = trackEntry.m_diffPairGap;
+             layer_json["delay"] = trackEntry.m_delay;
+ 
++            // iS1 ECAD Editor: coplanar ground of the impedance field solver (absent: none)
++            if( trackEntry.m_coplanarGap > 0 )
++                layer_json["is1_coplanar_gap"] = trackEntry.m_coplanarGap;
++
+             layer_entries.push_back( layer_json );
+         }
+ 
+@@ -93,13 +97,17 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+             saveViaOverrideConfigurationLine( via_overrides, viaOverride );
+         }
+ 
+-        const nlohmann::json item_json = { { "profile_name", item.m_ProfileName.ToUTF8() },
+-                                           { "type", static_cast<int>( item.m_Type ) },
+-                                           { "target_impedance", item.m_TargetImpedance },
+-                                           { "enable_time_domain_tuning", item.m_EnableTimeDomainTuning },
+-                                           { "layer_entries", layer_entries },
+-                                           { "via_prop_delay", item.m_ViaPropagationDelay },
+-                                           { "via_overrides", via_overrides } };
++        nlohmann::json item_json = { { "profile_name", item.m_ProfileName.ToUTF8() },
++                                     { "type", static_cast<int>( item.m_Type ) },
++                                     { "target_impedance", item.m_TargetImpedance },
++                                     { "enable_time_domain_tuning", item.m_EnableTimeDomainTuning },
++                                     { "layer_entries", layer_entries },
++                                     { "via_prop_delay", item.m_ViaPropagationDelay },
++                                     { "via_overrides", via_overrides } };
++
++        // iS1 ECAD Editor: the frequency of the loss estimate (absent: 1 GHz)
++        if( item.m_LossFrequency != 1e9 )
++            item_json["is1_loss_frequency"] = item.m_LossFrequency;
+ 
+         json_array.push_back( item_json );
+     };
+@@ -133,6 +141,10 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+             trackEntry.m_width = layerEntry["width"];
+             trackEntry.m_diffPairGap = layerEntry["diff_pair_gap"];
+             trackEntry.m_delay = layerEntry["delay"];
++
++            if( layerEntry.contains( "is1_coplanar_gap" ) && layerEntry["is1_coplanar_gap"].is_number() )
++                trackEntry.m_coplanarGap = layerEntry["is1_coplanar_gap"];
++
+             trackEntry.m_enableTimeDomainTuning = enableTimeDomainTuning;
+ 
+             trackEntries.push_back( trackEntry );
+@@ -158,6 +170,9 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+                              std::move( viaOverrides ),
+                              std::move( trackEntriesMap ) };
+ 
++        if( entry.contains( "is1_loss_frequency" ) && entry["is1_loss_frequency"].is_number() )
++            item.m_LossFrequency = entry["is1_loss_frequency"];
++
+         return item;
+     };
+ 
+diff --git a/common/transline_calculations/field_solver_2d.cpp b/common/transline_calculations/field_solver_2d.cpp
+new file mode 100644
+index 0000000..e6c5653
+--- /dev/null
++++ b/common/transline_calculations/field_solver_2d.cpp
+@@ -0,0 +1,1181 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include <transline_calculations/field_solver_2d.h>
++
++#include <algorithm>
++#include <cmath>
++#include <functional>
++#include <numeric>
++
++
++namespace
++{
++constexpr double EPS0 = 8.8541878128e-12;   // F/m
++constexpr double MU0 = 1.25663706212e-6;    // H/m
++constexpr double C_LIGHT = 299792458.0;     // m/s
++constexpr double NP_TO_DB = 8.685889638065035;
++
++
++struct RECT
++{
++    double X0, X1, Y0, Y1;
++};
++
++
++struct PAINT
++{
++    RECT   Area;
++    double EpsilonR;
++    double LossTangent;
++};
++
++
++/**
++ * Half of the cross-section (x >= 0; the symmetry plane is x = 0), as rectangles and lines.
++ * Every coordinate that becomes a mesh line is emitted in a fixed order (RawKeysX/Y), so that
++ * a slightly changed geometry (conductor recession for the loss) maps onto the same mesh.
++ */
++struct HALF_GEOMETRY
++{
++    std::vector<RECT>   Signals;            // potential 1
++    std::vector<RECT>   Grounds;            // potential 0
++    std::vector<PAINT>  Paints;             // painted over the layers, in order
++    std::vector<double> LayerY;             // interfaces, bottom up (size = layers + 1)
++    std::vector<FS2D_DIELECTRIC> Layers;
++
++    bool   BottomPlane = false;
++    bool   TopPlane = false;
++    double BottomPlaneY = 0.0;
++    double TopPlaneY = 0.0;
++    double XMax = 0.0;                      // far side of the domain
++    double YMin = 0.0;                      // bottom of the domain
++    double YMax = 0.0;                      // top of the domain
++
++    std::vector<double> RawKeysX;
++    std::vector<double> RawKeysY;
++    double              FineSize = 0.0;     // the mesh's cell size at the key lines
++};
++
++
++double stackHeight( const FS2D_CROSS_SECTION& aCs )
++{
++    double h = 0.0;
++
++    for( const FS2D_DIELECTRIC& layer : aCs.Layers )
++        h += layer.Thickness;
++
++    return h;
++}
++
++
++bool onTopFace( const FS2D_CROSS_SECTION& aCs )
++{
++    const double h = stackHeight( aCs );
++    return !aCs.TopPlane && aCs.TraceY >= h - 1e-12;
++}
++
++
++/**
++ * The half cross-section for a recession aDelta of every conductor surface (0: the nominal
++ * geometry; > 0: conductors shrink, planes move away; < 0: they grow), Wheeler's rule.
++ */
++HALF_GEOMETRY buildGeometry( const FS2D_CROSS_SECTION& aCs, double aDelta )
++{
++    HALF_GEOMETRY g;
++    const double  h = stackHeight( aCs );
++    const double  t = aCs.TraceThickness;
++    const double  w = aCs.TraceWidth;
++    const double  yb = aCs.TraceY;
++    const double  yt = aCs.TraceY + t;
++    const double  x0 = aCs.Differential ? aCs.Gap / 2.0 : 0.0;   // inner edge of the (right) trace
++    const double  x1 = aCs.Differential ? aCs.Gap / 2.0 + w : w / 2.0;
++    const double  d = aDelta;
++    const double  dt = t > 0.0 ? d : 0.0;   // a strip of no thickness only recedes at its edges
++
++    g.Layers = aCs.Layers;
++    g.LayerY.push_back( 0.0 );
++
++    for( const FS2D_DIELECTRIC& layer : aCs.Layers )
++        g.LayerY.push_back( g.LayerY.back() + layer.Thickness );
++
++    // A single line's centre is on the symmetry plane: its left edge doesn't move.
++    g.Signals.push_back( { aCs.Differential ? x0 + d : 0.0, x1 - d, yb + dt, yt - dt } );
++
++    double outer = x1;   // the conductors' far edge
++
++    if( aCs.CoplanarGap > 0.0 )
++    {
++        const double gx0 = x1 + aCs.CoplanarGap;
++        const bool   wide = aCs.CoplanarWidth <= 0.0;
++        const double gx1 = wide ? 0.0 : gx0 + aCs.CoplanarWidth;
++        outer = wide ? gx0 : gx1;
++        g.Grounds.push_back( { gx0 + d, wide ? -1.0 : gx1 - d, yb + dt, yt - dt } );   // X1 < 0: to the far side
++    }
++
++    // The domain: far enough that the grounded box doesn't matter (the field of a line over a
++    // plane falls off as a dipole's; between two planes exponentially).
++    double scale = std::max( { h, outer, t, 1e-6 } );
++    const bool openTop = !aCs.TopPlane;
++    const bool openBottom = !aCs.BottomPlane;
++    const double farFactor = ( openTop || openBottom ) ? 60.0 : 12.0;
++
++    g.XMax = outer + farFactor * scale;
++    g.BottomPlane = aCs.BottomPlane;
++    g.TopPlane = aCs.TopPlane;
++    g.BottomPlaneY = -d;
++    g.TopPlaneY = h + d;
++    g.YMin = openBottom ? -farFactor * scale : g.BottomPlaneY;
++    g.YMax = openTop ? std::max( h, yt ) + farFactor * scale : g.TopPlaneY;
++
++    for( RECT& r : g.Grounds )
++    {
++        if( r.X1 < 0.0 )
++            r.X1 = g.XMax;
++    }
++
++    // Conformal solder mask on an outer-layer line: over the stack's top face and around every
++    // conductor on it (square corners).
++    const double tm = aCs.MaskThickness;
++
++    if( tm > 0.0 && onTopFace( aCs ) )
++    {
++        g.Paints.push_back( { { 0.0, g.XMax, yb, yb + tm }, aCs.MaskEpsilonR, aCs.MaskLossTangent } );
++
++        // Mask boxes use the nominal conductor outline, so that the recession for the loss does
++        // not move dielectric boundaries.
++        const RECT sig{ aCs.Differential ? x0 : 0.0, x1, yb, yt };
++        g.Paints.push_back( { { aCs.Differential ? std::max( 0.0, sig.X0 - tm ) : 0.0, sig.X1 + tm, yb, yt + tm },
++                              aCs.MaskEpsilonR, aCs.MaskLossTangent } );
++
++        if( aCs.CoplanarGap > 0.0 )
++        {
++            const double gx0 = x1 + aCs.CoplanarGap;
++            const double gx1 = aCs.CoplanarWidth > 0.0 ? gx0 + aCs.CoplanarWidth + tm : g.XMax;
++            g.Paints.push_back( { { gx0 - tm, gx1, yb, yt + tm }, aCs.MaskEpsilonR, aCs.MaskLossTangent } );
++        }
++    }
++
++    // Mesh lines, always in this order. Conductor surfaces and planes come first: where a key
++    // coincides with another (a plane on a layer's face) the mesh follows the first one.
++    auto& kx = g.RawKeysX;
++    auto& ky = g.RawKeysY;
++
++    if( g.BottomPlane )
++        ky.push_back( g.BottomPlaneY );
++
++    if( g.TopPlane )
++        ky.push_back( g.TopPlaneY );
++
++    kx.push_back( 0.0 );
++    kx.push_back( g.XMax );
++
++    for( const RECT& r : g.Signals )
++    {
++        kx.push_back( r.X0 );
++        kx.push_back( r.X1 );
++        ky.push_back( r.Y0 );
++        ky.push_back( r.Y1 );
++    }
++
++    for( const RECT& r : g.Grounds )
++    {
++        kx.push_back( r.X0 );
++        kx.push_back( r.X1 );
++        ky.push_back( r.Y0 );
++        ky.push_back( r.Y1 );
++    }
++
++    for( const PAINT& p : g.Paints )
++    {
++        kx.push_back( std::clamp( p.Area.X0, 0.0, g.XMax ) );
++        kx.push_back( std::clamp( p.Area.X1, 0.0, g.XMax ) );
++        ky.push_back( p.Area.Y0 );
++        ky.push_back( p.Area.Y1 );
++    }
++
++    for( double y : g.LayerY )
++        ky.push_back( y );
++
++    ky.push_back( g.YMin );
++    ky.push_back( g.YMax );
++
++    // The finest features set the cell size at the mesh lines.
++    double fine = 1e9;
++
++    auto feature = [&]( double aSize )
++    {
++        if( aSize > 1e-9 )
++            fine = std::min( fine, aSize );
++    };
++
++    feature( t );
++    feature( w );
++
++    if( aCs.Differential )
++        feature( aCs.Gap );
++
++    feature( aCs.CoplanarGap );
++    feature( aCs.CoplanarWidth );
++
++    if( !g.Paints.empty() )
++        feature( tm );
++
++    // Dielectric layers near the line (all of them between the line and its planes count).
++    for( const FS2D_DIELECTRIC& layer : aCs.Layers )
++        feature( layer.Thickness );
++
++    g.FineSize = fine;
++    return g;
++}
++
++
++/// One axis of the mesh: sorted key lines, and between each pair of them the relative
++/// positions of the mesh lines (so the same mesh can follow moved keys).
++struct AXIS
++{
++    std::vector<int>                 Order;      // raw key index for each sorted unique key
++    std::vector<std::vector<int>>    Groups;     // raw keys merged into each unique key
++    std::vector<std::vector<double>> Fractions;  // per segment, interior points in (0, 1)
++    double                           Low = 0.0;  // clip of the domain
++    double                           High = 0.0;
++};
++
++
++std::vector<double> gradedSegment( double aLength, double aStartSize, double aEndSize, double aRatio )
++{
++    // Interior points of a segment, cells growing geometrically from both ends.
++    std::vector<double> left, right;
++    double p = 0.0, q = aLength;
++    double sl = std::min( aStartSize, aLength ), sr = std::min( aEndSize, aLength );
++
++    while( q - p > 1.5 * std::max( sl, sr ) )
++    {
++        if( sl <= sr )
++        {
++            p += sl;
++            left.push_back( p );
++            sl *= aRatio;
++        }
++        else
++        {
++            q -= sr;
++            right.push_back( q );
++            sr *= aRatio;
++        }
++    }
++
++    const double rest = q - p;
++    const int    n = std::max( 1, (int) std::lround( rest / std::max( sl, sr ) ) );
++    std::vector<double> pts = left;
++
++    for( int i = 1; i < n; ++i )
++        pts.push_back( p + rest * i / n );
++
++    for( auto it = right.rbegin(); it != right.rend(); ++it )
++        pts.push_back( *it );
++
++    for( double& v : pts )
++        v /= aLength;
++
++    return pts;
++}
++
++
++AXIS buildAxis( const std::vector<double>& aRawKeys, double aLow, double aHigh, double aFine, double aRatio,
++                double aFarLow, double aFarHigh )
++{
++    AXIS axis;
++    axis.Low = aLow;
++    axis.High = aHigh;
++
++    std::vector<int> idx( aRawKeys.size() );
++    std::iota( idx.begin(), idx.end(), 0 );
++    std::stable_sort( idx.begin(), idx.end(),
++                      [&]( int a, int b )
++                      {
++                          return aRawKeys[a] < aRawKeys[b];
++                      } );
++
++    const double tol = aFine * 1e-3;
++    std::vector<double> keys;
++
++    for( int i : idx )
++    {
++        const double v = aRawKeys[i];
++
++        if( v < aLow - tol || v > aHigh + tol )
++            continue;
++
++        if( !keys.empty() && v - keys.back() <= tol )
++        {
++            axis.Groups.back().push_back( i );
++            continue;
++        }
++
++        keys.push_back( v );
++        axis.Order.push_back( i );
++        axis.Groups.push_back( { i } );
++    }
++
++    // A segment that touches the domain's far ends starts coarse there.
++    for( size_t k = 0; k + 1 < keys.size(); ++k )
++    {
++        const double a = keys[k], b = keys[k + 1];
++        const double len = b - a;
++        const double sa = ( std::abs( a - aFarLow ) <= tol ) ? len / 3.0 : aFine;
++        const double sb = ( std::abs( b - aFarHigh ) <= tol ) ? len / 3.0 : aFine;
++        axis.Fractions.push_back( gradedSegment( len, sa, sb, aRatio ) );
++    }
++
++    return axis;
++}
++
++
++/// The mesh lines of an axis for (possibly moved) raw keys, refined aLevel times (each cell
++/// halved per level).
++std::vector<double> axisLines( const AXIS& aAxis, const std::vector<double>& aRawKeys, int aLevel )
++{
++    std::vector<double> keys;
++
++    for( int i : aAxis.Order )
++        keys.push_back( aRawKeys[i] );
++
++    std::vector<double> base;
++
++    for( size_t k = 0; k + 1 < keys.size(); ++k )
++    {
++        base.push_back( keys[k] );
++
++        for( double f : aAxis.Fractions[k] )
++            base.push_back( keys[k] + f * ( keys[k + 1] - keys[k] ) );
++    }
++
++    base.push_back( keys.back() );
++
++    for( int l = 0; l < aLevel; ++l )
++    {
++        std::vector<double> fine;
++
++        for( size_t i = 0; i + 1 < base.size(); ++i )
++        {
++            fine.push_back( base[i] );
++            fine.push_back( 0.5 * ( base[i] + base[i + 1] ) );
++        }
++
++        fine.push_back( base.back() );
++        base.swap( fine );
++    }
++
++    return base;
++}
++
++
++/// A symmetric positive definite banded matrix (lower band, row-major) and its Cholesky solve.
++class BAND_SOLVER
++{
++public:
++    BAND_SOLVER( size_t aN, size_t aBand ) : m_n( aN ), m_b( aBand ), m_a( aN * ( aBand + 1 ), 0.0 ) {}
++
++    /// Entry (i, j), j <= i, i - j <= band.
++    double& At( size_t i, size_t j ) { return m_a[i * ( m_b + 1 ) + ( j + m_b - i )]; }
++
++    bool Factor()
++    {
++        const size_t w = m_b + 1;
++
++        for( size_t i = 0; i < m_n; ++i )
++        {
++            const size_t jStart = i > m_b ? i - m_b : 0;
++            double*      rowI = &m_a[i * w];
++
++            for( size_t j = jStart; j <= i; ++j )
++            {
++                const double* rowJ = &m_a[j * w];
++                const size_t  mStart = std::max( jStart, j > m_b ? j - m_b : 0 );
++                double        sum = rowI[j + m_b - i];
++
++                // sum -= L(i, m) * L(j, m) for m in [mStart, j)
++                const double* pi = rowI + ( mStart + m_b - i );
++                const double* pj = rowJ + ( mStart + m_b - j );
++
++                for( size_t m = mStart; m < j; ++m )
++                    sum -= *pi++ * *pj++;
++
++                if( j == i )
++                {
++                    if( sum <= 0.0 )
++                        return false;
++
++                    rowI[m_b] = std::sqrt( sum );
++                }
++                else
++                {
++                    rowI[j + m_b - i] = sum / rowJ[m_b];
++                }
++            }
++        }
++
++        return true;
++    }
++
++    void Solve( std::vector<double>& aX )
++    {
++        const size_t w = m_b + 1;
++
++        for( size_t i = 0; i < m_n; ++i )   // L y = b
++        {
++            const size_t jStart = i > m_b ? i - m_b : 0;
++            double       sum = aX[i];
++
++            for( size_t j = jStart; j < i; ++j )
++                sum -= m_a[i * w + ( j + m_b - i )] * aX[j];
++
++            aX[i] = sum / m_a[i * w + m_b];
++        }
++
++        for( size_t ii = m_n; ii-- > 0; )   // L^T x = y
++        {
++            aX[ii] /= m_a[ii * w + m_b];
++            const size_t jStart = ii > m_b ? ii - m_b : 0;
++
++            for( size_t j = jStart; j < ii; ++j )
++                aX[j] -= m_a[ii * w + ( j + m_b - ii )] * aX[ii];
++        }
++    }
++
++private:
++    size_t              m_n;
++    size_t              m_b;
++    std::vector<double> m_a;
++};
++
++
++struct ENERGY
++{
++    double Energy = 0.0;        // sum over cells of eps_r * grad(u)^2 (dimensionless per length)
++    double LossWeighted = 0.0;  // the same weighted with each material's loss tangent
++    size_t Nodes = 0;
++    bool   Ok = false;
++};
++
++
++enum class SOLVE_MODE
++{
++    SINGLE,
++    ODD,
++    EVEN
++};
++
++
++/**
++ * Solve Laplace's equation on the mesh (aX, aY) for the half geometry; returns the field energy
++ * (with the dielectrics, or in air when aAir).
++ */
++ENERGY solveEnergy( const HALF_GEOMETRY& aG, const std::vector<double>& aX, const std::vector<double>& aY,
++                    SOLVE_MODE aMode, bool aAir )
++{
++    ENERGY       result;
++    const size_t nx = aX.size(), ny = aY.size();
++    const size_t n = nx * ny;
++    const bool   yInner = ny <= nx;
++    const size_t band = ( yInner ? ny : nx ) + 1;
++
++    auto node = [&]( size_t i, size_t j ) -> size_t
++    {
++        return yInner ? i * ny + j : j * nx + i;
++    };
++
++    const double tolX = 1e-9 * std::max( 1e-6, aX.back() - aX.front() );
++    const double tolY = 1e-9 * std::max( 1e-6, aY.back() - aY.front() );
++
++    auto inside = [&]( const RECT& r, double x, double y )
++    {
++        return x >= r.X0 - tolX && x <= r.X1 + tolX && y >= r.Y0 - tolY && y <= r.Y1 + tolY;
++    };
++
++    // Fixed nodes: conductors, planes, the far box, and the symmetry plane of the odd mode.
++    std::vector<signed char> fixed( n, 0 );   // 0 free, 1 fixed at 0, 2 fixed at 1
++    std::vector<double>      value( n, 0.0 );
++
++    for( size_t i = 0; i < nx; ++i )
++    {
++        for( size_t j = 0; j < ny; ++j )
++        {
++            const double x = aX[i], y = aY[j];
++            const size_t k = node( i, j );
++            bool         ground = ( i == nx - 1 ) || ( !aG.BottomPlane && j == 0 ) || ( !aG.TopPlane && j == ny - 1 );
++
++            if( aG.BottomPlane && std::abs( y - aG.BottomPlaneY ) <= tolY )
++                ground = true;
++
++            if( aG.TopPlane && std::abs( y - aG.TopPlaneY ) <= tolY )
++                ground = true;
++
++            if( aMode == SOLVE_MODE::ODD && i == 0 )
++                ground = true;
++
++            for( const RECT& r : aG.Grounds )
++            {
++                if( inside( r, x, y ) )
++                    ground = true;
++            }
++
++            bool signal = false;
++
++            for( const RECT& r : aG.Signals )
++            {
++                if( inside( r, x, y ) )
++                    signal = true;
++            }
++
++            if( signal && !ground )
++            {
++                fixed[k] = 2;
++                value[k] = 1.0;
++            }
++            else if( ground )
++            {
++                fixed[k] = 1;
++            }
++        }
++    }
++
++    // Cell materials.
++    const size_t        cx = nx - 1, cy = ny - 1;
++    std::vector<double> eps( cx * cy, 1.0 ), tand( cx * cy, 0.0 );
++
++    if( !aAir )
++    {
++        for( size_t j = 0; j < cy; ++j )
++        {
++            const double yc = 0.5 * ( aY[j] + aY[j + 1] );
++            double       e = 1.0, td = 0.0;
++
++            for( size_t l = 0; l < aG.Layers.size(); ++l )
++            {
++                if( yc > aG.LayerY[l] && yc < aG.LayerY[l + 1] )
++                {
++                    e = aG.Layers[l].EpsilonR;
++                    td = aG.Layers[l].LossTangent;
++                    break;
++                }
++            }
++
++            for( size_t i = 0; i < cx; ++i )
++            {
++                const double xc = 0.5 * ( aX[i] + aX[i + 1] );
++                double       ec = e, tc = td;
++
++                for( const PAINT& p : aG.Paints )
++                {
++                    if( xc > p.Area.X0 && xc < p.Area.X1 && yc > p.Area.Y0 && yc < p.Area.Y1 )
++                    {
++                        ec = p.EpsilonR;
++                        tc = p.LossTangent;
++                    }
++                }
++
++                eps[i * cy + j] = ec;
++                tand[i * cy + j] = tc;
++            }
++        }
++    }
++
++    // Bilinear elements: K = eps / 6 * ( b/a * AX + a/b * AY ), local nodes (i,j) (i+1,j)
++    // (i+1,j+1) (i,j+1).
++    static const double AX[4][4] = { { 2, -2, -1, 1 }, { -2, 2, 1, -1 }, { -1, 1, 2, -2 }, { 1, -1, -2, 2 } };
++    static const double AY[4][4] = { { 2, 1, -1, -2 }, { 1, 2, -2, -1 }, { -1, -2, 2, 1 }, { -2, -1, 1, 2 } };
++
++    BAND_SOLVER         solver( n, band );
++    std::vector<double> rhs( n, 0.0 );
++
++    auto element = [&]( size_t i, size_t j, double aK[4][4], size_t aNodes[4] )
++    {
++        const double a = aX[i + 1] - aX[i];
++        const double b = aY[j + 1] - aY[j];
++        const double e = eps[i * cy + j];
++
++        for( int p = 0; p < 4; ++p )
++        {
++            for( int q = 0; q < 4; ++q )
++                aK[p][q] = e / 6.0 * ( b / a * AX[p][q] + a / b * AY[p][q] );
++        }
++
++        aNodes[0] = node( i, j );
++        aNodes[1] = node( i + 1, j );
++        aNodes[2] = node( i + 1, j + 1 );
++        aNodes[3] = node( i, j + 1 );
++    };
++
++    for( size_t i = 0; i < cx; ++i )
++    {
++        for( size_t j = 0; j < cy; ++j )
++        {
++            double ke[4][4];
++            size_t g[4];
++            element( i, j, ke, g );
++
++            for( int p = 0; p < 4; ++p )
++            {
++                if( fixed[g[p]] )
++                    continue;
++
++                for( int q = 0; q < 4; ++q )
++                {
++                    if( fixed[g[q]] )
++                        rhs[g[p]] -= ke[p][q] * value[g[q]];
++                    else if( g[q] <= g[p] )
++                        solver.At( g[p], g[q] ) += ke[p][q];
++                }
++            }
++        }
++    }
++
++    for( size_t k = 0; k < n; ++k )
++    {
++        if( fixed[k] )
++        {
++            solver.At( k, k ) = 1.0;
++            rhs[k] = value[k];
++        }
++    }
++
++    if( !solver.Factor() )
++        return result;
++
++    solver.Solve( rhs );
++
++    for( size_t k = 0; k < n; ++k )   // exact values on the fixed nodes
++    {
++        if( fixed[k] )
++            rhs[k] = value[k];
++    }
++
++    double energy = 0.0, lossWeighted = 0.0;
++
++    for( size_t i = 0; i < cx; ++i )
++    {
++        for( size_t j = 0; j < cy; ++j )
++        {
++            double ke[4][4];
++            size_t g[4];
++            element( i, j, ke, g );
++            double u[4] = { rhs[g[0]], rhs[g[1]], rhs[g[2]], rhs[g[3]] };
++            double cell = 0.0;
++
++            for( int p = 0; p < 4; ++p )
++            {
++                for( int q = 0; q < 4; ++q )
++                    cell += u[p] * ke[p][q] * u[q];
++            }
++
++            energy += cell;
++            lossWeighted += cell * tand[i * cy + j];
++        }
++    }
++
++    result.Energy = energy;
++    result.LossWeighted = lossWeighted;
++    result.Nodes = n;
++    result.Ok = std::isfinite( energy ) && energy > 0.0;
++    return result;
++}
++
++
++/// The mesh of a geometry, at the solver's grading.
++struct MESH
++{
++    AXIS X;
++    AXIS Y;
++};
++
++
++MESH buildMesh( const HALF_GEOMETRY& aG, int aAccuracy )
++{
++    // Cells at the key lines: a fraction of the finest feature; growth away from them.
++    const double perFeature = aAccuracy >= 2 ? 4.0 : 3.0;
++    const double ratio = aAccuracy >= 2 ? 1.3 : 1.4;
++    const double fine = aG.FineSize / perFeature;
++    MESH         mesh;
++
++    mesh.X = buildAxis( aG.RawKeysX, 0.0, aG.XMax, fine, ratio, 0.0, aG.XMax );
++    mesh.Y = buildAxis( aG.RawKeysY, aG.YMin, aG.YMax, fine, ratio, aG.BottomPlane ? 1e300 : aG.YMin,
++                        aG.TopPlane ? 1e300 : aG.YMax );
++    return mesh;
++}
++
++
++/**
++ * The limit of a sequence of energies on nested meshes (each level halves every cell).
++ * The field energy converges from above; at a conductor's edge the field is singular, so the
++ * error falls as h^p with p between 1 (a strip of no thickness) and about 4/3 (a thick
++ * conductor's corner). Three levels give p (Aitken); two levels assume p = 1.
++ */
++double extrapolate( const double* aValues, int aLevels )
++{
++    if( aLevels <= 1 )
++        return aValues[0];
++
++    const double c2 = aValues[aLevels - 1];
++    const double c1 = aValues[aLevels - 2];
++    double       p = 1.0;
++
++    if( aLevels >= 3 )
++    {
++        const double c0 = aValues[aLevels - 3];
++        const double d0 = c0 - c1;
++        const double d1 = c1 - c2;
++
++        if( d0 > 0.0 && d1 > 0.0 )
++            p = std::clamp( std::log2( d0 / d1 ), 0.8, 2.5 );
++    }
++
++    return c2 - ( c1 - c2 ) / ( std::pow( 2.0, p ) - 1.0 );
++}
++
++
++} // namespace
++
++
++double FS2D_RESULT::Impedance() const
++{
++    return ZDiff > 0.0 ? ZDiff : Z0;
++}
++
++
++FIELD_SOLVER_2D::FIELD_SOLVER_2D( int aAccuracy ) : m_accuracy( std::clamp( aAccuracy, 0, 2 ) )
++{
++}
++
++
++std::string FIELD_SOLVER_2D::Validate( const FS2D_CROSS_SECTION& aCs )
++{
++    const double h = stackHeight( aCs );
++
++    if( !( aCs.TraceWidth > 0.0 ) )
++        return "The track width must be greater than 0.";
++
++    if( aCs.TraceThickness < 0.0 )
++        return "The copper thickness must not be negative.";
++
++    if( aCs.Differential && !( aCs.Gap > 0.0 ) )
++        return "The pair's gap must be greater than 0.";
++
++    for( const FS2D_DIELECTRIC& layer : aCs.Layers )
++    {
++        if( !( layer.Thickness > 0.0 ) || !( layer.EpsilonR >= 1.0 ) )
++            return "Every dielectric layer needs a thickness and a dielectric constant of at least 1.";
++    }
++
++    if( !aCs.BottomPlane && !aCs.TopPlane && !( aCs.CoplanarGap > 0.0 ) )
++        return "The line needs a reference: a plane or coplanar ground.";
++
++    if( aCs.BottomPlane && aCs.TraceY <= 0.0 )
++        return "The track must be above the bottom reference plane.";
++
++    if( aCs.TopPlane && aCs.TraceY + aCs.TraceThickness >= h )
++        return "The track must be below the top reference plane.";
++
++    if( aCs.TraceY < 0.0 )
++        return "The track must lie on or within the dielectric stack.";
++
++    if( aCs.MaskThickness < 0.0 )
++        return "The solder mask thickness must not be negative.";
++
++    return std::string();
++}
++
++
++FIELD_SOLVER_2D::CAPACITANCES FIELD_SOLVER_2D::capacitances( const FS2D_CROSS_SECTION& aCs, MODE aMode,
++                                                              int aLevels ) const
++{
++    CAPACITANCES        result;
++    const HALF_GEOMETRY g = buildGeometry( aCs, 0.0 );
++    const MESH          mesh = buildMesh( g, m_accuracy );
++    const SOLVE_MODE    mode = aMode == MODE::SINGLE ? SOLVE_MODE::SINGLE
++                               : aMode == MODE::ODD  ? SOLVE_MODE::ODD
++                                                     : SOLVE_MODE::EVEN;
++    const double        factor = aMode == MODE::SINGLE ? 2.0 : 1.0;   // half domain
++
++    double c[4] = { 0, 0, 0, 0 }, c0[4] = { 0, 0, 0, 0 }, tdEff = 0.0;
++
++    aLevels = std::clamp( aLevels, 1, 4 );
++
++    for( int level = 0; level < aLevels; ++level )
++    {
++        const std::vector<double> xs = axisLines( mesh.X, g.RawKeysX, level );
++        const std::vector<double> ys = axisLines( mesh.Y, g.RawKeysY, level );
++        const ENERGY              diel = solveEnergy( g, xs, ys, mode, false );
++        const ENERGY              air = solveEnergy( g, xs, ys, mode, true );
++
++        if( !diel.Ok || !air.Ok )
++            return result;
++
++        c[level] = factor * EPS0 * diel.Energy;
++        c0[level] = factor * EPS0 * air.Energy;
++        tdEff = diel.LossWeighted / diel.Energy;
++        m_lastNodes = diel.Nodes;
++    }
++
++    result.C = extrapolate( c, aLevels );
++    result.C0 = extrapolate( c0, aLevels );
++
++    result.TanDeltaEff = tdEff;
++    result.Ok = result.C > 0.0 && result.C0 > 0.0;
++    return result;
++}
++
++
++
++/// Wheeler's incremental inductance rule: R = Rs / mu0 * dL/dn, every conductor surface
++/// receding by dn (central difference), on one mesh that follows the moved surfaces.
++double FIELD_SOLVER_2D::conductorResistance( const FS2D_CROSS_SECTION& aCs, MODE aMode ) const
++{
++    if( !( aCs.TraceThickness > 0.0 ) || !( aCs.Conductivity > 0.0 ) || !( aCs.Frequency > 0.0 ) )
++        return 0.0;
++
++    const HALF_GEOMETRY g = buildGeometry( aCs, 0.0 );
++    const MESH          mesh = buildMesh( g, std::min( m_accuracy, 1 ) );
++    const SOLVE_MODE    mode = aMode == MODE::SINGLE ? SOLVE_MODE::SINGLE
++                               : aMode == MODE::ODD  ? SOLVE_MODE::ODD
++                                                     : SOLVE_MODE::EVEN;
++    const double        factor = aMode == MODE::SINGLE ? 2.0 : 1.0;
++    const double        dn = g.FineSize * 0.02;
++    double              inductance[2];
++
++    for( int s = 0; s < 2; ++s )
++    {
++        const HALF_GEOMETRY moved = buildGeometry( aCs, s == 0 ? dn : -dn );
++
++        if( moved.RawKeysX.size() != g.RawKeysX.size() || moved.RawKeysY.size() != g.RawKeysY.size() )
++            return 0.0;
++
++        const std::vector<double> xs = axisLines( mesh.X, moved.RawKeysX, 0 );
++        const std::vector<double> ys = axisLines( mesh.Y, moved.RawKeysY, 0 );
++        const ENERGY              air = solveEnergy( moved, xs, ys, mode, true );
++
++        if( !air.Ok )
++            return 0.0;
++
++        inductance[s] = MU0 * EPS0 / ( factor * EPS0 * air.Energy );
++    }
++
++    const double rs = std::sqrt( M_PI * aCs.Frequency * MU0 / aCs.Conductivity );
++    const double dLdn = ( inductance[0] - inductance[1] ) / ( 2.0 * dn );
++    return std::max( 0.0, rs / MU0 * dLdn );
++}
++
++
++FS2D_RESULT FIELD_SOLVER_2D::Analyse( const FS2D_CROSS_SECTION& aCs, bool aWithLoss ) const
++{
++    FS2D_RESULT result;
++    result.Error = Validate( aCs );
++
++    if( !result.Error.empty() )
++        return result;
++
++    const int levels = m_accuracy == 0 ? 2 : 3;
++
++    auto modeResult = [&]( MODE aMode, double& aZ, double& aEpsEff, double& aDelay, double& aC, double& aL,
++                           double& aTanD ) -> bool
++    {
++        const CAPACITANCES c = capacitances( aCs, aMode, levels );
++
++        if( !c.Ok )
++            return false;
++
++        aZ = 1.0 / ( C_LIGHT * std::sqrt( c.C * c.C0 ) );
++        aEpsEff = c.C / c.C0;
++        aDelay = std::sqrt( aEpsEff ) / C_LIGHT;
++        aC = c.C;
++        aL = 1.0 / ( C_LIGHT * C_LIGHT * c.C0 );
++        aTanD = c.TanDeltaEff;
++        return true;
++    };
++
++    double tanD = 0.0;
++
++    if( !aCs.Differential )
++    {
++        if( !modeResult( MODE::SINGLE, result.Z0, result.EpsEff, result.DelayPerMetre, result.CapacitancePerMetre,
++                         result.InductancePerMetre, tanD ) )
++        {
++            result.Error = "The field solution failed.";
++            return result;
++        }
++    }
++    else
++    {
++        double ce, le, tanDe;
++
++        if( !modeResult( MODE::ODD, result.Z0, result.EpsEff, result.DelayPerMetre, result.CapacitancePerMetre,
++                         result.InductancePerMetre, tanD )
++            || !modeResult( MODE::EVEN, result.ZEven, result.EpsEffEven, result.DelayEvenPerMetre, ce, le, tanDe ) )
++        {
++            result.Error = "The field solution failed.";
++            return result;
++        }
++
++        result.ZDiff = 2.0 * result.Z0;
++        result.ZCommon = result.ZEven / 2.0;
++    }
++
++    // Dielectric loss: alpha = pi f sqrt(eps_eff) tan(delta)_eff / c0, the loss tangent weighted
++    // with the electric energy in each material.
++    result.LossDielectric = NP_TO_DB * M_PI * aCs.Frequency * std::sqrt( result.EpsEff ) * tanD / C_LIGHT;
++
++    if( aWithLoss )
++    {
++        const double r = conductorResistance( aCs, aCs.Differential ? MODE::ODD : MODE::SINGLE );
++        result.LossConductor = NP_TO_DB * r / ( 2.0 * result.Z0 );
++    }
++
++    result.Ok = true;
++    return result;
++}
++
++
++double FIELD_SOLVER_2D::impedanceOnly( const FS2D_CROSS_SECTION& aCs ) const
++{
++    if( !Validate( aCs ).empty() )
++        return -1.0;
++
++    const CAPACITANCES c = capacitances( aCs, aCs.Differential ? MODE::ODD : MODE::SINGLE, m_accuracy == 0 ? 2 : 3 );
++
++    if( !c.Ok )
++        return -1.0;
++
++    const double z = 1.0 / ( C_LIGHT * std::sqrt( c.C * c.C0 ) );
++    return aCs.Differential ? 2.0 * z : z;
++}
++
++
++namespace
++{
++
++/// Secant iteration on log(x) -> log(f(x)) for f(x) = target; f monotonic.
++bool solveLogSecant( const std::function<double( double )>& aF, double aTarget, double& aX, double aMin,
++                     double aMax, int aMaxIter, double aTol )
++{
++    double x0 = aX;
++    double f0 = aF( x0 );
++
++    if( !( f0 > 0.0 ) )
++        return false;
++
++    double x1 = std::clamp( x0 * ( f0 > aTarget ? 1.5 : 0.67 ), aMin, aMax );
++
++    if( x1 == x0 )
++        x1 = x0 * ( x0 >= aMax ? 0.9 : 1.1 );
++
++    double f1 = aF( x1 );
++
++    if( !( f1 > 0.0 ) )
++        return false;
++
++    const double lt = std::log( aTarget );
++
++    for( int it = 0; it < aMaxIter; ++it )
++    {
++        if( std::abs( f1 - aTarget ) <= aTol * aTarget )
++        {
++            aX = x1;
++            return true;
++        }
++
++        const double l0 = std::log( f0 ), l1 = std::log( f1 );
++        const double lx0 = std::log( x0 ), lx1 = std::log( x1 );
++        double       lx2;
++
++        if( std::abs( l1 - l0 ) < 1e-12 )
++            lx2 = lx1 + ( f1 > aTarget ? 0.2 : -0.2 );   // flat: step
++        else
++            lx2 = lx1 + ( lt - l1 ) * ( lx1 - lx0 ) / ( l1 - l0 );
++
++        lx2 = std::clamp( lx2, lx1 - 1.0, lx1 + 1.0 );   // at most a factor e per step
++        const double x2 = std::clamp( std::exp( lx2 ), aMin, aMax );
++        const double f2 = aF( x2 );
++
++        if( !( f2 > 0.0 ) )
++            return false;
++
++        x0 = x1;
++        f0 = f1;
++        x1 = x2;
++        f1 = f2;
++    }
++
++    aX = x1;
++    return std::abs( f1 - aTarget ) <= 10 * aTol * aTarget;
++}
++
++} // namespace
++
++
++bool FIELD_SOLVER_2D::SynthesizeWidth( FS2D_CROSS_SECTION& aCs, double aTargetZ, FS2D_RESULT* aResult,
++                                       std::string* aError ) const
++{
++    auto fail = [&]( const std::string& aMsg )
++    {
++        if( aError )
++            *aError = aMsg;
++
++        return false;
++    };
++
++    if( !( aTargetZ > 0.0 ) )
++        return fail( "The target impedance must be greater than 0." );
++
++    if( aCs.TraceWidth <= 0.0 )
++    {
++        // Start near the height over the nearest plane (a 50 ohm line's width order).
++        const double h = stackHeight( aCs );
++        double       start = h > 0.0 ? h : 1e-4;
++
++        if( aCs.BottomPlane )
++            start = std::max( 1e-5, aCs.TraceY );
++
++        aCs.TraceWidth = start;
++    }
++
++    std::string err = Validate( aCs );
++
++    if( !err.empty() )
++        return fail( err );
++
++    // Iterate with the fast solver, then correct with the accurate one (the difference between
++    // them changes little with the width).
++    const FIELD_SOLVER_2D fast( 0 );
++    FS2D_CROSS_SECTION    cs = aCs;
++
++    auto zOf = [&]( const FIELD_SOLVER_2D& aSolver, double aWidth ) -> double
++    {
++        cs.TraceWidth = aWidth;
++        return aSolver.impedanceOnly( cs );
++    };
++
++    const double maxW = 1.0;   // 1 m: nothing on a board
++    const double minW = 1e-7;
++    double       w = aCs.TraceWidth;
++    double       target = aTargetZ;
++
++    for( int pass = 0; pass < 3; ++pass )
++    {
++        if( !solveLogSecant( [&]( double x ) { return zOf( fast, x ); }, target, w, minW, maxW, 40, 2e-5 ) )
++            return fail( "No track width gives this impedance on this layer." );
++
++        if( m_accuracy == 0 )
++            break;
++
++        const double zAccurate = zOf( *this, w );
++        const double zFast = zOf( fast, w );
++
++        if( !( zAccurate > 0.0 ) || !( zFast > 0.0 ) )
++            return fail( "The field solution failed." );
++
++        if( std::abs( zAccurate - aTargetZ ) <= 2e-4 * aTargetZ )
++            break;
++
++        target = aTargetZ * zFast / zAccurate;   // the fast solver's target for the accurate Z
++    }
++
++    if( w <= minW * 1.01 || w >= maxW * 0.99 )
++        return fail( "No track width gives this impedance on this layer." );
++
++    aCs.TraceWidth = w;
++
++    if( aResult )
++        *aResult = Analyse( aCs, true );
++
++    return true;
++}
++
++
++bool FIELD_SOLVER_2D::SynthesizeGap( FS2D_CROSS_SECTION& aCs, double aTargetZDiff, FS2D_RESULT* aResult,
++                                     std::string* aError ) const
++{
++    auto fail = [&]( const std::string& aMsg )
++    {
++        if( aError )
++            *aError = aMsg;
++
++        return false;
++    };
++
++    if( !aCs.Differential )
++        return fail( "Only a pair has a gap." );
++
++    if( !( aTargetZDiff > 0.0 ) )
++        return fail( "The target impedance must be greater than 0." );
++
++    if( aCs.Gap <= 0.0 )
++        aCs.Gap = aCs.TraceWidth;
++
++    std::string err = Validate( aCs );
++
++    if( !err.empty() )
++        return fail( err );
++
++    const FIELD_SOLVER_2D fast( 0 );
++    FS2D_CROSS_SECTION    cs = aCs;
++
++    auto zOf = [&]( const FIELD_SOLVER_2D& aSolver, double aGap ) -> double
++    {
++        cs.Gap = aGap;
++        return aSolver.impedanceOnly( cs );
++    };
++
++    // The differential impedance rises with the gap towards twice the single line's Z0: a target
++    // above that limit cannot be reached.
++    const double maxG = std::max( 1e-3, 50.0 * aCs.TraceWidth );
++    const double minG = 1e-7;
++    double       gap = aCs.Gap;
++    double       target = aTargetZDiff;
++
++    for( int pass = 0; pass < 3; ++pass )
++    {
++        if( !solveLogSecant( [&]( double x ) { return zOf( fast, x ); }, target, gap, minG, maxG, 40, 2e-5 ) )
++            return fail( "No gap gives this differential impedance at this width." );
++
++        if( m_accuracy == 0 )
++            break;
++
++        const double zAccurate = zOf( *this, gap );
++        const double zFast = zOf( fast, gap );
++
++        if( !( zAccurate > 0.0 ) || !( zFast > 0.0 ) )
++            return fail( "The field solution failed." );
++
++        if( std::abs( zAccurate - aTargetZDiff ) <= 2e-4 * aTargetZDiff )
++            break;
++
++        target = aTargetZDiff * zFast / zAccurate;
++    }
++
++    if( gap <= minG * 1.01 || gap >= maxG * 0.99 )
++        return fail( "No gap gives this differential impedance at this width." );
++
++    aCs.Gap = gap;
++
++    if( aResult )
++        *aResult = Analyse( aCs, true );
++
++    return true;
++}
+diff --git a/common/transline_calculations/field_solver_2d.h b/common/transline_calculations/field_solver_2d.h
+new file mode 100644
+index 0000000..032eed6
+--- /dev/null
++++ b/common/transline_calculations/field_solver_2d.h
+@@ -0,0 +1,170 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef FIELD_SOLVER_2D_H
++#define FIELD_SOLVER_2D_H
++
++#include <string>
++#include <vector>
++
++/**
++ * @file field_solver_2d.h
++ *
++ * A 2D quasi-static field solver for the cross-section of printed-circuit transmission lines:
++ * microstrip (with conformal solder mask), embedded microstrip, symmetric and asymmetric
++ * stripline over any number of dielectric layers, coplanar lines with and without a ground
++ * plane, and the edge-coupled (differential) version of each.
++ *
++ * Method: Laplace's equation for the potential in the cross-section, solved with bilinear finite
++ * elements on a graded tensor-product mesh (fine at the conductors' edges and the dielectric
++ * interfaces, growing geometrically away from them; reference planes are equipotential lines,
++ * open sides end in a far grounded box). The capacitance per length comes from the field energy
++ * (variational: the discrete value converges from above) on two nested meshes, extrapolated
++ * (Richardson). The line's impedance and delay follow from the capacitance with the dielectrics
++ * (C) and without them (C0): Z0 = 1 / (c0 sqrt(C C0)), eps_eff = C / C0. Pairs are solved for
++ * their odd and even modes on half the cross-section (symmetry plane). Losses are estimated:
++ * dielectric loss from the field energy in each material, conductor loss from Wheeler's
++ * incremental inductance rule (skin effect, smooth copper).
++ *
++ * All lengths are in metres. The solver depends on the C++ standard library only.
++ */
++
++
++/// One dielectric layer of the cross-section.
++struct FS2D_DIELECTRIC
++{
++    double Thickness = 0.0;     ///< m
++    double EpsilonR = 1.0;
++    double LossTangent = 0.0;
++};
++
++
++/**
++ * The cross-section of a single line or an edge-coupled pair. The vertical stack is given from
++ * the bottom up; y = 0 is the bottom face of the first layer. Above the last layer and below the
++ * first there is air unless a reference plane closes the stack there.
++ */
++struct FS2D_CROSS_SECTION
++{
++    std::vector<FS2D_DIELECTRIC> Layers;    ///< bottom to top
++
++    bool   BottomPlane = true;              ///< a reference plane at y = 0
++    bool   TopPlane = false;                ///< a reference plane on top of the last layer
++
++    double TraceY = 0.0;                    ///< bottom face of the trace(s), m
++    double TraceThickness = 35e-6;          ///< m; 0 is allowed (an infinitely thin strip)
++    double TraceWidth = 0.0;                ///< m
++
++    bool   Differential = false;            ///< an edge-coupled pair instead of a single line
++    double Gap = 0.0;                       ///< pair: edge-to-edge spacing, m
++
++    double CoplanarGap = 0.0;               ///< > 0: grounds on the trace's layer at this spacing
++    double CoplanarWidth = 0.0;             ///< width of each coplanar ground; 0: very wide
++
++    /// Solder mask: applied when the trace lies on the top face of the stack with air above it
++    /// (an outer-layer line). It covers the stack's top face and wraps the conductors
++    /// conformally with this thickness.
++    double MaskThickness = 0.0;
++    double MaskEpsilonR = 3.5;
++    double MaskLossTangent = 0.02;
++
++    double Conductivity = 5.8e7;            ///< S/m (copper), for the conductor loss
++    double Frequency = 1e9;                 ///< Hz, for the loss estimate
++};
++
++
++/// The solver's results. Single line: the "odd" values are the line's own (Z0, eps_eff, ...).
++struct FS2D_RESULT
++{
++    bool        Ok = false;
++    std::string Error;
++
++    double Z0 = 0.0;                    ///< single line: Z0; pair: odd-mode impedance
++    double ZEven = 0.0;                 ///< pair: even-mode impedance
++    double ZDiff = 0.0;                 ///< pair: differential impedance (2 Z_odd)
++    double ZCommon = 0.0;               ///< pair: common-mode impedance (Z_even / 2)
++    double EpsEff = 0.0;                ///< single line, or odd mode of a pair
++    double EpsEffEven = 0.0;            ///< pair: even mode
++    double DelayPerMetre = 0.0;         ///< s/m (single line, or the odd mode of a pair)
++    double DelayEvenPerMetre = 0.0;     ///< s/m, pair: even mode
++    double CapacitancePerMetre = 0.0;   ///< F/m (single, or odd mode per line)
++    double InductancePerMetre = 0.0;    ///< H/m (single, or odd mode per line)
++
++    double LossDielectric = 0.0;        ///< dB/m at the cross-section's frequency
++    double LossConductor = 0.0;         ///< dB/m at the cross-section's frequency
++
++    double Impedance() const;           ///< Z0 of a single line, ZDiff of a pair
++    double LossTotal() const { return LossDielectric + LossConductor; }
++};
++
++
++class FIELD_SOLVER_2D
++{
++public:
++    /**
++     * @param aAccuracy 0: fast (one mesh, about 1 %), 1: normal (two nested meshes and
++     *                  extrapolation, about 0.2 %), 2: fine (as 1 on a finer mesh).
++     */
++    explicit FIELD_SOLVER_2D( int aAccuracy = 1 );
++
++    /// The cross-section's impedance, delay and losses (aWithLoss: also the conductor loss,
++    /// two more solutions).
++    FS2D_RESULT Analyse( const FS2D_CROSS_SECTION& aCs, bool aWithLoss = true ) const;
++
++    /**
++     * The trace width that gives aTargetZ: Z0 for a single line, the differential impedance
++     * for a pair (at the cross-section's gap). On success aCs.TraceWidth is the width and
++     * aResult (if given) the analysis at that width.
++     */
++    bool SynthesizeWidth( FS2D_CROSS_SECTION& aCs, double aTargetZ, FS2D_RESULT* aResult,
++                          std::string* aError = nullptr ) const;
++
++    /// The gap of a pair that gives the differential impedance aTargetZDiff at its width.
++    bool SynthesizeGap( FS2D_CROSS_SECTION& aCs, double aTargetZDiff, FS2D_RESULT* aResult,
++                        std::string* aError = nullptr ) const;
++
++    /// A check of the cross-section; empty when it can be solved.
++    static std::string Validate( const FS2D_CROSS_SECTION& aCs );
++
++    /// Nodes of the last solution's finest mesh (for tests and diagnostics).
++    size_t LastMeshNodes() const { return m_lastNodes; }
++
++private:
++    enum class MODE { SINGLE, ODD, EVEN };
++
++    struct CAPACITANCES
++    {
++        double C = 0.0;         ///< with the dielectrics, F/m
++        double C0 = 0.0;        ///< in air, F/m
++        double TanDeltaEff = 0.0;
++        bool   Ok = false;
++    };
++
++    CAPACITANCES capacitances( const FS2D_CROSS_SECTION& aCs, MODE aMode, int aLevels ) const;
++    double       conductorResistance( const FS2D_CROSS_SECTION& aCs, MODE aMode ) const;
++
++    /// Z0 of a single line or the differential impedance of a pair, without the other mode
++    /// and the losses (for the synthesis); < 0 when it cannot be solved.
++    double       impedanceOnly( const FS2D_CROSS_SECTION& aCs ) const;
++
++    int            m_accuracy;
++    mutable size_t m_lastNodes = 0;
++};
++
++#endif // FIELD_SOLVER_2D_H
+diff --git a/include/project/tuning_profiles.h b/include/project/tuning_profiles.h
+index e00792c..de984a0 100644
+--- a/include/project/tuning_profiles.h
++++ b/include/project/tuning_profiles.h
+@@ -89,6 +89,8 @@ public:
+ 
+     void SetWidth( const int aWidth ) { m_width = aWidth; }
+     void SetDiffPairGap( const int aDiffPairGap ) { m_diffPairGap = aDiffPairGap; }
++    /// iS1: spacing to coplanar ground beside the track on its layer (0: none)
++    void SetCoplanarGap( const int aCoplanarGap ) { m_coplanarGap = aCoplanarGap; }
+     void SetDelay( const int aDelay ) { m_delay = aDelay; }
+     void SetEnableTimeDomainTuning( bool aEnable ) { m_enableTimeDomainTuning = aEnable; }
+ 
+@@ -98,6 +100,7 @@ public:
+ 
+     int GetWidth() const { return m_width; }
+     int GetDiffPairGap() const { return m_diffPairGap; }
++    int GetCoplanarGap() const { return m_coplanarGap; }
+     int GetDelay( const bool aForce = false ) const { return ( m_enableTimeDomainTuning || aForce ) ? m_delay : 0; }
+ 
+     bool operator==( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& other ) const
+@@ -117,6 +120,9 @@ public:
+         if( m_diffPairGap != other.m_diffPairGap )
+             return false;
+ 
++        if( m_coplanarGap != other.m_coplanarGap )
++            return false;
++
+         if( m_delay != other.m_delay )
+             return false;
+ 
+@@ -133,6 +139,7 @@ private:
+ 
+     int m_width{ 0 };
+     int m_diffPairGap{ 0 };
++    int m_coplanarGap{ 0 };
+     int m_delay{ 0 };
+ 
+     bool m_enableTimeDomainTuning{ false };
+@@ -161,6 +168,9 @@ struct TUNING_PROFILE
+     // This is not persisted - but is used for quick lookup for track statistics calculations
+     std::map<PCB_LAYER_ID, DELAY_PROFILE_TRACK_PROPAGATION_ENTRY> m_TrackPropagationEntriesMap;
+ 
++    /// iS1 ECAD Editor: the frequency of the field solver's loss estimate, Hz
++    double m_LossFrequency{ 1e9 };
++
+     bool operator==( const TUNING_PROFILE& aOther ) const
+     {
+         if( m_ProfileName != aOther.m_ProfileName )
+@@ -172,6 +182,9 @@ struct TUNING_PROFILE
+         if( m_TargetImpedance != aOther.m_TargetImpedance )
+             return false;
+ 
++        if( m_LossFrequency != aOther.m_LossFrequency )
++            return false;
++
+         if( m_EnableTimeDomainTuning != aOther.m_EnableTimeDomainTuning )
+             return false;
+ 
+diff --git a/pcbnew/board_stackup_manager/panel_board_stackup.cpp b/pcbnew/board_stackup_manager/panel_board_stackup.cpp
+index 13f3f55..1a463af 100644
+--- a/pcbnew/board_stackup_manager/panel_board_stackup.cpp
++++ b/pcbnew/board_stackup_manager/panel_board_stackup.cpp
+@@ -1273,6 +1273,24 @@ bool PANEL_SETUP_BOARD_STACKUP::transferDataFromUIToStackup()
+ }
+ 
+ 
++bool PANEL_SETUP_BOARD_STACKUP::GetEditedStackup( BOARD_STACKUP& aStackup )
++{
++    if( !transferDataFromUIToStackup() )
++        return false;
++
++    aStackup.RemoveAll();
++
++    for( BOARD_STACKUP_ITEM* item : m_stackup.GetList() )
++    {
++        if( item->IsEnabled() )
++            aStackup.Add( new BOARD_STACKUP_ITEM( *item ) );
++    }
++
++    aStackup.m_HasDielectricConstrains = m_stackup.m_HasDielectricConstrains;
++    return true;
++}
++
++
+ bool PANEL_SETUP_BOARD_STACKUP::TransferDataFromWindow()
+ {
+     if( !transferDataFromUIToStackup() )
+diff --git a/pcbnew/board_stackup_manager/panel_board_stackup.h b/pcbnew/board_stackup_manager/panel_board_stackup.h
+index 01f24cf..6a2501e 100644
+--- a/pcbnew/board_stackup_manager/panel_board_stackup.h
++++ b/pcbnew/board_stackup_manager/panel_board_stackup.h
+@@ -119,6 +119,13 @@ public:
+     // Called by wxWidgets: transfer current settings stored in m_stackup to the board
+     bool TransferDataFromWindow() override;
+ 
++    /**
++     * iS1 ECAD Editor: the stackup as currently edited in this panel (enabled layers only), for
++     * the impedance field solver of the tuning profiles before the dialog is closed.
++     * @return false if a value in the panel is invalid (aStackup is then left unchanged).
++     */
++    bool GetEditedStackup( BOARD_STACKUP& aStackup );
++
+ private:
+     /** Creates the controls in a BOARD_STACKUP_ROW_UI_ITEM relative to the aStackupItem.
+      * @return a BOARD_STACKUP_ROW_UI_ITEM filled with corresponding widgets
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp b/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
+index 6237415..e2ea8a3 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
++++ b/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
+@@ -34,6 +34,11 @@
+ #include <widgets/grid_text_button_helpers.h>
+ #include <widgets/paged_dialog.h>
+ #include <widgets/wx_grid.h>
++#include <wx/busyinfo.h>
++#include <wx/button.h>
++#include <wx/utils.h>
++#include <board_stackup_manager/stackup_predefined_prms.h>
++#include <widgets/ui_common.h>
+ 
+ PANEL_SETUP_TUNING_PROFILE_INFO::PANEL_SETUP_TUNING_PROFILE_INFO( wxWindow*                    aParentWindow,
+                                                                   PANEL_SETUP_TUNING_PROFILES* parentPanel ) :
+@@ -82,6 +87,29 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
+     m_trackPropagationGrid->BeginBatch();
+     m_trackPropagationGrid->SetUseNativeColLabels();
+ 
++    // iS1 ECAD Editor: the coplanar gap and the 2D field solver's results
++    if( m_trackPropagationGrid->GetNumberCols() < TRACK_GRID_COL_COUNT )
++        m_trackPropagationGrid->AppendCols( TRACK_GRID_COL_COUNT - m_trackPropagationGrid->GetNumberCols() );
++
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_SIGNAL_LAYER, _( "Signal Layer" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_TOP_REFERENCE, _( "Top Reference" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_BOTTOM_REFERENCE, _( "Bottom Reference" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_TRACK_WIDTH, _( "Track Width" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_TRACK_GAP, _( "Diff Pair Gap" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_COPLANAR_GAP, _( "Coplanar Gap" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_DELAY, _( "Unit Delay" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_IMPEDANCE, _( "Impedance" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_EPS_EFF, _( "Effective Dk" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_LOSS, _( "Loss" ) );
++
++    for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS } )
++    {
++        wxGridCellAttr* resultAttr = new wxGridCellAttr;
++        resultAttr->SetReadOnly();
++        resultAttr->SetAlignment( wxALIGN_RIGHT, wxALIGN_CENTER );
++        m_trackPropagationGrid->SetColAttr( col, resultAttr );
++    }
++
+     m_trackPropagationGrid->EnsureColLabelsVisible();
+     m_trackPropagationGrid->PushEventHandler( new GRID_TRICKS( m_trackPropagationGrid ) );
+     m_trackPropagationGrid->SetSelectionMode( wxGrid::wxGridSelectRows );
+@@ -96,6 +124,9 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
+     m_trackPropagationGrid->SetAutoEvalColUnits( TRACK_GRID_TRACK_GAP,
+                                                  unitsProvider->GetUnitsFromType( EDA_DATA_TYPE::DISTANCE ) );
+     trackColIds.push_back( TRACK_GRID_TRACK_GAP );
++    m_trackPropagationGrid->SetAutoEvalColUnits( TRACK_GRID_COPLANAR_GAP,
++                                                 unitsProvider->GetUnitsFromType( EDA_DATA_TYPE::DISTANCE ) );
++    trackColIds.push_back( TRACK_GRID_COPLANAR_GAP );
+     m_trackPropagationGrid->SetAutoEvalCols( trackColIds );
+ 
+     // Add the calculation editors
+@@ -150,6 +181,58 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
+     // Hide the trace gap as we start in single mode
+     m_trackPropagationGrid->HideCol( TRACK_GRID_TRACK_GAP );
+ 
++    // iS1 ECAD Editor: what the 2D field solver does, the loss frequency and Calculate All.
++    wxSizer* trackSizer = m_panelTrackPropagation->GetSizer();
++
++    m_solverHelp = new wxStaticText(
++            m_panelTrackPropagation, wxID_ANY,
++            _( "Sizes come from a 2D field solver of each layer's cross-section on the physical stackup. "
++               "Calculate All sizes every row for the target impedance; DRC checks the tracks of net classes "
++               "with this profile." ) );
++    m_solverHelp->SetFont( KIUI::GetInfoFont( this ) );
++    m_solverHelp->SetToolTip(
++            _( "The solver models every dielectric layer, the copper thickness and an outer layer's solder "
++               "mask. Calculate All (or the button in a Track Width, Diff Pair Gap or Unit Delay cell) sizes "
++               "the tracks; in a new profile it first adds a row per copper layer, referenced to its "
++               "neighbours. <None> as a reference: an embedded or surface line. A Coplanar Gap adds ground "
++               "beside the track. DRC: Violation Severity, Tuning profile track geometries." ) );
++    m_solverHelp->Wrap( FromDIP( 740 ) );
++    m_trackPropagationGrid->SetMinSize( wxSize( -1, FromDIP( 120 ) ) );
++
++    if( trackSizer )
++        trackSizer->Insert( 1, m_solverHelp, 0, wxEXPAND | wxTOP | wxRIGHT | wxLEFT, 5 );
++
++    if( trackSizer && trackSizer->GetItemCount() > 0 )
++    {
++        wxSizerItem* buttonsItem = trackSizer->GetItem( trackSizer->GetItemCount() - 1 );
++
++        if( wxSizer* buttons = buttonsItem ? buttonsItem->GetSizer() : nullptr )
++        {
++            buttons->AddStretchSpacer();
++
++            wxStaticText* lossLabel = new wxStaticText( m_panelTrackPropagation, wxID_ANY, _( "Loss at:" ) );
++            buttons->Add( lossLabel, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
++
++            m_lossFrequency = new wxTextCtrl( m_panelTrackPropagation, wxID_ANY, wxT( "1" ) );
++            m_lossFrequency->SetMinSize( wxSize( m_lossFrequency->GetTextExtent( wxT( "00000.00" ) ).x, -1 ) );
++            m_lossFrequency->SetToolTip( _( "Frequency of the loss estimate (dielectric loss and skin-effect "
++                                            "conductor loss, smooth copper)" ) );
++            buttons->Add( m_lossFrequency, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
++
++            wxStaticText* ghzLabel = new wxStaticText( m_panelTrackPropagation, wxID_ANY, _( "GHz" ) );
++            buttons->Add( ghzLabel, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, 5 );
++
++            m_calculateAll = new wxButton( m_panelTrackPropagation, wxID_ANY, _( "Calculate All" ) );
++            m_calculateAll->SetToolTip( _( "Size every layer's tracks for the target impedance with the field "
++                                           "solver" ) );
++            buttons->Add( m_calculateAll, 0, wxALIGN_CENTER_VERTICAL | wxALL, 5 );
++            m_calculateAll->Bind( wxEVT_BUTTON, &PANEL_SETUP_TUNING_PROFILE_INFO::onCalculateAll, this );
++        }
++    }
++
++    m_trackPropagationGrid->Bind( wxEVT_GRID_CELL_CHANGED, &PANEL_SETUP_TUNING_PROFILE_INFO::onTrackGridCellChanged,
++                                  this );
++
+     UpdateLayerNames();
+     Layout();
+ }
+@@ -190,8 +273,16 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::LoadProfile( const TUNING_PROFILE& aProfil
+         m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_TRACK_WIDTH, entry.GetWidth() );
+         m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_TRACK_GAP, entry.GetDiffPairGap() );
+         m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_DELAY, entry.GetDelay( true ) );
++
++        if( entry.GetCoplanarGap() > 0 )
++            m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_COPLANAR_GAP, entry.GetCoplanarGap() );
++        else
++            m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_COPLANAR_GAP, wxEmptyString );
+     }
+ 
++    if( m_lossFrequency )
++        m_lossFrequency->SetValue( wxString::FromDouble( aProfile.m_LossFrequency / 1e9 ) );
++
+     for( const auto& entry : aProfile.m_ViaOverrides )
+     {
+         const int row = m_viaOverrides->GetNumberRows();
+@@ -205,6 +296,9 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::LoadProfile( const TUNING_PROFILE& aProfil
+     }
+ 
+     UpdateLayerNames();
++
++    // iS1 ECAD Editor: the field solver's results of the stored sizes
++    analyseAllRows();
+ }
+ 
+ 
+@@ -215,6 +309,7 @@ TUNING_PROFILE PANEL_SETUP_TUNING_PROFILE_INFO::GetProfile() const
+     profile.m_Type = static_cast<TUNING_PROFILE::PROFILE_TYPE>( m_type->GetSelection() );
+     profile.m_EnableTimeDomainTuning = m_enableDelayTuning->GetValue();
+     profile.m_ViaPropagationDelay = m_viaPropagationUnits.GetIntValue();
++    profile.m_LossFrequency = getLossFrequency();
+ 
+     double targetImpedance;
+ 
+@@ -253,6 +348,8 @@ TUNING_PROFILE PANEL_SETUP_TUNING_PROFILE_INFO::GetProfile() const
+ 
+         entry.SetWidth( m_trackPropagationGrid->GetUnitValue( row, TRACK_GRID_TRACK_WIDTH ) );
+         entry.SetDiffPairGap( m_trackPropagationGrid->GetUnitValue( row, TRACK_GRID_TRACK_GAP ) );
++        entry.SetCoplanarGap( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( row, TRACK_GRID_COPLANAR_GAP )
++                                                   .value_or( 0 ) ) );
+         entry.SetDelay( m_trackPropagationGrid->GetUnitValue( row, TRACK_GRID_DELAY ) );
+         entry.SetEnableTimeDomainTuning( profile.m_EnableTimeDomainTuning );
+ 
+@@ -505,6 +602,13 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::onChangeProfileType( TUNING_PROFILE::PROFI
+         m_trackPropagationGrid->HideCol( TRACK_GRID_TRACK_GAP );
+     else
+         m_trackPropagationGrid->ShowCol( TRACK_GRID_TRACK_GAP );
++
++    // iS1 ECAD Editor: results of the other type no longer apply
++    for( int row = 0; row < m_trackPropagationGrid->GetNumberRows(); ++row )
++    {
++        for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS } )
++            m_trackPropagationGrid->SetCellValue( row, col, wxEmptyString );
++    }
+ }
+ 
+ 
+@@ -570,6 +674,7 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::OnAddTrackRow( wxCommandEvent& event )
+ 
+     m_trackPropagationGrid->SetUnitValue( numRows, TRACK_GRID_TRACK_WIDTH, 0 );
+     m_trackPropagationGrid->SetUnitValue( numRows, TRACK_GRID_TRACK_GAP, 0 );
++    m_trackPropagationGrid->SetCellValue( numRows, TRACK_GRID_COPLANAR_GAP, wxEmptyString );
+     m_trackPropagationGrid->SetUnitValue( numRows, TRACK_GRID_DELAY, 0 );
+     UpdateLayerNames();
+ }
+@@ -702,18 +807,9 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::getDielectricLayers( const std::vector<BOA
+ 
+ void PANEL_SETUP_TUNING_PROFILE_INFO::calculateTrackParametersForCell( const int aRow, const int aCol )
+ {
+-    // Determine if this is a stripline or microstrip geometry
+-    const wxString signalLayerName = m_trackPropagationGrid->GetCellValue( aRow, TRACK_GRID_SIGNAL_LAYER );
+-
+-    if( !m_parentPanel->m_layerNamesToIDs.contains( signalLayerName ) )
+-        return;
+-
+-    const PCB_LAYER_ID                 signalLayer = m_parentPanel->m_layerNamesToIDs.at( signalLayerName );
+-    const TUNING_PROFILE::PROFILE_TYPE profileType = m_type->GetSelection() == 0
+-                                                             ? TUNING_PROFILE::PROFILE_TYPE::SINGLE
+-                                                             : TUNING_PROFILE::PROFILE_TYPE::DIFFERENTIAL;
+-    const bool                         isMicrostrip = IsFrontLayer( signalLayer ) || IsBackLayer( signalLayer );
+-    CalculationType                    calculationType;
++    // iS1 ECAD Editor: the 2D field solver instead of the closed-form microstrip and stripline
++    // formulas (which average the dielectrics and know no solder mask or coplanar ground).
++    CalculationType calculationType;
+ 
+     switch( aCol )
+     {
+@@ -723,105 +819,461 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::calculateTrackParametersForCell( const int
+     default: calculationType = CalculationType::WIDTH; break;
+     }
+ 
+-    if( profileType == TUNING_PROFILE::PROFILE_TYPE::DIFFERENTIAL ) // Differential tracks mode
++    wxString error;
++
++    if( !solveRow( aRow, calculationType, error ) )
++        DisplayErrorMessage( m_parentPanel->m_dlg, wxString::Format( _( "Error: %s" ), error ) );
++}
++
++
++bool PANEL_SETUP_TUNING_PROFILE_INFO::buildCrossSection( int aRow, FS2D_CROSS_SECTION& aCs, wxString& aError ) const
++{
++    const EDA_IU_SCALE& iuScale = m_parentPanel->m_unitsProvider->GetIuScale();
++
++    auto metres = [&]( int aIU )
+     {
+-        int calculatedWidth = 0;
+-        int calculatedGap = 0;
+-        int calculatedDelay = 0;
++        return iuScale.IUTomm( aIU ) / 1000.0;
++    };
+ 
+-        CALCULATION_RESULT result;
++    auto layerOf = [&]( int aCol, PCB_LAYER_ID& aLayer ) -> bool
++    {
++        const wxString name = m_trackPropagationGrid->GetCellValue( aRow, aCol );
+ 
+-        if( isMicrostrip )
+-            result = calculateDifferentialMicrostrip( aRow, calculationType );
+-        else
+-            result = calculateDifferentialStripline( aRow, calculationType );
++        if( !m_parentPanel->m_layerNamesToIDs.contains( name ) )
++            return false;
+ 
+-        if( !result.OK )
++        aLayer = m_parentPanel->m_layerNamesToIDs.at( name );
++        return true;
++    };
++
++    PCB_LAYER_ID signalLayer = UNDEFINED_LAYER;
++    PCB_LAYER_ID topReference = UNDEFINED_LAYER;
++    PCB_LAYER_ID bottomReference = UNDEFINED_LAYER;
++
++    if( !layerOf( TRACK_GRID_SIGNAL_LAYER, signalLayer ) )
++    {
++        aError = _( "Signal layer not found in stackup" );
++        return false;
++    }
++
++    layerOf( TRACK_GRID_TOP_REFERENCE, topReference );
++    layerOf( TRACK_GRID_BOTTOM_REFERENCE, bottomReference );
++
++    const BOARD_STACKUP                     stackup = m_parentPanel->GetStackup();
++    const std::vector<BOARD_STACKUP_ITEM*>& list = stackup.GetList();
++    const int                               sig = getStackupLayerId( list, signalLayer );
++    const int topIdx = topReference != UNDEFINED_LAYER ? getStackupLayerId( list, topReference ) : -1;
++    const int botIdx = bottomReference != UNDEFINED_LAYER ? getStackupLayerId( list, bottomReference ) : -1;
++
++    if( sig < 0 )
++    {
++        aError = _( "Signal layer not found in stackup" );
++        return false;
++    }
++
++    if( topReference != UNDEFINED_LAYER && ( topIdx < 0 || topIdx >= sig ) )
++    {
++        aError = _( "Top reference layer must be above signal layer in board stackup" );
++        return false;
++    }
++
++    if( bottomReference != UNDEFINED_LAYER && ( botIdx < 0 || botIdx <= sig ) )
++    {
++        aError = _( "Bottom reference layer must be below signal layer in board stackup" );
++        return false;
++    }
++
++    auto isPrepreg = [&]( int aIdx )
++    {
++        return aIdx >= 0 && aIdx < (int) list.size() && list[aIdx]->GetType() == BS_ITEM_TYPE_DIELECTRIC
++               && list[aIdx]->GetTypeName().CmpNoCase( KEY_PREPREG ) == 0;
++    };
++
++    auto material = [&]( int aIdx ) -> FS2D_DIELECTRIC
++    {
++        const BOARD_STACKUP_ITEM* item = list[aIdx];
++        return { 0.0, std::max( 1.0, item->GetEpsilonR( 0 ) ), std::max( 0.0, item->GetLossTangent( 0 ) ) };
++    };
++
++    // The fill of a copper layer's own band (between its tracks): the resin of an adjacent
++    // prepreg, else the dielectric on aSide.
++    auto copperFill = [&]( int aIdx, int aSide ) -> FS2D_DIELECTRIC
++    {
++        for( int n : { aIdx - 1, aIdx + 1 } )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, wxString::Format( _( "Error: %s" ), result.ErrorMsg ) );
+-            return;
++            if( isPrepreg( n ) )
++                return material( n );
++        }
++
++        for( int n = aIdx + aSide; n >= 0 && n < (int) list.size(); n += aSide )
++        {
++            if( list[n]->GetType() == BS_ITEM_TYPE_DIELECTRIC )
++                return material( n );
+         }
+ 
+-        calculatedWidth = result.Width;
+-        calculatedGap = result.DiffPairGap;
+-        calculatedDelay = result.Delay;
++        return { 0.0, 1.0, 0.0 };
++    };
++
++    // One side of the track, outward from it: dielectric slabs up to the reference plane (or
++    // the board's face). A solder mask right on the track's face is its conformal coating.
++    struct SIDE
++    {
++        std::vector<FS2D_DIELECTRIC> Slabs;
++        bool                         Plane = false;
++        const BOARD_STACKUP_ITEM*    Mask = nullptr;
++    };
+ 
+-        const bool widthOk = calculatedWidth > 0;
+-        const bool gapOk = calculatedGap > 0;
+-        const bool delayOk = calculatedDelay > 0;
++    auto walk = [&]( int aStep, int aRefIdx ) -> SIDE
++    {
++        SIDE side;
++        side.Plane = aRefIdx >= 0;
+ 
+-        if( !widthOk )
++        for( int i = sig + aStep; i >= 0 && i < (int) list.size() && i != aRefIdx; i += aStep )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, _( "Could not compute track width" ) );
+-            return;
++            const BOARD_STACKUP_ITEM* item = list[i];
++
++            if( !item->IsEnabled() )
++                continue;
++
++            switch( item->GetType() )
++            {
++            case BS_ITEM_TYPE_DIELECTRIC:
++            {
++                const int n = item->GetSublayersCount();
++
++                for( int k = 0; k < n; ++k )
++                {
++                    const int sub = aStep > 0 ? k : n - 1 - k;
++                    side.Slabs.push_back( { metres( item->GetThickness( sub ) ), std::max( 1.0, item->GetEpsilonR( sub ) ),
++                                            std::max( 0.0, item->GetLossTangent( sub ) ) } );
++                }
++
++                break;
++            }
++
++            case BS_ITEM_TYPE_COPPER:
++            {
++                // A copper layer that isn't a reference: its band is mostly resin. An outer one is
++                // left out (the solder mask lies on the dielectric there).
++                const bool outer = item->GetBrdLayerId() == F_Cu || item->GetBrdLayerId() == B_Cu;
++
++                if( !outer )
++                {
++                    FS2D_DIELECTRIC fill = copperFill( i, aStep );
++                    fill.Thickness = metres( item->GetThickness() );
++                    side.Slabs.push_back( fill );
++                }
++
++                break;
++            }
++
++            case BS_ITEM_TYPE_SOLDERMASK:
++                if( side.Slabs.empty() && !side.Plane )
++                    side.Mask = item;   // on the track's own face: conformal
++                else
++                    side.Slabs.push_back( { metres( item->GetThickness() ), std::max( 1.0, item->GetEpsilonR() ),
++                                            std::max( 0.0, item->GetLossTangent() ) } );
++
++                break;
++
++            default: break;   // silkscreen, paste
++            }
+         }
+-        else if( !gapOk )
++
++        return side;
++    };
++
++    const SIDE up = walk( -1, topIdx );   // towards the front
++    const SIDE down = walk( +1, botIdx );
++
++    // The solver's frame has the open face (if any) above the track: a back-side line is seen
++    // from below.
++    const bool  backOuter = signalLayer == B_Cu;
++    const SIDE& below = backOuter ? up : down;
++    const SIDE& above = backOuter ? down : up;
++    const bool  outer = signalLayer == F_Cu || signalLayer == B_Cu;
++
++    aCs = FS2D_CROSS_SECTION();
++
++    for( auto it = below.Slabs.rbegin(); it != below.Slabs.rend(); ++it )
++        aCs.Layers.push_back( *it );
++
++    aCs.TraceY = 0.0;
++
++    for( const FS2D_DIELECTRIC& slab : aCs.Layers )
++        aCs.TraceY += slab.Thickness;
++
++    aCs.TraceThickness = metres( list[sig]->GetThickness() );
++
++    if( !outer )
++    {
++        FS2D_DIELECTRIC band = copperFill( sig, -1 );
++        band.Thickness = aCs.TraceThickness;
++        aCs.Layers.push_back( band );
++    }
++
++    for( const FS2D_DIELECTRIC& slab : above.Slabs )
++        aCs.Layers.push_back( slab );
++
++    aCs.BottomPlane = below.Plane;
++    aCs.TopPlane = above.Plane;
++
++    if( outer && above.Mask )
++    {
++        aCs.MaskThickness = metres( above.Mask->GetThickness() );
++        aCs.MaskEpsilonR = std::max( 1.0, above.Mask->GetEpsilonR() );
++        aCs.MaskLossTangent = std::max( 0.0, above.Mask->GetLossTangent() );
++    }
++
++    const bool differential = m_type->GetSelection() != 0;
++    aCs.Differential = differential;
++    aCs.TraceWidth = metres( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, TRACK_GRID_TRACK_WIDTH )
++                                                  .value_or( 0 ) ) );
++    aCs.Gap = differential ? metres( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, TRACK_GRID_TRACK_GAP )
++                                                         .value_or( 0 ) ) )
++                           : 0.0;
++    aCs.CoplanarGap = metres( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( aRow, TRACK_GRID_COPLANAR_GAP )
++                                                   .value_or( 0 ) ) );
++    aCs.Conductivity = 1.0 / RHO;
++    aCs.Frequency = getLossFrequency();
++
++    if( !aCs.BottomPlane && !aCs.TopPlane && aCs.CoplanarGap <= 0.0 )
++    {
++        aError = _( "Choose a reference layer, or a coplanar gap for a coplanar line" );
++        return false;
++    }
++
++    return true;
++}
++
++
++bool PANEL_SETUP_TUNING_PROFILE_INFO::solveRow( int aRow, CalculationType aType, wxString& aError )
++{
++    const EDA_IU_SCALE& iuScale = m_parentPanel->m_unitsProvider->GetIuScale();
++    FS2D_CROSS_SECTION  cs;
++
++    if( !buildCrossSection( aRow, cs, aError ) )
++        return false;
++
++    const FIELD_SOLVER_2D solver;
++    FS2D_RESULT           result;
++    std::string           error;
++    const double          targetZ = getTargetImpedance();
++    wxBusyCursor          busy;
++
++    if( aType == CalculationType::WIDTH || aType == CalculationType::GAP )
++    {
++        if( targetZ <= 0 )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, _( "Could not compute differential pair gap" ) );
+-            return;
++            aError = _( "Target impedance must be greater than 0" );
++            return false;
+         }
+-        else if( !delayOk )
++    }
++
++    if( aType == CalculationType::WIDTH )
++    {
++        if( cs.Differential && cs.Gap <= 0.0 )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, _( "Could not compute track propagation delay" ) );
+-            return;
++            // No gap yet: start from the height over the nearest reference plane.
++            const double h = cs.BottomPlane ? cs.TraceY : 0.0;
++            double       stack = 0.0;
++
++            for( const FS2D_DIELECTRIC& slab : cs.Layers )
++                stack += slab.Thickness;
++
++            const double hTop = cs.TopPlane ? stack - cs.TraceY - cs.TraceThickness : 0.0;
++            cs.Gap = std::max( 50e-6, ( h > 0.0 && hTop > 0.0 ) ? std::min( h, hTop ) : std::max( h, hTop ) );
+         }
+ 
+-        if( calculationType == CalculationType::WIDTH )
++        if( !solver.SynthesizeWidth( cs, targetZ, &result, &error ) )
+         {
+-            m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_WIDTH, calculatedWidth );
++            aError = wxString::FromUTF8( error );
++            return false;
+         }
+-        else if( calculationType == CalculationType::GAP )
++    }
++    else if( aType == CalculationType::GAP )
++    {
++        if( !cs.Differential )
++            return true;
++
++        if( cs.TraceWidth <= 0.0 )
+         {
+-            m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_GAP, calculatedGap );
++            aError = _( "Width must be greater than 0 to calculate diff pair gap" );
++            return false;
+         }
+ 
+-        m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_DELAY, calculatedDelay );
++        if( !solver.SynthesizeGap( cs, targetZ, &result, &error ) )
++        {
++            aError = wxString::FromUTF8( error );
++            return false;
++        }
+     }
+-    else // Single track mode
++    else
+     {
+-        int calculatedWidth = 0;
+-        int calculatedDelay = 0;
+-
+-        CALCULATION_RESULT result;
++        if( cs.TraceWidth <= 0.0 )
++        {
++            aError = _( "Width must be greater than 0 to calculate delay" );
++            return false;
++        }
+ 
+-        if( isMicrostrip )
+-            result = calculateSingleMicrostrip( aRow, calculationType );
+-        else
+-            result = calculateSingleStripline( aRow, calculationType );
++        result = solver.Analyse( cs );
+ 
+-        if( !result.OK )
++        if( !result.Ok )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, wxString::Format( _( "Error: %s" ), result.ErrorMsg ) );
+-            return;
++            aError = wxString::FromUTF8( result.Error );
++            return false;
+         }
++    }
++
++    m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_WIDTH, iuScale.mmToIU( cs.TraceWidth * 1000.0 ) );
++
++    if( cs.Differential )
++        m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_GAP, iuScale.mmToIU( cs.Gap * 1000.0 ) );
++
++    // ps/cm from s/m
++    const double psPerCm = result.DelayPerMetre * 1e12 / 100.0;
++    m_trackPropagationGrid->SetUnitValue(
++            aRow, TRACK_GRID_DELAY,
++            static_cast<int>( EDA_UNIT_UTILS::UI::FromUserUnit( iuScale, EDA_UNITS::PS_PER_CM, psPerCm ) ) );
++
++    showRowResult( aRow, result );
++    return true;
++}
+ 
+-        calculatedWidth = result.Width;
+-        calculatedDelay = result.Delay;
+ 
+-        const bool widthOk = calculatedWidth > 0;
+-        const bool delayOk = calculatedDelay > 0;
++void PANEL_SETUP_TUNING_PROFILE_INFO::showRowResult( int aRow, const FS2D_RESULT& aResult )
++{
++    if( !aResult.Ok )
++    {
++        for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS } )
++            m_trackPropagationGrid->SetCellValue( aRow, col, wxEmptyString );
+ 
+-        if( !widthOk )
++        return;
++    }
++
++    const bool imperial = EDA_UNIT_UTILS::IsImperialUnit( m_parentPanel->m_unitsProvider->GetUserUnits() );
++    const double loss = aResult.LossTotal();   // dB/m
++
++    m_trackPropagationGrid->SetCellValue( aRow, TRACK_GRID_IMPEDANCE,
++                                          wxString::Format( wxS( "%.2f Ω" ), aResult.Impedance() ) );
++    m_trackPropagationGrid->SetCellValue( aRow, TRACK_GRID_EPS_EFF, wxString::Format( wxS( "%.3f" ), aResult.EpsEff ) );
++    m_trackPropagationGrid->SetCellValue( aRow, TRACK_GRID_LOSS,
++                                          imperial ? wxString::Format( wxS( "%.4f dB/in" ), loss * 0.0254 )
++                                                   : wxString::Format( wxS( "%.3f dB/m" ), loss ) );
++}
++
++
++void PANEL_SETUP_TUNING_PROFILE_INFO::analyseAllRows()
++{
++    const FIELD_SOLVER_2D solver;
++
++    for( int row = 0; row < m_trackPropagationGrid->GetNumberRows(); ++row )
++    {
++        FS2D_CROSS_SECTION cs;
++        wxString           error;
++        FS2D_RESULT        result;
++
++        if( buildCrossSection( row, cs, error ) && cs.TraceWidth > 0.0 && ( !cs.Differential || cs.Gap > 0.0 ) )
++            result = solver.Analyse( cs );
++
++        showRowResult( row, result );
++    }
++}
++
++
++void PANEL_SETUP_TUNING_PROFILE_INFO::onCalculateAll( wxCommandEvent& aEvent )
++{
++    m_trackPropagationGrid->CommitPendingChanges();
++
++    // A new profile: one row per copper layer, referenced to its neighbours (a microstrip on the
++    // outer layers, a stripline inside); rows of plane layers can be deleted afterwards.
++    if( m_trackPropagationGrid->GetNumberRows() == 0 )
++    {
++        const std::vector<wxString>& names = m_parentPanel->m_layerNames;
++
++        for( size_t i = 0; i < names.size(); ++i )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, _( "Could not compute track width" ) );
+-            return;
++            const int row = m_trackPropagationGrid->GetNumberRows();
++            m_trackPropagationGrid->AppendRows();
++            m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_SIGNAL_LAYER, names[i] );
++
++            if( i > 0 )
++                m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_TOP_REFERENCE, names[i - 1] );
++
++            if( i + 1 < names.size() )
++                m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_BOTTOM_REFERENCE, names[i + 1] );
++
++            m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_TRACK_WIDTH, 0 );
++            m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_TRACK_GAP, 0 );
++            m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_COPLANAR_GAP, wxEmptyString );
++            m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_DELAY, 0 );
+         }
+-        else if( !delayOk )
++    }
++
++    wxString errors;
++
++    for( int row = 0; row < m_trackPropagationGrid->GetNumberRows(); ++row )
++    {
++        wxString error;
++
++        if( !solveRow( row, CalculationType::WIDTH, error ) )
+         {
+-            DisplayErrorMessage( m_parentPanel->m_dlg, _( "Could not compute track propagation delay" ) );
+-            return;
++            errors << wxString::Format( wxS( "%s: %s\n" ),
++                                        m_trackPropagationGrid->GetCellValue( row, TRACK_GRID_SIGNAL_LAYER ), error );
+         }
++    }
++
++    if( !errors.IsEmpty() )
++        DisplayErrorMessage( m_parentPanel->m_dlg, _( "Some layers could not be calculated" ), errors );
++}
++
++
++void PANEL_SETUP_TUNING_PROFILE_INFO::onTrackGridCellChanged( wxGridEvent& aEvent )
++{
++    aEvent.Skip();
+ 
+-        if( calculationType == CalculationType::WIDTH )
++    const int row = aEvent.GetRow();
++
++    switch( aEvent.GetCol() )
++    {
++    case TRACK_GRID_SIGNAL_LAYER:
++    case TRACK_GRID_TOP_REFERENCE:
++    case TRACK_GRID_BOTTOM_REFERENCE:
++    case TRACK_GRID_TRACK_WIDTH:
++    case TRACK_GRID_TRACK_GAP:
++    case TRACK_GRID_COPLANAR_GAP:
++    {
++        // The results of the sizes as they now are (no synthesis).
++        FS2D_CROSS_SECTION cs;
++        wxString           error;
++        FS2D_RESULT        result;
++
++        if( buildCrossSection( row, cs, error ) && cs.TraceWidth > 0.0 && ( !cs.Differential || cs.Gap > 0.0 ) )
+         {
+-            m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_WIDTH, calculatedWidth );
++            wxBusyCursor busy;
++            result = FIELD_SOLVER_2D().Analyse( cs );
+         }
+ 
+-        m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_DELAY, calculatedDelay );
++        showRowResult( row, result );
++        break;
++    }
++
++    default: break;
+     }
+ }
+ 
+ 
++double PANEL_SETUP_TUNING_PROFILE_INFO::getLossFrequency() const
++{
++    double ghz = 1.0;
++
++    if( !m_lossFrequency || !m_lossFrequency->GetValue().ToDouble( &ghz ) || !( ghz > 0.0 ) )
++        ghz = 1.0;
++
++    return ghz * 1e9;
++}
++
++
+ bool PANEL_SETUP_TUNING_PROFILE_INFO::ValidateProfile( const size_t aPageIndex )
+ {
+     if( m_name->GetValue() == wxEmptyString )
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profile_info.h b/pcbnew/dialogs/panel_setup_tuning_profile_info.h
+index 6f7f824..eee971a 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profile_info.h
++++ b/pcbnew/dialogs/panel_setup_tuning_profile_info.h
+@@ -30,6 +30,7 @@
+ #include <transline_calculations/coupled_stripline.h>
+ #include <transline_calculations/microstrip.h>
+ #include <transline_calculations/stripline.h>
++#include <transline_calculations/field_solver_2d.h>
+ #include <widgets/unit_binder.h>
+ #include <board_stackup_manager/board_stackup.h>
+ #include <layer_ids.h>
+@@ -83,6 +84,7 @@ public:
+     bool ValidateProfile( size_t aPageIndex );
+ 
+ private:
++    // iS1 ECAD Editor: the coplanar gap and the field solver's results are columns of their own
+     enum TRACK_GRID_COLS
+     {
+         TRACK_GRID_SIGNAL_LAYER = 0,
+@@ -90,7 +92,12 @@ private:
+         TRACK_GRID_BOTTOM_REFERENCE,
+         TRACK_GRID_TRACK_WIDTH,
+         TRACK_GRID_TRACK_GAP,
+-        TRACK_GRID_DELAY
++        TRACK_GRID_COPLANAR_GAP,
++        TRACK_GRID_DELAY,
++        TRACK_GRID_IMPEDANCE,
++        TRACK_GRID_EPS_EFF,
++        TRACK_GRID_LOSS,
++        TRACK_GRID_COL_COUNT
+     };
+ 
+     enum VIA_GRID_COLS
+@@ -214,6 +221,34 @@ private:
+     /// Calculates the required track parameters for the given track parameters grid row and col
+     void calculateTrackParametersForCell( int aRow, int aCol );
+ 
++    /**
++     * iS1 ECAD Editor: the cross-section of a grid row for the 2D field solver, from the
++     * stackup (as edited on the physical stackup page), the row's layers and sizes.
++     */
++    bool buildCrossSection( int aRow, FS2D_CROSS_SECTION& aCs, wxString& aError ) const;
++
++    /// Solve a grid row with the field solver: synthesize its width (or a pair's gap) for the
++    /// target impedance, or analyse it (DELAY); fills the row's sizes, delay and results.
++    bool solveRow( int aRow, CalculationType aType, wxString& aError );
++
++    /// The field solver's results in a row's read-only columns
++    void showRowResult( int aRow, const FS2D_RESULT& aResult );
++
++    /// Analyse every row that has a width (the results columns)
++    void analyseAllRows();
++
++    /// Synthesize every row for the target impedance
++    void onCalculateAll( wxCommandEvent& aEvent );
++
++    void onTrackGridCellChanged( wxGridEvent& aEvent );
++
++    /// The frequency of the loss estimate (Hz)
++    double getLossFrequency() const;
++
++    wxStaticText* m_solverHelp = nullptr;
++    wxTextCtrl*   m_lossFrequency = nullptr;
++    wxButton*     m_calculateAll = nullptr;
++
+     /// Sets the panel display for the given tuning type
+     void onChangeProfileType( TUNING_PROFILE::PROFILE_TYPE aType ) const;
+ 
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profiles.cpp b/pcbnew/dialogs/panel_setup_tuning_profiles.cpp
+index 60b6213..5f8145a 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profiles.cpp
++++ b/pcbnew/dialogs/panel_setup_tuning_profiles.cpp
+@@ -221,3 +221,14 @@ std::map<wxString, wxString> PANEL_SETUP_TUNING_PROFILES::TakeProfileRenames()
+ 
+     return renames;
+ }
++
++
++BOARD_STACKUP PANEL_SETUP_TUNING_PROFILES::GetStackup() const
++{
++    BOARD_STACKUP stackup;
++
++    if( m_stackupProvider && m_stackupProvider( stackup ) && stackup.GetCount() > 0 )
++        return stackup;
++
++    return m_board->GetStackupOrDefault();
++}
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profiles.h b/pcbnew/dialogs/panel_setup_tuning_profiles.h
+index 988df6a..6d99bd6 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profiles.h
++++ b/pcbnew/dialogs/panel_setup_tuning_profiles.h
+@@ -24,6 +24,7 @@
+ #ifndef PANEL_SETUP_TUNING_PROFILES_H
+ #define PANEL_SETUP_TUNING_PROFILES_H
+ 
++#include <functional>
+ #include <memory>
+ 
+ #include <board.h>
+@@ -76,6 +77,13 @@ public:
+     /// Update the notebook display of the name for a given panel
+     void UpdateProfileName( PANEL_SETUP_TUNING_PROFILE_INFO* panel, wxString newName ) const;
+ 
++    /// iS1 ECAD Editor: where the impedance field solver takes the stackup from (the physical
++    /// stackup page as edited); unset or failing: the board's stackup.
++    void SetStackupProvider( std::function<bool( BOARD_STACKUP& )> aProvider ) { m_stackupProvider = std::move( aProvider ); }
++
++    /// The stackup the impedance field solver computes on
++    BOARD_STACKUP GetStackup() const;
++
+ private:
+     /// The parameters object to load / save data from / to
+     std::shared_ptr<TUNING_PROFILES> m_tuningProfileParameters;
+@@ -91,6 +99,8 @@ private:
+ 
+     std::unique_ptr<UNITS_PROVIDER> m_unitsProvider;
+ 
++    std::function<bool( BOARD_STACKUP& )> m_stackupProvider;
++
+     int m_numCopperLayers;
+ 
+     // Layer / index lookups
+diff --git a/pcbnew/drc/drc_test_provider_track_width.cpp b/pcbnew/drc/drc_test_provider_track_width.cpp
+index a96ae14..e3b33cd 100644
+--- a/pcbnew/drc/drc_test_provider_track_width.cpp
++++ b/pcbnew/drc/drc_test_provider_track_width.cpp
+@@ -121,8 +121,14 @@ bool DRC_TEST_PROVIDER_TRACK_WIDTH::Run()
+ 
+                     if( fail_min )
+                     {
+-                        if( constraint.m_ImplicitMin )
++                        // iS1 ECAD Editor: an impedance (tuning) profile's width is named as such.
++                        if( constraint.m_ImplicitMin
++                            && ( !constraint.GetParentRule()
++                                 || constraint.GetParentRule()->GetImplicitSource()
++                                            != DRC_IMPLICIT_SOURCE::TUNING_PROFILE ) )
++                        {
+                             constraintName = _( "board setup constraints" );
++                        }
+ 
+                         drcItem->SetErrorDetail( formatMsg( _( "(%s min width %s; actual %s)" ),
+                                                             constraintName,

@@ -1,0 +1,80 @@
+iS1: the menu bar stays calm while the pointer crosses its titles.
+
+On top of 0006 (the desktop menus) and 0010.
+- build/wasm/wx-dom.js: with a menu bar menu open, the pointer on another title opened that
+  title's menu at once. Moving from File's title down to one of its rows on a slight diagonal
+  crossed Edit's (or View's) title and switched the menu under the pointer: the row the user
+  aimed at was gone, and a click there landed in the other menu (or on its title, which closed
+  it). Now the pointer has to rest on the other title for 180 ms (MENU_TITLE_SWITCH_MS) before its
+  menu opens; leaving the title earlier keeps the open menu. A click on another title while a menu
+  is open opens that title's menu at once (as on the desktop; before, it closed the open menu); a
+  click on the open menu's own title still closes it. Keys (Left / Right) switch as before.
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index e114566..bdedcbb 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -1235,6 +1235,10 @@
+   //   accel and icon only when the item has them).
+ 
+   var MENU_HOVER_MS = 150;  // the delay before a hovered submenu opens or closes
++  // iS1: with a menu bar menu open, how long the pointer rests on another
++  // title before that title's menu opens. Crossing a title on the way into
++  // the open menu (a diagonal from File down to its rows) is not a switch.
++  var MENU_TITLE_SWITCH_MS = 180;
+   var MENU_MARGIN = 4;      // kept free between a menu and the window's edges
+ 
+   (function injectMenuStyles() {
+@@ -1341,6 +1345,7 @@
+   var menuChain = [];
+   var menuChainDismiss = null;
+   var menuBarOpen = null;   // {bar, btn}: the menu bar menu that is open
++  var menuTitleTimer = 0;   // iS1: a title's menu about to open (MENU_TITLE_SWITCH_MS)
+   var menuHoverTimer = 0;
+   var menuHoverRow = null;  // the row whose submenu menuHoverTimer opens
+   var menuByKeys = false;   // the last move in the menus was a key
+@@ -1948,21 +1953,39 @@
+         ev.stopPropagation();
+         ev.preventDefault();
+       });
++      // iS1: another title of the bar whose menu is open (its menu may open)
++      var otherOpen = function () {
++        return !!(menuBarOpen && menuBarOpen.btn !== btn && menuBarOpen.bar === el &&
++                  !menuChainDismiss && btn.isConnected);
++      };
+       btn.addEventListener('click', function (ev) {
+         ev.stopPropagation();
+-        if (menuChain.length) {
++        clearTimeout(menuTitleTimer);
++        menuTitleTimer = 0;
++        // iS1: a click on another title while a menu is open opens that
++        // title's menu (as on the desktop); on the open menu's title it closes
++        if (menuChain.length && !otherOpen()) {
+           closeMenuPopup();
+         } else {
+           btn._wxShowMenu(false);
+         }
+       });
+-      // with a menu bar menu open, the pointer on another title opens its
+-      // menu (as on the desktop)
++      // with a menu bar menu open, the pointer resting on another title opens
++      // its menu (as on the desktop). iS1: after MENU_TITLE_SWITCH_MS, so a
++      // pointer that only crosses the title (on its way into the open menu)
++      // leaves the open menu as it is.
+       btn.addEventListener('mouseenter', function (ev) {
+         if (pointerStill(ev, bornAt)) return;
+-        if (menuBarOpen && menuBarOpen.btn !== btn && menuBarOpen.bar === el &&
+-            !menuChainDismiss)
+-          btn._wxShowMenu(false);
++        if (!otherOpen()) return;
++        clearTimeout(menuTitleTimer);
++        menuTitleTimer = setTimeout(function () {
++          menuTitleTimer = 0;
++          if (otherOpen()) btn._wxShowMenu(false);
++        }, MENU_TITLE_SWITCH_MS);
++      });
++      btn.addEventListener('mouseleave', function () {
++        clearTimeout(menuTitleTimer);
++        menuTitleTimer = 0;
+       });
+       el.appendChild(btn);
+       requestAnimationFrame(function () {

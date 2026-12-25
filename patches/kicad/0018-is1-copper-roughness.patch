@@ -1,0 +1,795 @@
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index 91c1b87e..a4dd3db8 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -784,6 +784,7 @@ set ( COMMON_TRANSLINE_CALCULATION_SRCS
+     transline_calculations/stripline.cpp
+     transline_calculations/coupled_stripline.cpp
+     transline_calculations/field_solver_2d.cpp   # iS1 ECAD Editor: impedance profiles
++    transline_calculations/copper_roughness.cpp  # iS1 ECAD Editor: copper roughness of the conductor loss
+     )
+ 
+ set( COMMON_IMPORT_GFX_SRCS
+diff --git a/common/project/tuning_profiles.cpp b/common/project/tuning_profiles.cpp
+index 26e7128d..02d033eb 100644
+--- a/common/project/tuning_profiles.cpp
++++ b/common/project/tuning_profiles.cpp
+@@ -87,6 +87,10 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+             if( trackEntry.m_coplanarGap > 0 )
+                 layer_json["is1_coplanar_gap"] = trackEntry.m_coplanarGap;
+ 
++            // iS1 ECAD Editor: the layer's copper foil, for the roughness of the conductor loss
++            if( !trackEntry.m_copperFoil.IsEmpty() )
++                layer_json["is1_copper_foil"] = trackEntry.m_copperFoil.ToUTF8();
++
+             layer_entries.push_back( layer_json );
+         }
+ 
+@@ -109,6 +113,10 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+         if( item.m_LossFrequency != 1e9 )
+             item_json["is1_loss_frequency"] = item.m_LossFrequency;
+ 
++        // iS1 ECAD Editor: the roughness model of the conductor loss (absent: smooth copper)
++        if( !item.m_RoughnessModel.IsEmpty() )
++            item_json["is1_roughness_model"] = item.m_RoughnessModel.ToUTF8();
++
+         json_array.push_back( item_json );
+     };
+ 
+@@ -145,6 +153,9 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+             if( layerEntry.contains( "is1_coplanar_gap" ) && layerEntry["is1_coplanar_gap"].is_number() )
+                 trackEntry.m_coplanarGap = layerEntry["is1_coplanar_gap"];
+ 
++            if( layerEntry.contains( "is1_copper_foil" ) && layerEntry["is1_copper_foil"].is_string() )
++                trackEntry.m_copperFoil = wxString::FromUTF8( layerEntry["is1_copper_foil"].get<std::string>() );
++
+             trackEntry.m_enableTimeDomainTuning = enableTimeDomainTuning;
+ 
+             trackEntries.push_back( trackEntry );
+@@ -173,6 +184,9 @@ TUNING_PROFILES::TUNING_PROFILES( JSON_SETTINGS* aParent, const std::string& aPa
+         if( entry.contains( "is1_loss_frequency" ) && entry["is1_loss_frequency"].is_number() )
+             item.m_LossFrequency = entry["is1_loss_frequency"];
+ 
++        if( entry.contains( "is1_roughness_model" ) && entry["is1_roughness_model"].is_string() )
++            item.m_RoughnessModel = wxString::FromUTF8( entry["is1_roughness_model"].get<std::string>() );
++
+         return item;
+     };
+ 
+diff --git a/common/transline_calculations/copper_roughness.cpp b/common/transline_calculations/copper_roughness.cpp
+new file mode 100644
+index 00000000..e0e4d604
+--- /dev/null
++++ b/common/transline_calculations/copper_roughness.cpp
+@@ -0,0 +1,153 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#include <transline_calculations/copper_roughness.h>
++
++#include <cmath>
++
++
++namespace
++{
++
++constexpr double PI = 3.14159265358979323846;
++constexpr double MU0 = 4.0e-7 * PI;
++
++} // namespace
++
++
++const std::vector<COPPER_FOIL>& COPPER_ROUGHNESS::Foils()
++{
++    // Rz: Simonovich, "Cannonball-Huray model" (application note AP8203): standard treated matte
++    // side 5.7 um and reverse-treated drum side 3.2 um (an MLS RT foil's data sheet), VLP 2.5 um
++    // (N4000-13EP VLP). Rq: Shlepnev and Hinaga's profilometer values, 2.6 um for a standard (TWS)
++    // foil and 0.68 um for a low-profile one. RTF and HVLP: typical data-sheet values.
++    static const std::vector<COPPER_FOIL> foils = {
++        { "smooth", "Smooth", 0.0, 0.0 },
++        { "std", "Standard ED", 2.6e-6, 5.7e-6 },
++        { "rtf", "RTF (reverse treated)", 1.2e-6, 3.2e-6 },
++        { "vlp", "VLP", 0.68e-6, 2.5e-6 },
++        { "hvlp", "HVLP", 0.4e-6, 1.5e-6 },
++    };
++
++    return foils;
++}
++
++
++const COPPER_FOIL* COPPER_ROUGHNESS::FindFoil( const std::string& aId )
++{
++    for( const COPPER_FOIL& foil : Foils() )
++    {
++        if( foil.Id == aId )
++            return &foil;
++    }
++
++    return nullptr;
++}
++
++
++ROUGHNESS_MODEL COPPER_ROUGHNESS::ModelFromId( const std::string& aId )
++{
++    if( aId == "hammerstad" )
++        return ROUGHNESS_MODEL::HAMMERSTAD;
++
++    if( aId == "huray" )
++        return ROUGHNESS_MODEL::HURAY;
++
++    return ROUGHNESS_MODEL::SMOOTH;
++}
++
++
++std::string COPPER_ROUGHNESS::ModelId( ROUGHNESS_MODEL aModel )
++{
++    switch( aModel )
++    {
++    case ROUGHNESS_MODEL::HAMMERSTAD: return "hammerstad";
++    case ROUGHNESS_MODEL::HURAY:      return "huray";
++    default:                          return "";
++    }
++}
++
++
++double COPPER_ROUGHNESS::SkinDepth( double aFrequency, double aConductivity )
++{
++    if( !( aFrequency > 0.0 ) || !( aConductivity > 0.0 ) )
++        return 0.0;
++
++    return 1.0 / std::sqrt( PI * aFrequency * MU0 * aConductivity );
++}
++
++
++double COPPER_ROUGHNESS::HammerstadFactor( double aRq, double aDelta, double aRF )
++{
++    if( !( aRq > 0.0 ) || !( aDelta > 0.0 ) )
++        return 1.0;
++
++    const double ratio = aRq / aDelta;
++    return 1.0 + ( aRF - 1.0 ) * 2.0 / PI * std::atan( 1.4 * ratio * ratio );
++}
++
++
++double COPPER_ROUGHNESS::HurayFactor( double aRadius, double aSurfaceRatio, double aDelta )
++{
++    if( !( aRadius > 0.0 ) || !( aSurfaceRatio > 0.0 ) || !( aDelta >= 0.0 ) )
++        return 1.0;
++
++    const double q = aDelta / aRadius;
++    return 1.0 + 1.5 * aSurfaceRatio / ( 1.0 + q + q * q / 2.0 );
++}
++
++
++double COPPER_ROUGHNESS::CannonballRadius( double aRz )
++{
++    const double hRms = aRz / ( 2.0 * std::sqrt( 3.0 ) );
++    return hRms / ( 2.0 * ( 1.0 + std::sqrt( 2.0 ) ) );
++}
++
++
++double COPPER_ROUGHNESS::CannonballFactor( double aRz, double aDelta )
++{
++    if( !( aRz > 0.0 ) )
++        return 1.0;
++
++    const double r = CannonballRadius( aRz );
++    const double aFlat = ( 6.0 * r ) * ( 6.0 * r );
++    const double ratio = 14.0 * 4.0 * PI * r * r / aFlat;   // 14 pi / 9
++    return HurayFactor( r, ratio, aDelta );
++}
++
++
++double COPPER_ROUGHNESS::Factor( ROUGHNESS_MODEL aModel, const COPPER_FOIL* aFoil, double aFrequency,
++                                 double aConductivity )
++{
++    if( !aFoil || aModel == ROUGHNESS_MODEL::SMOOTH )
++        return 1.0;
++
++    const double delta = SkinDepth( aFrequency, aConductivity );
++
++    if( !( delta > 0.0 ) )
++        return 1.0;
++
++    switch( aModel )
++    {
++    case ROUGHNESS_MODEL::HAMMERSTAD: return HammerstadFactor( aFoil->Rq, delta );
++    case ROUGHNESS_MODEL::HURAY:      return CannonballFactor( aFoil->Rz, delta );
++    default:                          return 1.0;
++    }
++}
+diff --git a/common/transline_calculations/copper_roughness.h b/common/transline_calculations/copper_roughness.h
+new file mode 100644
+index 00000000..bf0de916
+--- /dev/null
++++ b/common/transline_calculations/copper_roughness.h
+@@ -0,0 +1,101 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#ifndef COPPER_ROUGHNESS_H
++#define COPPER_ROUGHNESS_H
++
++#include <string>
++#include <vector>
++
++/**
++ * @file copper_roughness.h
++ *
++ * iS1 ECAD Editor: the conductor loss of rough copper. A roughness model gives the factor by which
++ * the skin-effect loss of smooth copper grows on a rough foil (K >= 1, depending on the frequency):
++ *
++ *  - Hammerstad-Jensen (Hammerstad and Jensen, 1980; with the roughness factor RF of Shlepnev and
++ *    Hinaga's modified form, RF = 2 being the classical one):
++ *        K = 1 + (RF - 1) * 2/pi * atan( 1.4 * (Rq / delta)^2 )
++ *    Rq: the RMS roughness of the foil. Saturates at RF; good below about 5 GHz.
++ *
++ *  - Huray (the "snowball" model of Huray, The Foundations of Signal Integrity, 2009), with the
++ *    sphere size and density of Simonovich's Cannonball model (14 equal spheres stacked on a
++ *    square tile, Amatte / Aflat = 1) taken from the foil's data-sheet roughness Rz:
++ *        H_RMS = Rz / (2 sqrt 3),  r = H_RMS / (2 (1 + sqrt 2)),  Aflat = (6 r)^2
++ *        K = 1 + (3/2) * (N 4 pi r^2 / Aflat) / (1 + delta/r + delta^2 / (2 r^2))
++ *          = 1 + (7 pi / 3) / (1 + delta/r + delta^2 / (2 r^2))
++ *    Good up to some 50 GHz.
++ *
++ * delta is the skin depth sqrt(1 / (pi f mu0 sigma)). Lengths in metres. Standard library only.
++ */
++
++enum class ROUGHNESS_MODEL
++{
++    SMOOTH,         ///< no roughness (K = 1)
++    HAMMERSTAD,     ///< Hammerstad-Jensen from the foil's Rq
++    HURAY           ///< Huray, Cannonball sphere stack from the foil's Rz
++};
++
++
++/// A copper foil's roughness, as a laminate or foil data sheet gives it.
++struct COPPER_FOIL
++{
++    std::string Id;             ///< "std", "rtf", "vlp", "hvlp", "smooth" (saved in the project)
++    std::string Name;           ///< shown to the user
++    double      Rq = 0.0;       ///< RMS roughness, m (Hammerstad-Jensen)
++    double      Rz = 0.0;       ///< ten-point mean roughness of the bonded side, m (Huray, Cannonball)
++};
++
++
++namespace COPPER_ROUGHNESS
++{
++
++/// Typical foils (data-sheet values; a laminate's own data should be preferred when known).
++const std::vector<COPPER_FOIL>& Foils();
++
++/// The foil with this id, or nullptr.
++const COPPER_FOIL* FindFoil( const std::string& aId );
++
++/// "hammerstad", "huray"; anything else is SMOOTH.
++ROUGHNESS_MODEL ModelFromId( const std::string& aId );
++std::string     ModelId( ROUGHNESS_MODEL aModel );
++
++/// The skin depth, m, at aFrequency (Hz) in a conductor of aConductivity (S/m).
++double SkinDepth( double aFrequency, double aConductivity );
++
++/// Hammerstad-Jensen: K for RMS roughness aRq at skin depth aDelta; aRF the maximum (2: classical).
++double HammerstadFactor( double aRq, double aDelta, double aRF = 2.0 );
++
++/// Huray with one sphere size: K = 1 + 3/2 * aSurfaceRatio / (1 + d/a + d^2/(2 a^2)), where
++/// aSurfaceRatio = N 4 pi a^2 / Aflat (the spheres' surface per flat area).
++double HurayFactor( double aRadius, double aSurfaceRatio, double aDelta );
++
++/// The Cannonball model's sphere radius from Rz (m).
++double CannonballRadius( double aRz );
++
++/// Huray with the Cannonball sphere stack of a foil of roughness aRz.
++double CannonballFactor( double aRz, double aDelta );
++
++/// The factor of a model and foil at a frequency (1 for SMOOTH, no foil or a smooth foil).
++double Factor( ROUGHNESS_MODEL aModel, const COPPER_FOIL* aFoil, double aFrequency, double aConductivity );
++
++} // namespace COPPER_ROUGHNESS
++
++#endif // COPPER_ROUGHNESS_H
+diff --git a/include/project/tuning_profiles.h b/include/project/tuning_profiles.h
+index de984a06..a18b91e7 100644
+--- a/include/project/tuning_profiles.h
++++ b/include/project/tuning_profiles.h
+@@ -91,6 +91,8 @@ public:
+     void SetDiffPairGap( const int aDiffPairGap ) { m_diffPairGap = aDiffPairGap; }
+     /// iS1: spacing to coplanar ground beside the track on its layer (0: none)
+     void SetCoplanarGap( const int aCoplanarGap ) { m_coplanarGap = aCoplanarGap; }
++    /// iS1: the copper foil of the layer (COPPER_ROUGHNESS ids: std, rtf, vlp, hvlp; empty: smooth)
++    void SetCopperFoil( const wxString& aFoil ) { m_copperFoil = aFoil; }
+     void SetDelay( const int aDelay ) { m_delay = aDelay; }
+     void SetEnableTimeDomainTuning( bool aEnable ) { m_enableTimeDomainTuning = aEnable; }
+ 
+@@ -101,6 +103,7 @@ public:
+     int GetWidth() const { return m_width; }
+     int GetDiffPairGap() const { return m_diffPairGap; }
+     int GetCoplanarGap() const { return m_coplanarGap; }
++    const wxString& GetCopperFoil() const { return m_copperFoil; }
+     int GetDelay( const bool aForce = false ) const { return ( m_enableTimeDomainTuning || aForce ) ? m_delay : 0; }
+ 
+     bool operator==( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& other ) const
+@@ -123,6 +126,9 @@ public:
+         if( m_coplanarGap != other.m_coplanarGap )
+             return false;
+ 
++        if( m_copperFoil != other.m_copperFoil )
++            return false;
++
+         if( m_delay != other.m_delay )
+             return false;
+ 
+@@ -140,6 +146,7 @@ private:
+     int m_width{ 0 };
+     int m_diffPairGap{ 0 };
+     int m_coplanarGap{ 0 };
++    wxString m_copperFoil;
+     int m_delay{ 0 };
+ 
+     bool m_enableTimeDomainTuning{ false };
+@@ -171,6 +178,9 @@ struct TUNING_PROFILE
+     /// iS1 ECAD Editor: the frequency of the field solver's loss estimate, Hz
+     double m_LossFrequency{ 1e9 };
+ 
++    /// iS1 ECAD Editor: the roughness model of the conductor loss ("hammerstad", "huray"; empty: smooth)
++    wxString m_RoughnessModel;
++
+     bool operator==( const TUNING_PROFILE& aOther ) const
+     {
+         if( m_ProfileName != aOther.m_ProfileName )
+@@ -185,6 +195,9 @@ struct TUNING_PROFILE
+         if( m_LossFrequency != aOther.m_LossFrequency )
+             return false;
+ 
++        if( m_RoughnessModel != aOther.m_RoughnessModel )
++            return false;
++
+         if( m_EnableTimeDomainTuning != aOther.m_EnableTimeDomainTuning )
+             return false;
+ 
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp b/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
+index 5905667a..8176875a 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
++++ b/pcbnew/dialogs/panel_setup_tuning_profile_info.cpp
+@@ -39,6 +39,8 @@
+ #include <wx/utils.h>
+ #include <board_stackup_manager/stackup_predefined_prms.h>
+ #include <is1_impedance.h>
++#include <transline_calculations/copper_roughness.h>
++#include <wx/choice.h>
+ #include <widgets/ui_common.h>
+ 
+ PANEL_SETUP_TUNING_PROFILE_INFO::PANEL_SETUP_TUNING_PROFILE_INFO( wxWindow*                    aParentWindow,
+@@ -102,8 +104,22 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
+     m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_IMPEDANCE, _( "Impedance" ) );
+     m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_EPS_EFF, _( "Effective Dk" ) );
+     m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_LOSS, _( "Loss" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_COPPER_FOIL, _( "Copper Foil" ) );
++    m_trackPropagationGrid->SetColLabelValue( TRACK_GRID_CONDUCTOR_LOSS, _( "Conductor Loss" ) );
+ 
+-    for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS } )
++    // The layer's copper foil, for the roughness of the conductor loss.
++    {
++        wxArrayString foils;
++
++        for( const COPPER_FOIL& foil : COPPER_ROUGHNESS::Foils() )
++            foils.Add( wxString::FromUTF8( foil.Name ) );
++
++        wxGridCellAttr* foilAttr = new wxGridCellAttr;
++        foilAttr->SetEditor( new wxGridCellChoiceEditor( foils ) );
++        m_trackPropagationGrid->SetColAttr( TRACK_GRID_COPPER_FOIL, foilAttr );
++    }
++
++    for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS, TRACK_GRID_CONDUCTOR_LOSS } )
+     {
+         wxGridCellAttr* resultAttr = new wxGridCellAttr;
+         resultAttr->SetReadOnly();
+@@ -217,12 +233,29 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::initPanel()
+             m_lossFrequency = new wxTextCtrl( m_panelTrackPropagation, wxID_ANY, wxT( "1" ) );
+             m_lossFrequency->SetMinSize( wxSize( m_lossFrequency->GetTextExtent( wxT( "00000.00" ) ).x, -1 ) );
+             m_lossFrequency->SetToolTip( _( "Frequency of the loss estimate (dielectric loss and skin-effect "
+-                                            "conductor loss, smooth copper)" ) );
++                                            "conductor loss with the copper's roughness)" ) );
+             buttons->Add( m_lossFrequency, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
+ 
+             wxStaticText* ghzLabel = new wxStaticText( m_panelTrackPropagation, wxID_ANY, _( "GHz" ) );
+             buttons->Add( ghzLabel, 0, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, 5 );
+ 
++            wxStaticText* roughLabel = new wxStaticText( m_panelTrackPropagation, wxID_ANY, _( "Roughness:" ) );
++            buttons->Add( roughLabel, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 10 );
++
++            wxArrayString models;
++            models.Add( _( "Smooth copper" ) );
++            models.Add( _( "Hammerstad-Jensen" ) );
++            models.Add( _( "Huray (cannonball)" ) );
++            m_roughnessModel = new wxChoice( m_panelTrackPropagation, wxID_ANY, wxDefaultPosition, wxDefaultSize,
++                                             models );
++            m_roughnessModel->SetSelection( 0 );
++            m_roughnessModel->SetToolTip( _( "How the copper foil's roughness (column Copper Foil) raises the "
++                                             "conductor loss: Hammerstad-Jensen from the foil's RMS roughness (up to "
++                                             "about 5 GHz), Huray with the cannonball sphere model from its Rz (up to "
++                                             "about 50 GHz)" ) );
++            buttons->Add( m_roughnessModel, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 5 );
++            m_roughnessModel->Bind( wxEVT_CHOICE, &PANEL_SETUP_TUNING_PROFILE_INFO::onRoughnessModelChanged, this );
++
+             m_calculateAll = new wxButton( m_panelTrackPropagation, wxID_ANY, _( "Calculate All" ) );
+             m_calculateAll->SetToolTip( _( "Size every layer's tracks for the target impedance with the field "
+                                            "solver" ) );
+@@ -279,11 +312,20 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::LoadProfile( const TUNING_PROFILE& aProfil
+             m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_COPLANAR_GAP, entry.GetCoplanarGap() );
+         else
+             m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_COPLANAR_GAP, wxEmptyString );
++
++        m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_COPPER_FOIL, foilName( entry.GetCopperFoil() ) );
+     }
+ 
+     if( m_lossFrequency )
+         m_lossFrequency->SetValue( wxString::FromDouble( aProfile.m_LossFrequency / 1e9 ) );
+ 
++    if( m_roughnessModel )
++    {
++        m_roughnessModel->SetSelection( aProfile.m_RoughnessModel == wxS( "hammerstad" ) ? 1
++                                        : aProfile.m_RoughnessModel == wxS( "huray" )    ? 2
++                                                                                         : 0 );
++    }
++
+     for( const auto& entry : aProfile.m_ViaOverrides )
+     {
+         const int row = m_viaOverrides->GetNumberRows();
+@@ -311,6 +353,7 @@ TUNING_PROFILE PANEL_SETUP_TUNING_PROFILE_INFO::GetProfile() const
+     profile.m_EnableTimeDomainTuning = m_enableDelayTuning->GetValue();
+     profile.m_ViaPropagationDelay = m_viaPropagationUnits.GetIntValue();
+     profile.m_LossFrequency = getLossFrequency();
++    profile.m_RoughnessModel = getRoughnessModel();
+ 
+     double targetImpedance;
+ 
+@@ -352,6 +395,7 @@ TUNING_PROFILE PANEL_SETUP_TUNING_PROFILE_INFO::GetProfile() const
+         entry.SetCoplanarGap( std::max( 0, m_trackPropagationGrid->GetOptionalUnitValue( row, TRACK_GRID_COPLANAR_GAP )
+                                                    .value_or( 0 ) ) );
+         entry.SetDelay( m_trackPropagationGrid->GetUnitValue( row, TRACK_GRID_DELAY ) );
++        entry.SetCopperFoil( foilId( m_trackPropagationGrid->GetCellValue( row, TRACK_GRID_COPPER_FOIL ) ) );
+         entry.SetEnableTimeDomainTuning( profile.m_EnableTimeDomainTuning );
+ 
+         profile.m_TrackPropagationEntries.push_back( entry );
+@@ -607,7 +651,7 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::onChangeProfileType( TUNING_PROFILE::PROFI
+     // iS1 ECAD Editor: results of the other type no longer apply
+     for( int row = 0; row < m_trackPropagationGrid->GetNumberRows(); ++row )
+     {
+-        for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS } )
++        for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS, TRACK_GRID_CONDUCTOR_LOSS } )
+             m_trackPropagationGrid->SetCellValue( row, col, wxEmptyString );
+     }
+ }
+@@ -676,6 +720,7 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::OnAddTrackRow( wxCommandEvent& event )
+     m_trackPropagationGrid->SetUnitValue( numRows, TRACK_GRID_TRACK_WIDTH, 0 );
+     m_trackPropagationGrid->SetUnitValue( numRows, TRACK_GRID_TRACK_GAP, 0 );
+     m_trackPropagationGrid->SetCellValue( numRows, TRACK_GRID_COPLANAR_GAP, wxEmptyString );
++    m_trackPropagationGrid->SetCellValue( numRows, TRACK_GRID_COPPER_FOIL, foilName( wxS( "std" ) ) );
+     m_trackPropagationGrid->SetUnitValue( numRows, TRACK_GRID_DELAY, 0 );
+     UpdateLayerNames();
+ }
+@@ -860,6 +905,8 @@ bool PANEL_SETUP_TUNING_PROFILE_INFO::rowGeometry( int aRow, IS1_IMPEDANCE::ROW_
+     aGeometry.Width = unit( TRACK_GRID_TRACK_WIDTH );
+     aGeometry.Gap = unit( TRACK_GRID_TRACK_GAP );
+     aGeometry.CoplanarGap = unit( TRACK_GRID_COPLANAR_GAP );
++    aGeometry.Foil = foilId( m_trackPropagationGrid->GetCellValue( aRow, TRACK_GRID_COPPER_FOIL ) );
++    aGeometry.RoughnessModel = getRoughnessModel();
+     return true;
+ }
+ 
+@@ -908,16 +955,16 @@ bool PANEL_SETUP_TUNING_PROFILE_INFO::solveRow( int aRow, CalculationType aType,
+         m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_TRACK_GAP, geometry.Gap );
+ 
+     m_trackPropagationGrid->SetUnitValue( aRow, TRACK_GRID_DELAY, geometry.Delay );
+-    showRowResult( aRow, result );
++    showRowResult( aRow, result, geometry.Roughness );
+     return true;
+ }
+ 
+ 
+-void PANEL_SETUP_TUNING_PROFILE_INFO::showRowResult( int aRow, const FS2D_RESULT& aResult )
++void PANEL_SETUP_TUNING_PROFILE_INFO::showRowResult( int aRow, const FS2D_RESULT& aResult, double aRoughness )
+ {
+     if( !aResult.Ok )
+     {
+-        for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS } )
++        for( int col : { TRACK_GRID_IMPEDANCE, TRACK_GRID_EPS_EFF, TRACK_GRID_LOSS, TRACK_GRID_CONDUCTOR_LOSS } )
+             m_trackPropagationGrid->SetCellValue( aRow, col, wxEmptyString );
+ 
+         return;
+@@ -932,23 +979,24 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::showRowResult( int aRow, const FS2D_RESULT
+     m_trackPropagationGrid->SetCellValue( aRow, TRACK_GRID_LOSS,
+                                           imperial ? wxString::Format( wxS( "%.4f dB/in" ), loss * 0.0254 )
+                                                    : wxString::Format( wxS( "%.3f dB/m" ), loss ) );
++
++    // The conductor loss with the roughness factor of the foil (x1.00: smooth copper).
++    const double cond = aResult.LossConductor;
++    m_trackPropagationGrid->SetCellValue(
++            aRow, TRACK_GRID_CONDUCTOR_LOSS,
++            ( imperial ? wxString::Format( wxS( "%.4f dB/in" ), cond * 0.0254 ) : wxString::Format( wxS( "%.3f dB/m" ), cond ) )
++                    + wxString::Format( wxS( " (×%.2f)" ), aRoughness ) );
+ }
+ 
+ 
+ void PANEL_SETUP_TUNING_PROFILE_INFO::analyseAllRows()
+ {
+-    const FIELD_SOLVER_2D solver;
+-
+     for( int row = 0; row < m_trackPropagationGrid->GetNumberRows(); ++row )
+     {
+-        FS2D_CROSS_SECTION cs;
+-        wxString           error;
+-        FS2D_RESULT        result;
+-
+-        if( buildCrossSection( row, cs, error ) && cs.TraceWidth > 0.0 && ( !cs.Differential || cs.Gap > 0.0 ) )
+-            result = solver.Analyse( cs );
+-
+-        showRowResult( row, result );
++        FS2D_RESULT result;
++        double      roughness = 1.0;
++        analyseRow( row, result, roughness );
++        showRowResult( row, result, roughness );
+     }
+ }
+ 
+@@ -978,6 +1026,7 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::onCalculateAll( wxCommandEvent& aEvent )
+             m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_TRACK_WIDTH, 0 );
+             m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_TRACK_GAP, 0 );
+             m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_COPLANAR_GAP, wxEmptyString );
++            m_trackPropagationGrid->SetCellValue( row, TRACK_GRID_COPPER_FOIL, foilName( wxS( "std" ) ) );
+             m_trackPropagationGrid->SetUnitValue( row, TRACK_GRID_DELAY, 0 );
+         }
+     }
+@@ -1014,19 +1063,18 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::onTrackGridCellChanged( wxGridEvent& aEven
+     case TRACK_GRID_TRACK_WIDTH:
+     case TRACK_GRID_TRACK_GAP:
+     case TRACK_GRID_COPLANAR_GAP:
++    case TRACK_GRID_COPPER_FOIL:
+     {
+         // The results of the sizes as they now are (no synthesis).
+-        FS2D_CROSS_SECTION cs;
+-        wxString           error;
+-        FS2D_RESULT        result;
++        FS2D_RESULT result;
++        double      roughness = 1.0;
+ 
+-        if( buildCrossSection( row, cs, error ) && cs.TraceWidth > 0.0 && ( !cs.Differential || cs.Gap > 0.0 ) )
+         {
+             wxBusyCursor busy;
+-            result = FIELD_SOLVER_2D().Analyse( cs );
++            analyseRow( row, result, roughness );
+         }
+ 
+-        showRowResult( row, result );
++        showRowResult( row, result, roughness );
+         break;
+     }
+ 
+@@ -1035,6 +1083,71 @@ void PANEL_SETUP_TUNING_PROFILE_INFO::onTrackGridCellChanged( wxGridEvent& aEven
+ }
+ 
+ 
++bool PANEL_SETUP_TUNING_PROFILE_INFO::analyseRow( int aRow, FS2D_RESULT& aResult, double& aRoughness ) const
++{
++    IS1_IMPEDANCE::ROW_GEOMETRY geometry;
++    wxString                    error;
++    const bool                  differential = m_type->GetSelection() != 0;
++
++    aResult = FS2D_RESULT();
++    aRoughness = 1.0;
++
++    if( !rowGeometry( aRow, geometry, error ) || geometry.Width <= 0 || ( differential && geometry.Gap <= 0 ) )
++        return false;
++
++    if( !IS1_IMPEDANCE::SolveRow( m_parentPanel->GetStackup(), geometry, differential, getLossFrequency(),
++                                  getTargetImpedance(), IS1_IMPEDANCE::SOLVE::ANALYSE, aResult, error ) )
++    {
++        aResult = FS2D_RESULT();
++        return false;
++    }
++
++    aRoughness = geometry.Roughness;
++    return true;
++}
++
++
++wxString PANEL_SETUP_TUNING_PROFILE_INFO::getRoughnessModel() const
++{
++    if( !m_roughnessModel )
++        return wxEmptyString;
++
++    switch( m_roughnessModel->GetSelection() )
++    {
++    case 1:  return wxS( "hammerstad" );
++    case 2:  return wxS( "huray" );
++    default: return wxEmptyString;
++    }
++}
++
++
++wxString PANEL_SETUP_TUNING_PROFILE_INFO::foilId( const wxString& aCellText )
++{
++    for( const COPPER_FOIL& foil : COPPER_ROUGHNESS::Foils() )
++    {
++        if( aCellText == wxString::FromUTF8( foil.Name ) || aCellText == wxString::FromUTF8( foil.Id ) )
++            return foil.Id == "smooth" ? wxString() : wxString::FromUTF8( foil.Id );
++    }
++
++    return wxEmptyString;
++}
++
++
++wxString PANEL_SETUP_TUNING_PROFILE_INFO::foilName( const wxString& aId )
++{
++    const COPPER_FOIL* foil = COPPER_ROUGHNESS::FindFoil( aId.IsEmpty() ? std::string( "smooth" ) : aId.ToStdString() );
++    return foil ? wxString::FromUTF8( foil->Name ) : wxString( wxS( "Smooth" ) );
++}
++
++
++void PANEL_SETUP_TUNING_PROFILE_INFO::onRoughnessModelChanged( wxCommandEvent& aEvent )
++{
++    m_trackPropagationGrid->CommitPendingChanges();
++    wxBusyCursor busy;
++    analyseAllRows();
++}
++
++
+ double PANEL_SETUP_TUNING_PROFILE_INFO::getLossFrequency() const
+ {
+     double ghz = 1.0;
+diff --git a/pcbnew/dialogs/panel_setup_tuning_profile_info.h b/pcbnew/dialogs/panel_setup_tuning_profile_info.h
+index 3e3f0206..cb3658c1 100644
+--- a/pcbnew/dialogs/panel_setup_tuning_profile_info.h
++++ b/pcbnew/dialogs/panel_setup_tuning_profile_info.h
+@@ -95,9 +95,11 @@ private:
+         TRACK_GRID_TRACK_GAP,
+         TRACK_GRID_COPLANAR_GAP,
+         TRACK_GRID_DELAY,
++        TRACK_GRID_COPPER_FOIL,
+         TRACK_GRID_IMPEDANCE,
+         TRACK_GRID_EPS_EFF,
+         TRACK_GRID_LOSS,
++        TRACK_GRID_CONDUCTOR_LOSS,
+         TRACK_GRID_COL_COUNT
+     };
+ 
+@@ -236,7 +238,7 @@ private:
+     bool solveRow( int aRow, CalculationType aType, wxString& aError );
+ 
+     /// The field solver's results in a row's read-only columns
+-    void showRowResult( int aRow, const FS2D_RESULT& aResult );
++    void showRowResult( int aRow, const FS2D_RESULT& aResult, double aRoughness = 1.0 );
+ 
+     /// Analyse every row that has a width (the results columns)
+     void analyseAllRows();
+@@ -249,6 +251,20 @@ private:
+     /// The frequency of the loss estimate (Hz)
+     double getLossFrequency() const;
+ 
++    /// The results of a row's sizes as they are (with the roughness); false: none
++    bool analyseRow( int aRow, FS2D_RESULT& aResult, double& aRoughness ) const;
++
++    /// The roughness model chosen ("", "hammerstad", "huray")
++    wxString getRoughnessModel() const;
++
++    /// A foil's id from the text of its cell, and back
++    static wxString foilId( const wxString& aCellText );
++    static wxString foilName( const wxString& aId );
++
++    void onRoughnessModelChanged( wxCommandEvent& aEvent );
++
++    wxChoice*     m_roughnessModel = nullptr;
++
+     wxStaticText* m_solverHelp = nullptr;
+     wxTextCtrl*   m_lossFrequency = nullptr;
+     wxButton*     m_calculateAll = nullptr;
+diff --git a/pcbnew/is1_impedance.cpp b/pcbnew/is1_impedance.cpp
+index 44e22a35..58f447b0 100644
+--- a/pcbnew/is1_impedance.cpp
++++ b/pcbnew/is1_impedance.cpp
+@@ -26,6 +26,7 @@
+ #include <board_stackup_manager/board_stackup.h>
+ #include <board_stackup_manager/stackup_predefined_prms.h>
+ #include <eda_units.h>
++#include <transline_calculations/copper_roughness.h>
+ #include <wx/translation.h>
+ 
+ 
+@@ -46,6 +47,17 @@ int stackupIndex( const std::vector<BOARD_STACKUP_ITEM*>& aList, PCB_LAYER_ID aL
+ } // namespace
+ 
+ 
++double IS1_IMPEDANCE::RoughnessFactor( const wxString& aModel, const wxString& aFoil, double aFrequency )
++{
++    if( aModel.IsEmpty() || aFoil.IsEmpty() )
++        return 1.0;
++
++    return COPPER_ROUGHNESS::Factor( COPPER_ROUGHNESS::ModelFromId( aModel.ToStdString() ),
++                                     COPPER_ROUGHNESS::FindFoil( aFoil.ToStdString() ), aFrequency,
++                                     COPPER_CONDUCTIVITY );
++}
++
++
+ bool IS1_IMPEDANCE::BuildCrossSection( const BOARD_STACKUP& aStackup, const ROW_GEOMETRY& aRow, bool aDifferential,
+                                        double aFrequency, FS2D_CROSS_SECTION& aCs, wxString& aError )
+ {
+@@ -338,6 +350,10 @@ bool IS1_IMPEDANCE::SolveRow( const BOARD_STACKUP& aStackup, ROW_GEOMETRY& aRow,
+     // ps/cm from s/m
+     const double psPerCm = result.DelayPerMetre * 1e12 / 100.0;
+     aRow.Delay = static_cast<int>( EDA_UNIT_UTILS::UI::FromUserUnit( iuScale, EDA_UNITS::PS_PER_CM, psPerCm ) );
++
++    // The copper's roughness raises the skin-effect loss of smooth copper.
++    aRow.Roughness = RoughnessFactor( aRow.RoughnessModel, aRow.Foil, cs.Frequency );
++    result.LossConductor *= aRow.Roughness;
+     aResult = result;
+     return true;
+ }
+diff --git a/pcbnew/is1_impedance.h b/pcbnew/is1_impedance.h
+index 9d81c2e4..7edd50f8 100644
+--- a/pcbnew/is1_impedance.h
++++ b/pcbnew/is1_impedance.h
+@@ -45,7 +45,10 @@ struct ROW_GEOMETRY
+     int          Width = 0;                  ///< IU
+     int          Gap = 0;                    ///< IU, a pair's gap
+     int          CoplanarGap = 0;            ///< IU, 0: no coplanar ground
++    wxString     Foil;                       ///< the layer's copper foil (COPPER_ROUGHNESS id; empty: smooth)
++    wxString     RoughnessModel;             ///< "hammerstad", "huray"; empty: smooth copper
+     int          Delay = 0;                  ///< out: the unit delay (KiCad's PS_PER_CM internal units)
++    double       Roughness = 1.0;            ///< out: the conductor loss factor of the roughness
+ };
+ 
+ enum class SOLVE
+@@ -55,13 +58,17 @@ enum class SOLVE
+     ANALYSE     ///< the sizes as they are
+ };
+ 
++/// The roughness factor of the conductor loss of a foil and model at aFrequency (1: smooth).
++double RoughnessFactor( const wxString& aModel, const wxString& aFoil, double aFrequency );
++
+ /// The solver's cross-section of a row on aStackup; false with aError when it can't be made.
+ bool BuildCrossSection( const BOARD_STACKUP& aStackup, const ROW_GEOMETRY& aRow, bool aDifferential,
+                         double aFrequency, FS2D_CROSS_SECTION& aCs, wxString& aError );
+ 
+ /**
+  * Size (or analyse) a row: aRow's Width, Gap and Delay are updated, aResult is the line's
+- * impedance, effective Dk, delay and loss at aFrequency.
++ * impedance, effective Dk, delay and loss at aFrequency; its conductor loss includes the copper
++ * roughness of the row's foil and model (aRow.Roughness: the factor).
+  */
+ bool SolveRow( const BOARD_STACKUP& aStackup, ROW_GEOMETRY& aRow, bool aDifferential, double aFrequency,
+                double aTargetZ, SOLVE aType, FS2D_RESULT& aResult, wxString& aError );

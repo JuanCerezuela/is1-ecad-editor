@@ -1017,6 +1017,12 @@
   ]
  },
  {
+  "msgid": "A signal chain is one signal from its driver to its receiver through series parts (resistors, AC-coupling capacitors): its nets, driver first. DRC and the length tuners measure the chain's nets together.\nLimit: Length or Delay. Min and Max check the chain's length (or delay); chains in the same Match Group must not differ by more than the Tolerance.\nAdd from Net... (or Route > Create Signal Chain in the board editor) follows a net through 2-pin series parts and through connectors whose mate is known (field Mate: J4, or other_board.kicad_pcb:J1); for a differential pair it makes both chains in one group. A net of another board of the project is written other_board.kicad_pcb:NET.",
+  "refs": [
+   "pcbnew/dialogs/panel_setup_signal_chains.cpp"
+  ]
+ },
+ {
   "msgid": "All KiCad Board Files",
   "refs": [
    "pcbnew/files.cpp"
@@ -1342,6 +1348,12 @@
   "msgid": "HPGL plotting is no longer supported as of KiCad 10.0",
   "refs": [
    "pcbnew/plot_board_layers.cpp"
+  ]
+ },
+ {
+  "msgid": "its mating connector is not known in the project: give it the field Mate (e.g. J4 on this board, or other_board.kicad_pcb:J1)",
+  "refs": [
+   "pcbnew/signal_chains.cpp"
   ]
  },
  {

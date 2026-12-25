@@ -1184,6 +1184,15 @@ const GROUPS: Group[] = [
     },
   },
   {
+    name: "ecad_high_speed", intro: "High-speed design on the board: impedance profiles (the field solver sizes tracks for a target impedance on the stackup, with copper roughness) and signal chains (one signal through series parts and mated connectors, with length/delay limits). Profile and chain changes have no undo step; the user confirms them.",
+    actions: {
+      impedance_profiles: ["ecad_impedance_profiles", "pcbnew"], impedance_profile_set: ["ecad_impedance_profile_set", "pcbnew"],
+      impedance_profile_delete: ["ecad_impedance_profile_delete", "pcbnew"], signal_chains: ["ecad_signal_chains", "pcbnew"],
+      signal_chain_create: ["ecad_signal_chain_create", "pcbnew"], signal_chain_set: ["ecad_signal_chain_set", "pcbnew"],
+      signal_chain_delete: ["ecad_signal_chain_delete", "pcbnew"],
+    },
+  },
+  {
     name: "ecad_checks", intro: "Check the design in the editor (unsaved changes included).",
     actions: { erc: ["ecad_erc", null], drc: ["ecad_drc", null], board_stats: ["ecad_board_stats", null], net_lengths: ["ecad_net_lengths", null] },
   },

@@ -1,0 +1,26 @@
+iS1: a radio button keeps its value once its size is measured
+
+wxDomIntrinsicSize measures a clone of the control in the document. A clone
+of a checked radio button with the same group name unchecks the original, so
+every radio group set before its dialog was laid out showed no choice (New
+Symbol Library: neither "global" nor "project" table). The clone's radios
+now measure without a group name.
+
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -2244,6 +2244,15 @@
+     }
+ 
+     var clone = el.cloneNode(true); // copies inline styles incl. font
++    // A clone of a checked radio button, put in the document with the same
++    // group name, unchecks the original (one checked radio per group): the
++    // clone's radios measure without a group (iS1).
++    if (clone.matches && clone.matches('input[type=radio]')) clone.removeAttribute('name');
++    if (clone.querySelectorAll) {
++      clone.querySelectorAll('input[type=radio]').forEach(function (r) {
++        r.removeAttribute('name');
++      });
++    }
+     clone.style.display = el.dataset.wxDisplay || 'block';
+     clone.style.position = 'static';
+     clone.style.width = 'auto';

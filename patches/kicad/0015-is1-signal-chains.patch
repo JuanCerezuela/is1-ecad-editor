@@ -1,0 +1,1849 @@
+diff --git a/include/board_design_settings.h b/include/board_design_settings.h
+index 474cc01..da3050e 100644
+--- a/include/board_design_settings.h
++++ b/include/board_design_settings.h
+@@ -197,6 +197,25 @@ struct DIFF_PAIR_DIMENSION
+ };
+ 
+ 
++/**
++ * iS1 ECAD Editor: a signal chain (Altium's xSignal): the nets of one signal from its driver to its
++ * receiver through series parts (resistors, AC-coupling capacitors). Length and delay rules and the
++ * length-tuning tools measure the chain's nets together.
++ */
++struct SIGNAL_CHAIN
++{
++    wxString              m_Name;
++    std::vector<wxString> m_Nets;          ///< driver side first
++    std::vector<wxString> m_Parts;         ///< the series parts between the nets (references)
++    bool                  m_TimeDomain = false;   ///< limits are delays (attoseconds, as KiCad's)
++    int                   m_Min = 0;       ///< minimum length (IU) or delay; 0 = none
++    int                   m_Max = 0;       ///< maximum length (IU) or delay; 0 = none
++    wxString              m_Group;         ///< matched-length group, empty = none
++    int                   m_GroupTolerance = 0;   ///< allowed skew in the group (IU or delay); 0 = none
++
++    bool operator==( const SIGNAL_CHAIN& aOther ) const = default;
++};
++
+ enum
+ {
+     LAYER_CLASS_SILK = 0,
+@@ -671,6 +690,9 @@ public:
+     std::vector<VIA_DIMENSION>       m_ViasDimensionsList;
+     std::vector<DIFF_PAIR_DIMENSION> m_DiffPairDimensionsList;
+ 
++    /// iS1 ECAD Editor: signal chains (saved in the project file, "is1_signal_chains").
++    std::vector<SIGNAL_CHAIN>        m_SignalChains;
++
+     /**
+      * The parameters of teardrops for the different teardrop targets (via/pad, track end).
+      *
+diff --git a/pcbnew/CMakeLists.txt b/pcbnew/CMakeLists.txt
+index e42cd4a..7ff02a2 100644
+--- a/pcbnew/CMakeLists.txt
++++ b/pcbnew/CMakeLists.txt
+@@ -223,6 +223,7 @@ set( PCBNEW_DIALOGS
+     dialogs/panel_setup_tuning_patterns_base.cpp
+     dialogs/panel_setup_tuning_profiles_base.cpp
+     dialogs/panel_setup_tuning_profiles.cpp
++    dialogs/panel_setup_signal_chains.cpp            # iS1 ECAD Editor
+     dialogs/panel_setup_tuning_profile_info_base.cpp
+     dialogs/panel_setup_tuning_profile_info.cpp
+     dialogs/panel_setup_zones.cpp
+@@ -442,6 +443,7 @@ set( PCBNEW_CLASS_SRCS
+     pcb_design_block_utils.cpp
+     pcb_layer_box_selector.cpp
+     pcb_edit_frame.cpp
++    signal_chains.cpp                                # iS1 ECAD Editor
+     pcb_plotter.cpp
+     pcbnew_config.cpp
+     pcbnew_jobs_handler.cpp
+diff --git a/pcbnew/board_design_settings.cpp b/pcbnew/board_design_settings.cpp
+index 5d8fc8b..5755d02 100644
+--- a/pcbnew/board_design_settings.cpp
++++ b/pcbnew/board_design_settings.cpp
+@@ -21,6 +21,8 @@
+  * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+  */
+ 
++#include <algorithm>
++#include <limits>
+ #include <magic_enum.hpp>
+ #include <pcb_dimension.h>
+ #include <pcb_track.h>
+@@ -478,6 +480,112 @@ BOARD_DESIGN_SETTINGS::BOARD_DESIGN_SETTINGS( JSON_SETTINGS* aParent, const std:
+             },
+             {} ) );
+ 
++    // iS1 ECAD Editor: signal chains
++    m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "is1_signal_chains",
++            [&]() -> nlohmann::json
++            {
++                nlohmann::json js = nlohmann::json::array();
++
++                for( const SIGNAL_CHAIN& chain : m_SignalChains )
++                {
++                    nlohmann::json nets = nlohmann::json::array();
++                    nlohmann::json parts = nlohmann::json::array();
++
++                    for( const wxString& net : chain.m_Nets )
++                        nets.push_back( net.ToUTF8() );
++
++                    for( const wxString& part : chain.m_Parts )
++                        parts.push_back( part.ToUTF8() );
++
++                    nlohmann::json entry = { { "name", chain.m_Name.ToUTF8() },
++                                             { "nets", nets },
++                                             { "parts", parts } };
++
++                    // lengths in mm, delays in ps
++                    auto value = [&]( int aValue ) -> double
++                    {
++                        return chain.m_TimeDomain ? aValue / pcbIUScale.IU_PER_PS : pcbIUScale.IUTomm( aValue );
++                    };
++
++                    if( chain.m_TimeDomain )
++                        entry["time_domain"] = true;
++
++                    if( chain.m_Min > 0 )
++                        entry["min"] = value( chain.m_Min );
++
++                    if( chain.m_Max > 0 )
++                        entry["max"] = value( chain.m_Max );
++
++                    if( !chain.m_Group.IsEmpty() )
++                        entry["group"] = chain.m_Group.ToUTF8();
++
++                    if( chain.m_GroupTolerance > 0 )
++                        entry["group_tolerance"] = value( chain.m_GroupTolerance );
++
++                    js.push_back( entry );
++                }
++
++                return js;
++            },
++            [&]( const nlohmann::json& aObj )
++            {
++                m_SignalChains.clear();
++
++                if( !aObj.is_array() )
++                    return;
++
++                for( const nlohmann::json& entry : aObj )
++                {
++                    if( !entry.is_object() || !entry.contains( "name" ) || !entry["name"].is_string()
++                        || !entry.contains( "nets" ) || !entry["nets"].is_array() )
++                    {
++                        continue;
++                    }
++
++                    SIGNAL_CHAIN chain;
++                    chain.m_Name = wxString::FromUTF8( entry["name"].get<std::string>() );
++
++                    for( const nlohmann::json& net : entry["nets"] )
++                    {
++                        if( net.is_string() )
++                            chain.m_Nets.push_back( wxString::FromUTF8( net.get<std::string>() ) );
++                    }
++
++                    if( entry.contains( "parts" ) && entry["parts"].is_array() )
++                    {
++                        for( const nlohmann::json& part : entry["parts"] )
++                        {
++                            if( part.is_string() )
++                                chain.m_Parts.push_back( wxString::FromUTF8( part.get<std::string>() ) );
++                        }
++                    }
++
++                    chain.m_TimeDomain = entry.contains( "time_domain" ) && entry["time_domain"].is_boolean()
++                                         && entry["time_domain"].get<bool>();
++
++                    auto value = [&]( const char* aKey ) -> int
++                    {
++                        if( !entry.contains( aKey ) || !entry[aKey].is_number() )
++                            return 0;
++
++                        const double v = entry[aKey].get<double>();
++                        const double iu = chain.m_TimeDomain ? v * pcbIUScale.IU_PER_PS : pcbIUScale.mmToIU( v );
++                        return static_cast<int>( std::clamp( iu, 0.0, (double) std::numeric_limits<int>::max() ) );
++                    };
++
++                    chain.m_Min = value( "min" );
++                    chain.m_Max = value( "max" );
++                    chain.m_GroupTolerance = value( "group_tolerance" );
++
++                    if( entry.contains( "group" ) && entry["group"].is_string() )
++                        chain.m_Group = wxString::FromUTF8( entry["group"].get<std::string>() );
++
++                    if( !chain.m_Name.IsEmpty() && !chain.m_Nets.empty() )
++                        m_SignalChains.push_back( chain );
++                }
++            },
++            {} ) );
++
+     m_params.emplace_back( new PARAM_LAMBDA<nlohmann::json>( "diff_pair_dimensions",
+             [&]() -> nlohmann::json
+             {
+@@ -1111,6 +1219,7 @@ void BOARD_DESIGN_SETTINGS::initFromOther( const BOARD_DESIGN_SETTINGS& aOther )
+     m_TrackWidthList              = aOther.m_TrackWidthList;
+     m_ViasDimensionsList          = aOther.m_ViasDimensionsList;
+     m_DiffPairDimensionsList      = aOther.m_DiffPairDimensionsList;
++    m_SignalChains                = aOther.m_SignalChains;
+     m_CurrentViaType              = aOther.m_CurrentViaType;
+     m_UseConnectedTrackWidth      = aOther.m_UseConnectedTrackWidth;
+     m_TempOverrideTrackWidth      = aOther.m_TempOverrideTrackWidth;
+@@ -1212,6 +1321,7 @@ bool BOARD_DESIGN_SETTINGS::operator==( const BOARD_DESIGN_SETTINGS& aOther ) co
+     if( m_TrackWidthList         != aOther.m_TrackWidthList ) return false;
+     if( m_ViasDimensionsList     != aOther.m_ViasDimensionsList ) return false;
+     if( m_DiffPairDimensionsList != aOther.m_DiffPairDimensionsList ) return false;
++    if( m_SignalChains != aOther.m_SignalChains ) return false;
+     if( m_CurrentViaType         != aOther.m_CurrentViaType ) return false;
+     if( m_UseConnectedTrackWidth != aOther.m_UseConnectedTrackWidth ) return false;
+     if( m_TempOverrideTrackWidth != aOther.m_TempOverrideTrackWidth ) return false;
+diff --git a/pcbnew/dialogs/dialog_board_setup.cpp b/pcbnew/dialogs/dialog_board_setup.cpp
+index 21ec2b0..34d11ed 100644
+--- a/pcbnew/dialogs/dialog_board_setup.cpp
++++ b/pcbnew/dialogs/dialog_board_setup.cpp
+@@ -41,6 +41,7 @@
+ #include <dialogs/panel_setup_netclasses.h>
+ #include <dialogs/panel_assign_component_classes.h>
+ #include <dialogs/panel_setup_tuning_profiles.h>
++#include <dialogs/panel_setup_signal_chains.h>
+ #include <panel_text_variables.h>
+ #include <project.h>
+ #include <project/project_file.h>
+@@ -220,6 +221,13 @@ DIALOG_BOARD_SETUP::DIALOG_BOARD_SETUP( PCB_EDIT_FRAME* aFrame, wxWindow* aParen
+                                                         bds.m_SkewMeanderSettings );
+             }, _( "Length-tuning Patterns" ) );
+ 
++    // iS1 ECAD Editor: signal chains (xSignals)
++    m_treebook->AddLazySubPage(
++            [this]( wxWindow* aParent ) -> wxWindow*
++            {
++                return new PANEL_SETUP_SIGNAL_CHAINS( aParent, m_frame );
++            }, _( "Signal Chains" ) );
++
+     m_netclassesPage = m_treebook->GetPageCount();
+     m_treebook->AddLazySubPage(
+             [this]( wxWindow* aParent ) -> wxWindow*
+diff --git a/pcbnew/dialogs/panel_setup_signal_chains.cpp b/pcbnew/dialogs/panel_setup_signal_chains.cpp
+new file mode 100644
+index 0000000..38b4b83
+--- /dev/null
++++ b/pcbnew/dialogs/panel_setup_signal_chains.cpp
+@@ -0,0 +1,495 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#include <dialogs/panel_setup_signal_chains.h>
++
++#include <limits>
++#include <set>
++
++#include <base_units.h>
++#include <board.h>
++#include <confirm.h>
++#include <eda_units.h>
++#include <netinfo.h>
++#include <pcb_edit_frame.h>
++#include <signal_chains.h>
++#include <widgets/ui_common.h>
++#include <widgets/wx_grid.h>
++#include <wx/button.h>
++#include <wx/choicdlg.h>
++#include <wx/sizer.h>
++#include <wx/stattext.h>
++#include <wx/tokenzr.h>
++
++
++static const wxString NET_SEPARATOR = wxS( " › " );
++
++
++PANEL_SETUP_SIGNAL_CHAINS::PANEL_SETUP_SIGNAL_CHAINS( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame ) :
++        wxPanel( aParentWindow ),
++        m_frame( aFrame )
++{
++    wxBoxSizer* mainSizer = new wxBoxSizer( wxVERTICAL );
++
++    wxStaticText* help = new wxStaticText(
++            this, wxID_ANY,
++            _( "A signal chain is one signal from its driver to its receiver through series parts (resistors, "
++               "AC-coupling capacitors): its nets, driver first. DRC and the length tuners measure the chain's "
++               "nets together.\n"
++               "Limit: Length or Delay. Min and Max check the chain's length (or delay); chains in the same "
++               "Match Group must not differ by more than the Tolerance.\n"
++               "Add from Net... (or Route > Create Signal Chain in the board editor) follows a net through 2-pin "
++               "series parts; for a differential pair it makes both chains in one group." ) );
++    help->SetFont( KIUI::GetInfoFont( this ) );
++    help->Wrap( FromDIP( 720 ) );
++    mainSizer->Add( help, 0, wxEXPAND | wxALL, 5 );
++
++    m_grid = new WX_GRID( this, wxID_ANY );
++    m_grid->CreateGrid( 0, COL_COUNT );
++    m_grid->SetColLabelValue( COL_NAME, _( "Name" ) );
++    m_grid->SetColLabelValue( COL_NETS, _( "Nets (driver first)" ) );
++    m_grid->SetColLabelValue( COL_PARTS, _( "Series Parts" ) );
++    m_grid->SetColLabelValue( COL_DOMAIN, _( "Limit" ) );
++    m_grid->SetColLabelValue( COL_MIN, _( "Min" ) );
++    m_grid->SetColLabelValue( COL_MAX, _( "Max" ) );
++    m_grid->SetColLabelValue( COL_GROUP, _( "Match Group" ) );
++    m_grid->SetColLabelValue( COL_TOLERANCE, _( "Tolerance" ) );
++    m_grid->SetColLabelValue( COL_ROUTED, _( "Routed" ) );
++    m_grid->SetRowLabelSize( 0 );
++    m_grid->SetColLabelSize( wxGRID_AUTOSIZE );
++    m_grid->EnableDragRowSize( false );
++
++    for( int col : { COL_PARTS, COL_ROUTED } )
++    {
++        wxGridCellAttr* attr = new wxGridCellAttr;
++        attr->SetReadOnly();
++        m_grid->SetColAttr( col, attr );
++    }
++
++    wxGridCellAttr* domainAttr = new wxGridCellAttr;
++    wxArrayString   domains;
++    domains.Add( _( "Length" ) );
++    domains.Add( _( "Delay" ) );
++    domainAttr->SetEditor( new wxGridCellChoiceEditor( domains ) );
++    m_grid->SetColAttr( COL_DOMAIN, domainAttr );
++
++    const int charWidth = m_grid->GetTextExtent( wxS( "M" ) ).x;
++    m_grid->SetColSize( COL_NAME, 8 * charWidth );
++    m_grid->SetColSize( COL_NETS, 18 * charWidth );
++    m_grid->SetColSize( COL_PARTS, 7 * charWidth );
++    m_grid->SetColSize( COL_DOMAIN, 6 * charWidth );
++    m_grid->SetColSize( COL_MIN, 6 * charWidth );
++    m_grid->SetColSize( COL_MAX, 6 * charWidth );
++    m_grid->SetColSize( COL_GROUP, 7 * charWidth );
++    m_grid->SetColSize( COL_TOLERANCE, 6 * charWidth );
++    m_grid->SetColSize( COL_ROUTED, 12 * charWidth );
++    m_grid->Bind( wxEVT_GRID_CELL_CHANGED, &PANEL_SETUP_SIGNAL_CHAINS::onCellChanged, this );
++
++    mainSizer->Add( m_grid, 1, wxEXPAND | wxLEFT | wxRIGHT, 5 );
++
++    wxBoxSizer* buttons = new wxBoxSizer( wxHORIZONTAL );
++    m_addButton = new wxButton( this, wxID_ANY, _( "Add Chain" ) );
++    m_addFromNetButton = new wxButton( this, wxID_ANY, _( "Add from Net..." ) );
++    m_deleteButton = new wxButton( this, wxID_ANY, _( "Delete" ) );
++    buttons->Add( m_addButton, 0, wxALL, 5 );
++    buttons->Add( m_addFromNetButton, 0, wxALL, 5 );
++    buttons->AddStretchSpacer();
++    buttons->Add( m_deleteButton, 0, wxALL, 5 );
++    mainSizer->Add( buttons, 0, wxEXPAND, 0 );
++
++    m_addButton->Bind( wxEVT_BUTTON, &PANEL_SETUP_SIGNAL_CHAINS::onAdd, this );
++    m_addFromNetButton->Bind( wxEVT_BUTTON, &PANEL_SETUP_SIGNAL_CHAINS::onAddFromNet, this );
++    m_deleteButton->Bind( wxEVT_BUTTON, &PANEL_SETUP_SIGNAL_CHAINS::onDelete, this );
++
++    SetSizer( mainSizer );
++    Layout();
++}
++
++
++PANEL_SETUP_SIGNAL_CHAINS::~PANEL_SETUP_SIGNAL_CHAINS()
++{
++    m_grid->Unbind( wxEVT_GRID_CELL_CHANGED, &PANEL_SETUP_SIGNAL_CHAINS::onCellChanged, this );
++}
++
++
++bool PANEL_SETUP_SIGNAL_CHAINS::timeDomain( int aRow ) const
++{
++    return m_grid->GetCellValue( aRow, COL_DOMAIN ) == _( "Delay" );
++}
++
++
++wxString PANEL_SETUP_SIGNAL_CHAINS::formatValue( int aValue, bool aTimeDomain ) const
++{
++    if( aValue <= 0 )
++        return wxEmptyString;
++
++    if( aTimeDomain )
++        return EDA_UNIT_UTILS::UI::StringFromValue( pcbIUScale, EDA_UNITS::PS, aValue, true, EDA_DATA_TYPE::TIME );
++
++    return EDA_UNIT_UTILS::UI::StringFromValue( pcbIUScale, m_frame->GetUserUnits(), aValue, true );
++}
++
++
++bool PANEL_SETUP_SIGNAL_CHAINS::parseValue( const wxString& aText, bool aTimeDomain, int& aValue ) const
++{
++    aValue = 0;
++    wxString text = aText;
++    text.Trim().Trim( false );
++
++    if( text.IsEmpty() )
++        return true;
++
++    if( !wxIsdigit( text[0] ) && text[0] != '.' && text[0] != ',' )
++        return false;
++
++    const long long value =
++            aTimeDomain ? EDA_UNIT_UTILS::UI::ValueFromString( pcbIUScale, EDA_UNITS::PS, text, EDA_DATA_TYPE::TIME )
++                        : EDA_UNIT_UTILS::UI::ValueFromString( pcbIUScale, m_frame->GetUserUnits(), text );
++
++    if( value < 0 || value > std::numeric_limits<int>::max() )
++        return false;
++
++    aValue = static_cast<int>( value );
++    return true;
++}
++
++
++std::vector<wxString> PANEL_SETUP_SIGNAL_CHAINS::rowNets( int aRow ) const
++{
++    wxString text = m_grid->GetCellValue( aRow, COL_NETS );
++    text.Replace( wxS( "›" ), wxS( "," ) );
++    text.Replace( wxS( ">" ), wxS( "," ) );
++    text.Replace( wxS( ";" ), wxS( "," ) );
++
++    std::vector<wxString> nets;
++    wxStringTokenizer     tokens( text, wxS( "," ) );
++
++    while( tokens.HasMoreTokens() )
++    {
++        wxString net = tokens.GetNextToken();
++        net.Trim().Trim( false );
++
++        if( !net.IsEmpty() )
++            nets.push_back( net );
++    }
++
++    return nets;
++}
++
++
++void PANEL_SETUP_SIGNAL_CHAINS::updateRouted( int aRow )
++{
++    int64_t length = 0;
++    int64_t delay = 0;
++    SIGNAL_CHAINS::Measure( m_frame->GetBoard(), rowNets( aRow ), length, delay );
++
++    wxString routed = EDA_UNIT_UTILS::UI::MessageTextFromValue( pcbIUScale, m_frame->GetUserUnits(),
++                                                                static_cast<double>( length ), true );
++
++    if( delay > 0 )
++    {
++        routed << wxS( " / " )
++               << EDA_UNIT_UTILS::UI::MessageTextFromValue( pcbIUScale, EDA_UNITS::PS, static_cast<double>( delay ),
++                                                            true, EDA_DATA_TYPE::TIME );
++    }
++
++    m_grid->SetCellValue( aRow, COL_ROUTED, routed );
++}
++
++
++void PANEL_SETUP_SIGNAL_CHAINS::appendRow( const SIGNAL_CHAIN& aChain )
++{
++    const int row = m_grid->GetNumberRows();
++    m_grid->AppendRows( 1 );
++
++    wxString nets;
++
++    for( const wxString& net : aChain.m_Nets )
++        nets << ( nets.IsEmpty() ? wxString() : NET_SEPARATOR ) << net;
++
++    wxString parts;
++
++    for( const wxString& part : aChain.m_Parts )
++        parts << ( parts.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) << part;
++
++    m_grid->SetCellValue( row, COL_NAME, aChain.m_Name );
++    m_grid->SetCellValue( row, COL_NETS, nets );
++    m_grid->SetCellValue( row, COL_PARTS, parts );
++    m_grid->SetCellValue( row, COL_DOMAIN, aChain.m_TimeDomain ? _( "Delay" ) : _( "Length" ) );
++    m_grid->SetCellValue( row, COL_MIN, formatValue( aChain.m_Min, aChain.m_TimeDomain ) );
++    m_grid->SetCellValue( row, COL_MAX, formatValue( aChain.m_Max, aChain.m_TimeDomain ) );
++    m_grid->SetCellValue( row, COL_GROUP, aChain.m_Group );
++    m_grid->SetCellValue( row, COL_TOLERANCE, formatValue( aChain.m_GroupTolerance, aChain.m_TimeDomain ) );
++    updateRouted( row );
++}
++
++
++bool PANEL_SETUP_SIGNAL_CHAINS::rowToChain( int aRow, SIGNAL_CHAIN& aChain, wxString& aError ) const
++{
++    aChain = SIGNAL_CHAIN();
++    aChain.m_Name = m_grid->GetCellValue( aRow, COL_NAME ).Strip( wxString::both );
++    aChain.m_Nets = rowNets( aRow );
++    aChain.m_TimeDomain = timeDomain( aRow );
++    aChain.m_Group = m_grid->GetCellValue( aRow, COL_GROUP ).Strip( wxString::both );
++
++    wxStringTokenizer parts( m_grid->GetCellValue( aRow, COL_PARTS ), wxS( ", " ) );
++
++    while( parts.HasMoreTokens() )
++    {
++        const wxString part = parts.GetNextToken();
++
++        if( !part.IsEmpty() )
++            aChain.m_Parts.push_back( part );
++    }
++
++    if( aChain.m_Name.IsEmpty() )
++    {
++        aError = _( "A signal chain needs a name." );
++        return false;
++    }
++
++    if( aChain.m_Nets.empty() )
++    {
++        aError = wxString::Format( _( "Signal chain %s has no nets." ), aChain.m_Name );
++        return false;
++    }
++
++    for( const wxString& net : aChain.m_Nets )
++    {
++        if( !m_frame->GetBoard()->FindNet( net ) )
++        {
++            aError = wxString::Format( _( "Signal chain %s: the board has no net %s." ), aChain.m_Name, net );
++            return false;
++        }
++    }
++
++    for( auto [col, value] : { std::pair<int, int*>{ COL_MIN, &aChain.m_Min },
++                               std::pair<int, int*>{ COL_MAX, &aChain.m_Max },
++                               std::pair<int, int*>{ COL_TOLERANCE, &aChain.m_GroupTolerance } } )
++    {
++        if( !parseValue( m_grid->GetCellValue( aRow, col ), aChain.m_TimeDomain, *value ) )
++        {
++            aError = wxString::Format( _( "Signal chain %s: '%s' is not a valid %s." ), aChain.m_Name,
++                                       m_grid->GetCellValue( aRow, col ),
++                                       aChain.m_TimeDomain ? _( "delay" ) : _( "length" ) );
++            return false;
++        }
++    }
++
++    if( aChain.m_Min > 0 && aChain.m_Max > 0 && aChain.m_Min > aChain.m_Max )
++    {
++        aError = wxString::Format( _( "Signal chain %s: Min is more than Max." ), aChain.m_Name );
++        return false;
++    }
++
++    return true;
++}
++
++
++bool PANEL_SETUP_SIGNAL_CHAINS::TransferDataToWindow()
++{
++    if( m_grid->GetNumberRows() > 0 )
++        m_grid->DeleteRows( 0, m_grid->GetNumberRows() );
++
++    for( const SIGNAL_CHAIN& chain : m_frame->GetBoard()->GetDesignSettings().m_SignalChains )
++        appendRow( chain );
++
++    // Chains from Route > Create Signal Chain: shown here, kept on OK.
++    for( const SIGNAL_CHAIN& chain : SIGNAL_CHAINS::TakePending() )
++    {
++        bool replaced = false;
++
++        // A chain of the same nets is made again: the new one replaces it.
++        for( int row = 0; row < m_grid->GetNumberRows(); ++row )
++        {
++            if( rowNets( row ) == chain.m_Nets )
++            {
++                m_grid->DeleteRows( row, 1 );
++                replaced = true;
++                break;
++            }
++        }
++
++        appendRow( chain );
++        m_grid->SelectRow( m_grid->GetNumberRows() - 1, replaced || m_grid->GetNumberRows() > 1 );
++
++        // Ready to type the chain's maximum length.
++        const int row = m_grid->GetNumberRows() - 1;
++        m_grid->SetGridCursor( row, COL_MAX );
++        m_grid->MakeCellVisible( row, COL_MAX );
++        CallAfter( [this]() { m_grid->SetFocus(); } );
++    }
++
++    return true;
++}
++
++
++bool PANEL_SETUP_SIGNAL_CHAINS::TransferDataFromWindow()
++{
++    if( !m_grid->CommitPendingChanges() )
++        return false;
++
++    std::vector<SIGNAL_CHAIN> chains;
++    std::set<wxString>        names;
++    std::set<wxString>        nets;
++
++    for( int row = 0; row < m_grid->GetNumberRows(); ++row )
++    {
++        SIGNAL_CHAIN chain;
++        wxString     error;
++
++        if( !rowToChain( row, chain, error ) )
++        {
++            DisplayErrorMessage( wxGetTopLevelParent( this ), error );
++            m_grid->SetGridCursor( row, COL_NAME );
++            return false;
++        }
++
++        if( !names.insert( chain.m_Name ).second )
++        {
++            DisplayErrorMessage( wxGetTopLevelParent( this ),
++                                 wxString::Format( _( "Two signal chains are named %s." ), chain.m_Name ) );
++            m_grid->SetGridCursor( row, COL_NAME );
++            return false;
++        }
++
++        for( const wxString& net : chain.m_Nets )
++        {
++            if( !nets.insert( net ).second )
++            {
++                DisplayErrorMessage( wxGetTopLevelParent( this ),
++                                     wxString::Format( _( "Net %s is in two signal chains." ), net ) );
++                m_grid->SetGridCursor( row, COL_NETS );
++                return false;
++            }
++        }
++
++        chains.push_back( chain );
++    }
++
++    m_frame->GetBoard()->GetDesignSettings().m_SignalChains = chains;
++    return true;
++}
++
++
++void PANEL_SETUP_SIGNAL_CHAINS::onAdd( wxCommandEvent& aEvent )
++{
++    if( !m_grid->CommitPendingChanges() )
++        return;
++
++    SIGNAL_CHAIN chain;
++    std::vector<SIGNAL_CHAIN> existing;
++
++    for( int row = 0; row < m_grid->GetNumberRows(); ++row )
++    {
++        SIGNAL_CHAIN c;
++        c.m_Name = m_grid->GetCellValue( row, COL_NAME );
++        existing.push_back( c );
++    }
++
++    chain.m_Name = SIGNAL_CHAINS::UniqueName( m_frame->GetBoard(), existing, _( "Chain" ) );
++    appendRow( chain );
++    m_grid->MakeCellVisible( m_grid->GetNumberRows() - 1, COL_NETS );
++    m_grid->SetGridCursor( m_grid->GetNumberRows() - 1, COL_NETS );
++}
++
++
++void PANEL_SETUP_SIGNAL_CHAINS::onAddFromNet( wxCommandEvent& aEvent )
++{
++    if( !m_grid->CommitPendingChanges() )
++        return;
++
++    BOARD*        board = m_frame->GetBoard();
++    wxArrayString names;
++
++    for( NETINFO_ITEM* net : board->GetNetInfo() )
++    {
++        if( net->GetNetCode() > 0 && !net->GetNetname().IsEmpty() )
++            names.Add( net->GetNetname() );
++    }
++
++    names.Sort();
++
++    if( names.IsEmpty() )
++    {
++        DisplayErrorMessage( wxGetTopLevelParent( this ), _( "The board has no nets." ) );
++        return;
++    }
++
++    wxSingleChoiceDialog dlg( wxGetTopLevelParent( this ), _( "The net (or a net of the differential pair):" ),
++                              _( "Add Signal Chain from Net" ), names );
++
++    if( dlg.ShowModal() != wxID_OK )
++        return;
++
++    std::vector<SIGNAL_CHAIN> chains;
++    wxString                  error;
++
++    if( !SIGNAL_CHAINS::ChainsFromNet( board, board->FindNet( dlg.GetStringSelection() ), chains, error ) )
++    {
++        DisplayErrorMessage( wxGetTopLevelParent( this ), error );
++        return;
++    }
++
++    std::vector<SIGNAL_CHAIN> existing;
++
++    for( int row = 0; row < m_grid->GetNumberRows(); ++row )
++    {
++        SIGNAL_CHAIN c;
++        c.m_Name = m_grid->GetCellValue( row, COL_NAME );
++        existing.push_back( c );
++    }
++
++    for( SIGNAL_CHAIN& chain : chains )
++    {
++        for( int row = 0; row < m_grid->GetNumberRows(); ++row )
++        {
++            if( rowNets( row ) == chain.m_Nets )
++            {
++                m_grid->DeleteRows( row, 1 );
++                existing.erase( existing.begin() + row );
++                break;
++            }
++        }
++
++        chain.m_Name = SIGNAL_CHAINS::UniqueName( board, existing, chain.m_Nets.front() );
++        existing.push_back( chain );
++        appendRow( chain );
++    }
++}
++
++
++void PANEL_SETUP_SIGNAL_CHAINS::onDelete( wxCommandEvent& aEvent )
++{
++    m_grid->OnDeleteRows(
++            [&]( int row )
++            {
++                m_grid->DeleteRows( row, 1 );
++            } );
++}
++
++
++void PANEL_SETUP_SIGNAL_CHAINS::onCellChanged( wxGridEvent& aEvent )
++{
++    aEvent.Skip();
++
++    if( aEvent.GetCol() == COL_NETS )
++        updateRouted( aEvent.GetRow() );
++}
+diff --git a/pcbnew/dialogs/panel_setup_signal_chains.h b/pcbnew/dialogs/panel_setup_signal_chains.h
+new file mode 100644
+index 0000000..57ac15c
+--- /dev/null
++++ b/pcbnew/dialogs/panel_setup_signal_chains.h
+@@ -0,0 +1,82 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#ifndef PANEL_SETUP_SIGNAL_CHAINS_H
++#define PANEL_SETUP_SIGNAL_CHAINS_H
++
++#include <vector>
++#include <wx/panel.h>
++#include <board_design_settings.h>
++
++class PCB_EDIT_FRAME;
++class WX_GRID;
++class wxButton;
++class wxGridEvent;
++
++/**
++ * iS1 ECAD Editor: Board Setup › Design Rules › Signal Chains. One row per chain: its nets from
++ * driver to receiver, the series parts between them, length or delay limits, a matched-length
++ * group with its tolerance, and the chain's routed length and delay.
++ */
++class PANEL_SETUP_SIGNAL_CHAINS : public wxPanel
++{
++public:
++    PANEL_SETUP_SIGNAL_CHAINS( wxWindow* aParentWindow, PCB_EDIT_FRAME* aFrame );
++    ~PANEL_SETUP_SIGNAL_CHAINS() override;
++
++    bool TransferDataToWindow() override;
++    bool TransferDataFromWindow() override;
++
++private:
++    enum COLUMNS
++    {
++        COL_NAME = 0,
++        COL_NETS,
++        COL_PARTS,
++        COL_DOMAIN,
++        COL_MIN,
++        COL_MAX,
++        COL_GROUP,
++        COL_TOLERANCE,
++        COL_ROUTED,
++        COL_COUNT
++    };
++
++    void appendRow( const SIGNAL_CHAIN& aChain );
++    bool rowToChain( int aRow, SIGNAL_CHAIN& aChain, wxString& aError ) const;
++    void updateRouted( int aRow );
++    bool timeDomain( int aRow ) const;
++    wxString formatValue( int aValue, bool aTimeDomain ) const;
++    bool parseValue( const wxString& aText, bool aTimeDomain, int& aValue ) const;
++    std::vector<wxString> rowNets( int aRow ) const;
++
++    void onAdd( wxCommandEvent& aEvent );
++    void onAddFromNet( wxCommandEvent& aEvent );
++    void onDelete( wxCommandEvent& aEvent );
++    void onCellChanged( wxGridEvent& aEvent );
++
++    PCB_EDIT_FRAME* m_frame;
++    WX_GRID*        m_grid;
++    wxButton*       m_addButton;
++    wxButton*       m_addFromNetButton;
++    wxButton*       m_deleteButton;
++};
++
++#endif
+diff --git a/pcbnew/drc/drc_engine.cpp b/pcbnew/drc/drc_engine.cpp
+index ca244e1..702ee1f 100644
+--- a/pcbnew/drc/drc_engine.cpp
++++ b/pcbnew/drc/drc_engine.cpp
+@@ -585,6 +585,106 @@ void DRC_ENGINE::loadImplicitRules()
+             addNetclassTuningProfileRules( netclass.get() );
+     }
+ 
++    // iS1 ECAD Editor: signal chain rules. The matched-length test measures the nets of a chain
++    // together (drc_test_provider_matched_length.cpp), so a rule on all of a chain's nets checks the
++    // chain's length, and one on all nets of a group the skew between its chains.
++    {
++        auto netsCondition = []( const std::vector<wxString>& aNets ) -> wxString
++        {
++            wxString condition;
++
++            for( const wxString& net : aNets )
++            {
++                if( net.IsEmpty() || net.Contains( wxS( "'" ) ) )
++                    continue;
++
++                if( !condition.IsEmpty() )
++                    condition << wxS( " || " );
++
++                condition << wxS( "A.NetName == '" ) << net << wxS( "'" );
++            }
++
++            return condition;
++        };
++
++        std::map<wxString, std::vector<const SIGNAL_CHAIN*>> groups;
++
++        for( const SIGNAL_CHAIN& chain : bds.m_SignalChains )
++        {
++            if( !chain.m_Group.IsEmpty() )
++                groups[chain.m_Group].push_back( &chain );
++
++            if( chain.m_Min <= 0 && chain.m_Max <= 0 )
++                continue;
++
++            const wxString condition = netsCondition( chain.m_Nets );
++
++            if( condition.IsEmpty() )
++                continue;
++
++            std::shared_ptr<DRC_RULE> chainRule = std::make_shared<DRC_RULE>();
++            chainRule->m_Name = wxString::Format( _( "signal chain %s" ), chain.m_Name );
++            chainRule->m_Condition = new DRC_RULE_CONDITION( condition );
++
++            DRC_CONSTRAINT constraint( LENGTH_CONSTRAINT );
++
++            if( chain.m_Min > 0 )
++                constraint.Value().SetMin( chain.m_Min );
++
++            if( chain.m_Max > 0 )
++                constraint.Value().SetMax( chain.m_Max );
++
++            if( chain.m_Min > 0 && chain.m_Max > 0 )
++                constraint.Value().SetOpt( ( chain.m_Min + chain.m_Max ) / 2 );
++            else if( chain.m_Max > 0 )
++                constraint.Value().SetOpt( chain.m_Max );
++            else
++                constraint.Value().SetOpt( chain.m_Min );
++
++            if( chain.m_TimeDomain )
++                constraint.SetOption( DRC_CONSTRAINT::OPTIONS::TIME_DOMAIN );
++
++            chainRule->AddConstraint( constraint );
++            addRule( chainRule );
++        }
++
++        for( const auto& [group, chains] : groups )
++        {
++            int  tolerance = 0;
++            bool timeDomain = false;
++
++            std::vector<wxString> nets;
++
++            for( const SIGNAL_CHAIN* chain : chains )
++            {
++                if( chain->m_GroupTolerance > 0 && ( tolerance == 0 || chain->m_GroupTolerance < tolerance ) )
++                {
++                    tolerance = chain->m_GroupTolerance;
++                    timeDomain = chain->m_TimeDomain;
++                }
++
++                nets.insert( nets.end(), chain->m_Nets.begin(), chain->m_Nets.end() );
++            }
++
++            const wxString condition = netsCondition( nets );
++
++            if( tolerance <= 0 || chains.size() < 2 || condition.IsEmpty() )
++                continue;
++
++            std::shared_ptr<DRC_RULE> groupRule = std::make_shared<DRC_RULE>();
++            groupRule->m_Name = wxString::Format( _( "signal chain group %s" ), group );
++            groupRule->m_Condition = new DRC_RULE_CONDITION( condition );
++
++            DRC_CONSTRAINT constraint( SKEW_CONSTRAINT );
++            constraint.Value().SetMax( tolerance );
++            if( timeDomain )
++                constraint.SetOption( DRC_CONSTRAINT::OPTIONS::TIME_DOMAIN );
++
++            groupRule->AddConstraint( constraint );
++            addRule( groupRule );
++        }
++    }
++
+     // 5) keepout area rules
+     auto addKeepoutZoneRule =
+             [&]( ZONE* zone, FOOTPRINT* parentFP )
+diff --git a/pcbnew/drc/drc_test_provider_matched_length.cpp b/pcbnew/drc/drc_test_provider_matched_length.cpp
+index c29b58d..1ac04c3 100644
+--- a/pcbnew/drc/drc_test_provider_matched_length.cpp
++++ b/pcbnew/drc/drc_test_provider_matched_length.cpp
+@@ -61,6 +61,8 @@ private:
+                        const std::vector<CONNECTION>& aMatchedConnections );
+     void checkSkews( const DRC_CONSTRAINT& aConstraint,
+                      const std::vector<CONNECTION>& aMatchedConnections );
++    void mergeSignalChains( std::vector<CONNECTION>& aConnections );
++
+     void checkViaCounts( const DRC_CONSTRAINT& aConstraint,
+                          const std::vector<CONNECTION>& aMatchedConnections );
+ 
+@@ -323,6 +325,78 @@ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::Run()
+ }
+ 
+ 
++void DRC_TEST_PROVIDER_MATCHED_LENGTH::mergeSignalChains( std::vector<CONNECTION>& aConnections )
++{
++    const std::vector<SIGNAL_CHAIN>& chains = m_board->GetDesignSettings().m_SignalChains;
++
++    if( chains.empty() )
++        return;
++
++    std::map<wxString, size_t> chainOfNet;
++
++    for( size_t ii = 0; ii < chains.size(); ++ii )
++    {
++        for( const wxString& net : chains[ii].m_Nets )
++            chainOfNet.emplace( net, ii );
++    }
++
++    std::vector<CONNECTION>   merged;
++    std::map<size_t, size_t>  mergedIndex;   // chain -> index in merged
++
++    for( const CONNECTION& ent : aConnections )
++    {
++        auto it = chainOfNet.find( ent.netname );
++
++        if( it == chainOfNet.end() )
++        {
++            merged.push_back( ent );
++            continue;
++        }
++
++        const SIGNAL_CHAIN& chain = chains[it->second];
++        auto                at = mergedIndex.find( it->second );
++
++        if( at == mergedIndex.end() )
++        {
++            mergedIndex[it->second] = merged.size();
++            merged.push_back( ent );
++            merged.back().netname = wxString::Format( _( "signal chain %s" ), chain.m_Name );
++            continue;
++        }
++
++        CONNECTION& sum = merged[at->second];
++        sum.items.insert( ent.items.begin(), ent.items.end() );
++        sum.viaCount += ent.viaCount;
++        sum.totalRoute += ent.totalRoute;
++        sum.totalVia += ent.totalVia;
++        sum.totalPadToDie += ent.totalPadToDie;
++        sum.total += ent.total;
++        sum.totalRouteDelay += ent.totalRouteDelay;
++        sum.totalViaDelay += ent.totalViaDelay;
++        sum.totalPadToDieDelay += ent.totalPadToDieDelay;
++        sum.totalDelay += ent.totalDelay;
++
++        // The driver's net represents the chain (a differential pair's chains are coupled by it).
++        const auto rank = [&]( const wxString& aNet )
++        {
++            return std::find( chain.m_Nets.begin(), chain.m_Nets.end(), aNet ) - chain.m_Nets.begin();
++        };
++
++        if( rank( ent.netinfo ? ent.netinfo->GetNetname() : wxString() )
++            < rank( sum.netinfo ? sum.netinfo->GetNetname() : wxString() ) )
++        {
++            sum.netcode = ent.netcode;
++            sum.netinfo = ent.netinfo;
++        }
++
++        if( sum.from != ent.from || sum.to != ent.to )
++            sum.from = sum.to = chain.m_Name;
++    }
++
++    aConnections = std::move( merged );
++}
++
++
+ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+ {
+     m_board = m_drcEngine->GetBoard();
+@@ -459,6 +533,10 @@ bool DRC_TEST_PROVIDER_MATCHED_LENGTH::runInternal( bool aDelayReportMode )
+             if( !reportProgress( ii++, count, progressDelta ) )
+                 return false;
+ 
++            // iS1 ECAD Editor: the nets of a signal chain are measured as one connection (driver to
++            // receiver through its series parts), named after the chain.
++            mergeSignalChains( matchedConnections );
++
+             std::sort( matchedConnections.begin(), matchedConnections.end(),
+                        [] ( const CONNECTION&a, const CONNECTION&b ) -> int
+                        {
+diff --git a/pcbnew/menubar_pcb_editor.cpp b/pcbnew/menubar_pcb_editor.cpp
+index 2b2f642..87db2a7 100644
+--- a/pcbnew/menubar_pcb_editor.cpp
++++ b/pcbnew/menubar_pcb_editor.cpp
+@@ -362,6 +362,7 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
+     routeMenu->Add( PCB_ACTIONS::tuneSingleTrack );
+     routeMenu->Add( PCB_ACTIONS::tuneDiffPair );
+     routeMenu->Add( PCB_ACTIONS::tuneSkew );
++    routeMenu->Add( PCB_ACTIONS::createSignalChain );   // iS1 ECAD Editor
+ 
+     routeMenu->AppendSeparator();
+     routeMenu->Add( PCB_ACTIONS::routerSettingsDialog );
+diff --git a/pcbnew/router/pns_dp_meander_placer.cpp b/pcbnew/router/pns_dp_meander_placer.cpp
+index 13a4140..2b71bbe 100644
+--- a/pcbnew/router/pns_dp_meander_placer.cpp
++++ b/pcbnew/router/pns_dp_meander_placer.cpp
+@@ -133,6 +133,15 @@ bool DP_MEANDER_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
+         m_padToDieDelayP += m_endPad_p->GetPadToDieDelay();
+     }
+ 
++    // iS1 ECAD Editor: the rest of the net's signal chain counts as part of its length.
++    {
++        int64_t chainLength = 0;
++        int64_t chainDelay = 0;
++        Router()->GetInterface()->SignalChainOffset( m_originPair.NetP(), chainLength, chainDelay );
++        m_padToDieLengthP += static_cast<int>( chainLength );
++        m_padToDieDelayP += static_cast<decltype( m_padToDieDelayP )>( chainDelay );
++    }
++
+     m_tunedPathN = topo.AssembleTuningPath( Router()->GetInterface(), m_originPair.NLine().GetLink( 0 ), &m_startPad_n,
+                                             &m_endPad_n );
+ 
+@@ -151,6 +160,15 @@ bool DP_MEANDER_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
+         m_padToDieDelayN += m_endPad_n->GetPadToDieDelay();
+     }
+ 
++    // iS1 ECAD Editor: the rest of the net's signal chain counts as part of its length.
++    {
++        int64_t chainLength = 0;
++        int64_t chainDelay = 0;
++        Router()->GetInterface()->SignalChainOffset( m_originPair.NetN(), chainLength, chainDelay );
++        m_padToDieLengthN += static_cast<int>( chainLength );
++        m_padToDieDelayN += static_cast<decltype( m_padToDieDelayN )>( chainDelay );
++    }
++
+     m_world->Remove( m_originPair.PLine() );
+     m_world->Remove( m_originPair.NLine() );
+ 
+diff --git a/pcbnew/router/pns_kicad_iface.cpp b/pcbnew/router/pns_kicad_iface.cpp
+index edc79f2..6578dd5 100644
+--- a/pcbnew/router/pns_kicad_iface.cpp
++++ b/pcbnew/router/pns_kicad_iface.cpp
+@@ -70,6 +70,7 @@
+ #include <macros.h>
+ 
+ #include "pns_kicad_iface.h"
++#include <signal_chains.h>
+ #include "pns_arc.h"
+ #include "pns_sizes_settings.h"
+ #include "pns_item.h"
+@@ -3175,6 +3176,22 @@ int64_t PNS_KICAD_IFACE_BASE::CalculateRoutedPathDelay( const PNS::ITEM_SET& aLi
+ }
+ 
+ 
++void PNS_KICAD_IFACE_BASE::SignalChainOffset( PNS::NET_HANDLE aNet, int64_t& aLength, int64_t& aDelay )
++{
++    aLength = 0;
++    aDelay = 0;
++
++    BOARD*        board = GetBoard();
++    NETINFO_ITEM* net = static_cast<NETINFO_ITEM*>( aNet );
++
++    if( !board || !net )
++        return;
++
++    if( const SIGNAL_CHAIN* chain = SIGNAL_CHAINS::FindChain( board, net->GetNetname() ) )
++        SIGNAL_CHAINS::MeasureOthers( board, *chain, net->GetNetname(), aLength, aDelay );
++}
++
++
+ int64_t PNS_KICAD_IFACE_BASE::CalculateLengthForDelay( int64_t aDesiredDelay, const int aWidth,
+                                                        const bool aIsDiffPairCoupled, const int aDiffPairCouplingGap,
+                                                        const int aPNSLayer, const NETCLASS* aNetClass )
+diff --git a/pcbnew/router/pns_kicad_iface.h b/pcbnew/router/pns_kicad_iface.h
+index 8d98332..b9805ef 100644
+--- a/pcbnew/router/pns_kicad_iface.h
++++ b/pcbnew/router/pns_kicad_iface.h
+@@ -99,6 +99,7 @@ public:
+     int64_t       CalculateDelayForShapeLineChain( const SHAPE_LINE_CHAIN& aShape, int aWidth, bool aIsDiffPairCoupled,
+                                                    int aDiffPairCouplingGap, int aPNSLayer,
+                                                    const NETCLASS* aNetClass ) override;
++    void          SignalChainOffset( PNS::NET_HANDLE aNet, int64_t& aLength, int64_t& aDelay ) override;
+ 
+     PCB_LAYER_ID GetBoardLayerFromPNSLayer( int aLayer ) const override;
+     int GetPNSLayerFromBoardLayer( PCB_LAYER_ID aLayer ) const override;
+diff --git a/pcbnew/router/pns_meander_placer.cpp b/pcbnew/router/pns_meander_placer.cpp
+index bfa3cd6..761bdf6 100644
+--- a/pcbnew/router/pns_meander_placer.cpp
++++ b/pcbnew/router/pns_meander_placer.cpp
+@@ -96,6 +96,15 @@ bool MEANDER_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
+         m_padToDieDelay += m_endPad_n->GetPadToDieDelay();
+     }
+ 
++    // iS1 ECAD Editor: the rest of the net's signal chain counts as part of its length.
++    {
++        int64_t chainLength = 0;
++        int64_t chainDelay = 0;
++        Router()->GetInterface()->SignalChainOffset( m_initialSegment->Net(), chainLength, chainDelay );
++        m_padToDieLength += static_cast<int>( chainLength );
++        m_padToDieDelay += static_cast<decltype( m_padToDieDelay )>( chainDelay );
++    }
++
+     m_world->Remove( m_originLine );
+ 
+     m_currentWidth = m_originLine.Width();
+diff --git a/pcbnew/router/pns_meander_skew_placer.cpp b/pcbnew/router/pns_meander_skew_placer.cpp
+index 7dc23e2..a2242e4 100644
+--- a/pcbnew/router/pns_meander_skew_placer.cpp
++++ b/pcbnew/router/pns_meander_skew_placer.cpp
+@@ -103,6 +103,15 @@ bool MEANDER_SKEW_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
+         m_padToDieDelayP += m_endPad_p->GetPadToDieDelay();
+     }
+ 
++    // iS1 ECAD Editor: the rest of the net's signal chain counts as part of its length.
++    {
++        int64_t chainLength = 0;
++        int64_t chainDelay = 0;
++        Router()->GetInterface()->SignalChainOffset( m_originPair.NetP(), chainLength, chainDelay );
++        m_padToDieLengthP += static_cast<int>( chainLength );
++        m_padToDieDelayP += static_cast<decltype( m_padToDieDelayP )>( chainDelay );
++    }
++
+     m_tunedPathN = topo.AssembleTuningPath( Router()->GetInterface(), m_originPair.NLine().GetLink( 0 ), &m_startPad_n,
+                                             &m_endPad_n );
+ 
+@@ -121,6 +130,15 @@ bool MEANDER_SKEW_PLACER::Start( const VECTOR2I& aP, ITEM* aStartItem )
+         m_padToDieDelayN += m_endPad_n->GetPadToDieDelay();
+     }
+ 
++    // iS1 ECAD Editor: the rest of the net's signal chain counts as part of its length.
++    {
++        int64_t chainLength = 0;
++        int64_t chainDelay = 0;
++        Router()->GetInterface()->SignalChainOffset( m_originPair.NetN(), chainLength, chainDelay );
++        m_padToDieLengthN += static_cast<int>( chainLength );
++        m_padToDieDelayN += static_cast<decltype( m_padToDieDelayN )>( chainDelay );
++    }
++
+     m_world->Remove( m_originLine );
+ 
+     m_currentWidth = m_originLine.Width();
+diff --git a/pcbnew/router/pns_router.h b/pcbnew/router/pns_router.h
+index 838c05d..7f00f2f 100644
+--- a/pcbnew/router/pns_router.h
++++ b/pcbnew/router/pns_router.h
+@@ -130,6 +130,13 @@ enum DRAG_MODE
+     virtual int64_t CalculateDelayForShapeLineChain( const SHAPE_LINE_CHAIN& aShape, int aWidth,
+                                                      bool aIsDiffPairCoupled, int aDiffPairCouplingGap, int aPNSLayer,
+                                                      const NETCLASS* aNetClass ) = 0;
++    /// iS1 ECAD Editor: the length and delay of the other nets of aNet's signal chain (0 if none),
++    /// which the length tuners add to the tuned net.
++    virtual void SignalChainOffset( NET_HANDLE aNet, int64_t& aLength, int64_t& aDelay )
++    {
++        aLength = 0;
++        aDelay = 0;
++    }
+     virtual PCB_LAYER_ID GetBoardLayerFromPNSLayer( int aLayer ) const = 0;
+     virtual int GetPNSLayerFromBoardLayer( PCB_LAYER_ID aLayer ) const = 0;
+ 
+diff --git a/pcbnew/signal_chains.cpp b/pcbnew/signal_chains.cpp
+new file mode 100644
+index 0000000..f2437e7
+--- /dev/null
++++ b/pcbnew/signal_chains.cpp
+@@ -0,0 +1,455 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#include <signal_chains.h>
++
++#include <algorithm>
++#include <map>
++#include <set>
++
++#include <board.h>
++#include <board_design_settings.h>
++#include <footprint.h>
++#include <netinfo.h>
++#include <pad.h>
++#include <pcb_track.h>
++#include <zone.h>
++#include <length_delay_calculation/length_delay_calculation.h>
++#include <wx/regex.h>
++#include <wx/translation.h>
++
++
++const SIGNAL_CHAIN* SIGNAL_CHAINS::FindChain( const BOARD* aBoard, const wxString& aNetName )
++{
++    if( !aBoard || aNetName.IsEmpty() )
++        return nullptr;
++
++    for( const SIGNAL_CHAIN& chain : aBoard->GetDesignSettings().m_SignalChains )
++    {
++        if( std::find( chain.m_Nets.begin(), chain.m_Nets.end(), aNetName ) != chain.m_Nets.end() )
++            return &chain;
++    }
++
++    return nullptr;
++}
++
++
++void SIGNAL_CHAINS::Measure( BOARD* aBoard, const std::vector<wxString>& aNets, int64_t& aLength, int64_t& aDelay )
++{
++    aLength = 0;
++    aDelay = 0;
++
++    if( !aBoard || aNets.empty() )
++        return;
++
++    std::set<int> netCodes;
++
++    for( const wxString& name : aNets )
++    {
++        if( NETINFO_ITEM* net = aBoard->FindNet( name ) )
++        {
++            if( net->GetNetCode() > 0 )
++                netCodes.insert( net->GetNetCode() );
++        }
++    }
++
++    std::map<int, std::vector<const BOARD_CONNECTED_ITEM*>> items;
++
++    for( PCB_TRACK* track : aBoard->Tracks() )
++    {
++        if( netCodes.count( track->GetNetCode() ) )
++            items[track->GetNetCode()].push_back( track );
++    }
++
++    for( FOOTPRINT* fp : aBoard->Footprints() )
++    {
++        for( PAD* pad : fp->Pads() )
++        {
++            if( netCodes.count( pad->GetNetCode() ) )
++                items[pad->GetNetCode()].push_back( pad );
++        }
++    }
++
++    LENGTH_DELAY_CALCULATION* calc = aBoard->GetLengthCalculation();
++
++    // As DRC measures a net (drc_test_provider_matched_length.cpp)
++    constexpr PATH_OPTIMISATIONS opts = {
++        .OptimiseVias = true, .MergeTracks = true, .OptimiseTracesInPads = true, .InferViaInPad = false
++    };
++
++    for( const auto& [netCode, netItems] : items )
++    {
++        std::vector<LENGTH_DELAY_CALCULATION_ITEM> lengthItems;
++
++        for( const BOARD_CONNECTED_ITEM* item : netItems )
++        {
++            LENGTH_DELAY_CALCULATION_ITEM lengthItem = calc->GetLengthCalculationItem( item );
++
++            if( lengthItem.Type() != LENGTH_DELAY_CALCULATION_ITEM::TYPE::UNKNOWN )
++                lengthItems.emplace_back( lengthItem );
++        }
++
++        LENGTH_DELAY_STATS details = calc->CalculateLengthDetails( lengthItems, opts, nullptr, nullptr,
++                                                                   LENGTH_DELAY_LAYER_OPT::NO_LAYER_DETAIL,
++                                                                   LENGTH_DELAY_DOMAIN_OPT::WITH_DELAY_DETAIL );
++        aLength += details.TotalLength();
++        aDelay += details.TotalDelay();
++    }
++}
++
++
++void SIGNAL_CHAINS::MeasureOthers( BOARD* aBoard, const SIGNAL_CHAIN& aChain, const wxString& aExcept,
++                                   int64_t& aLength, int64_t& aDelay )
++{
++    std::vector<wxString> others;
++
++    for( const wxString& net : aChain.m_Nets )
++    {
++        if( net != aExcept )
++            others.push_back( net );
++    }
++
++    Measure( aBoard, others, aLength, aDelay );
++}
++
++
++namespace
++{
++
++struct SERIES_EDGE
++{
++    FOOTPRINT* Part;
++    int        Other;   ///< the net on the part's other pad
++};
++
++
++/// Supplies and grounds end a chain: nets with zones, power-like names or many pads.
++bool looksLikeSupply( BOARD* aBoard, int aNetCode, const std::map<int, std::vector<PAD*>>& aPads )
++{
++    NETINFO_ITEM* net = aBoard->FindNet( aNetCode );
++
++    if( !net || aNetCode <= 0 )
++        return true;
++
++    for( ZONE* zone : aBoard->Zones() )
++    {
++        if( zone->GetNetCode() == aNetCode && !zone->GetIsRuleArea() )
++            return true;
++    }
++
++    static wxRegEx supply( wxS( "^(.*/)?([+-]?[0-9.]+V[0-9]*|[+-]?V[0-9.]+|.*GND.*|VCC.*|VDD.*|VSS.*|VEE.*|VBUS.*|"
++                                "VTT.*|VREF.*|VBAT.*|VIN.*|PWR.*|EARTH.*|AVCC.*|AVDD.*|DVDD.*)$" ),
++                           wxRE_ADVANCED | wxRE_ICASE );
++
++    if( supply.Matches( net->GetNetname() ) )
++        return true;
++
++    auto it = aPads.find( aNetCode );
++    return it != aPads.end() && it->second.size() > 8;
++}
++
++} // namespace
++
++
++bool SIGNAL_CHAINS::ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vector<SIGNAL_CHAIN>& aChains,
++                                   wxString& aError )
++{
++    aChains.clear();
++
++    if( !aBoard || !aNet || aNet->GetNetCode() <= 0 )
++    {
++        aError = _( "Select a track, via or pad of the signal's net first." );
++        return false;
++    }
++
++    std::map<int, std::vector<PAD*>> pads;
++
++    for( FOOTPRINT* fp : aBoard->Footprints() )
++    {
++        for( PAD* pad : fp->Pads() )
++        {
++            if( pad->GetNetCode() > 0 )
++                pads[pad->GetNetCode()].push_back( pad );
++        }
++    }
++
++    // The 2-pin series parts on a net: footprints whose pads with nets are on exactly two nets, one
++    // pad each (a resistor, a capacitor, a ferrite bead, a jumper).
++    auto seriesEdges = [&]( int aNetCode )
++    {
++        std::vector<SERIES_EDGE> edges;
++        std::set<FOOTPRINT*>     seen;
++
++        for( PAD* pad : pads[aNetCode] )
++        {
++            FOOTPRINT* fp = pad->GetParentFootprint();
++
++            if( !fp || !seen.insert( fp ).second )
++                continue;
++
++            std::vector<PAD*> connected;
++
++            for( PAD* p : fp->Pads() )
++            {
++                if( p->GetNetCode() > 0 )
++                    connected.push_back( p );
++            }
++
++            if( connected.size() != 2 || connected[0]->GetNetCode() == connected[1]->GetNetCode() )
++                continue;
++
++            const int other = connected[0]->GetNetCode() == aNetCode ? connected[1]->GetNetCode()
++                                                                      : connected[0]->GetNetCode();
++
++            if( !looksLikeSupply( aBoard, other, pads ) )
++                edges.push_back( { fp, other } );
++        }
++
++        return edges;
++    };
++
++    auto netName = [&]( int aNetCode ) -> wxString
++    {
++        NETINFO_ITEM* net = aBoard->FindNet( aNetCode );
++        return net ? net->GetNetname() : wxString();
++    };
++
++    auto hasPinType = [&]( int aNetCode, std::initializer_list<const wchar_t*> aTypes )
++    {
++        for( PAD* pad : pads[aNetCode] )
++        {
++            for( const wchar_t* type : aTypes )
++            {
++                if( pad->GetPinType().StartsWith( type ) )
++                    return true;
++            }
++        }
++
++        return false;
++    };
++
++    auto chainOf = [&]( NETINFO_ITEM* aStart, SIGNAL_CHAIN& aChain ) -> bool
++    {
++        if( looksLikeSupply( aBoard, aStart->GetNetCode(), pads ) )
++        {
++            aError = wxString::Format( _( "Net %s looks like a supply or ground net." ), aStart->GetNetname() );
++            return false;
++        }
++
++        // The nets reachable through series parts, at most 32.
++        std::map<int, std::vector<SERIES_EDGE>> graph;
++        std::vector<int>                        queue = { aStart->GetNetCode() };
++
++        while( !queue.empty() && graph.size() < 32 )
++        {
++            const int net = queue.back();
++            queue.pop_back();
++
++            if( graph.count( net ) )
++                continue;
++
++            graph[net] = seriesEdges( net );
++
++            for( const SERIES_EDGE& edge : graph[net] )
++            {
++                if( !graph.count( edge.Other ) )
++                    queue.push_back( edge.Other );
++            }
++        }
++
++        for( const auto& [net, edges] : graph )
++        {
++            if( edges.size() > 2 )
++            {
++                wxString parts;
++
++                for( const SERIES_EDGE& edge : edges )
++                    parts << ( parts.IsEmpty() ? wxString() : wxString( wxS( ", " ) ) ) << edge.Part->GetReference();
++
++                aError = wxString::Format( _( "Net %s branches to %zu series parts (%s): a signal chain is one "
++                                              "path from driver to receiver." ),
++                                           netName( net ), edges.size(), parts );
++                return false;
++            }
++        }
++
++        if( graph[aStart->GetNetCode()].empty() )
++        {
++            aError = wxString::Format( _( "Net %s has no 2-pin series part (resistor, capacitor) to another "
++                                          "signal net." ),
++                                       aStart->GetNetname() );
++            return false;
++        }
++
++        // One end, then the path from it.
++        int end = aStart->GetNetCode();
++        int previous = -1;
++
++        for( size_t guard = 0; guard < graph.size(); ++guard )
++        {
++            int next = -1;
++
++            for( const SERIES_EDGE& edge : graph[end] )
++            {
++                if( edge.Other != previous )
++                    next = edge.Other;
++            }
++
++            if( next < 0 || next == aStart->GetNetCode() )
++                break;
++
++            previous = end;
++            end = next;
++        }
++
++        std::vector<int>        nets = { end };
++        std::vector<FOOTPRINT*> parts;
++        previous = -1;
++
++        for( size_t guard = 0; guard < graph.size(); ++guard )
++        {
++            const SERIES_EDGE* step = nullptr;
++
++            for( const SERIES_EDGE& edge : graph[nets.back()] )
++            {
++                if( edge.Other != previous && std::find( nets.begin(), nets.end(), edge.Other ) == nets.end() )
++                    step = &edge;
++            }
++
++            if( !step )
++                break;
++
++            previous = nets.back();
++            parts.push_back( step->Part );
++            nets.push_back( step->Other );
++        }
++
++        // The driver first: an end with an output pin, or the other end of one with an input pin.
++        const bool frontDrives = hasPinType( nets.front(), { L"output", L"tri_state", L"power_out" } );
++        const bool backDrives = hasPinType( nets.back(), { L"output", L"tri_state", L"power_out" } );
++        const bool frontReceives = hasPinType( nets.front(), { L"input" } );
++        const bool backReceives = hasPinType( nets.back(), { L"input" } );
++
++        if( ( backDrives && !frontDrives ) || ( !backDrives && !frontDrives && frontReceives && !backReceives ) )
++        {
++            std::reverse( nets.begin(), nets.end() );
++            std::reverse( parts.begin(), parts.end() );
++        }
++
++        aChain = SIGNAL_CHAIN();
++
++        for( int net : nets )
++            aChain.m_Nets.push_back( netName( net ) );
++
++        for( FOOTPRINT* part : parts )
++            aChain.m_Parts.push_back( part->GetReference() );
++
++        aChain.m_Name = UniqueName( aBoard, aChains, aChain.m_Nets.front() );
++        return true;
++    };
++
++    SIGNAL_CHAIN chain;
++
++    if( !chainOf( aNet, chain ) )
++        return false;
++
++    aChains.push_back( chain );
++
++    if( NETINFO_ITEM* coupled = aBoard->DpCoupledNet( aNet ) )
++    {
++        SIGNAL_CHAIN other;
++
++        if( !chainOf( coupled, other ) )
++            return false;
++
++        aChains.push_back( other );
++
++        // The pair's group: the common part of the two names (USB_D+ / USB_D- -> USB_D).
++        const wxString& a = aNet->GetNetname();
++        const wxString& b = coupled->GetNetname();
++        size_t          n = 0;
++
++        while( n < a.length() && n < b.length() && a[n] == b[n] )
++            ++n;
++
++        wxString group = a.Left( n );
++
++        while( !group.IsEmpty() && wxString( wxS( "_-.+" ) ).Find( group.Last() ) != wxNOT_FOUND )
++            group.RemoveLast();
++
++        if( group.IsEmpty() )
++            group = a;
++
++        for( SIGNAL_CHAIN& c : aChains )
++            c.m_Group = group;
++    }
++
++    return true;
++}
++
++
++wxString SIGNAL_CHAINS::UniqueName( const BOARD* aBoard, const std::vector<SIGNAL_CHAIN>& aMore, const wxString& aBase )
++{
++    auto used = [&]( const wxString& aName )
++    {
++        for( const SIGNAL_CHAIN& c : aBoard->GetDesignSettings().m_SignalChains )
++        {
++            if( c.m_Name == aName )
++                return true;
++        }
++
++        for( const SIGNAL_CHAIN& c : aMore )
++        {
++            if( c.m_Name == aName )
++                return true;
++        }
++
++        return false;
++    };
++
++    wxString base = aBase.AfterLast( '/' );
++
++    if( base.IsEmpty() )
++        base = aBase;
++
++    wxString name = base;
++
++    for( int i = 2; used( name ); ++i )
++        name = wxString::Format( wxS( "%s_%d" ), base, i );
++
++    return name;
++}
++
++
++static std::vector<SIGNAL_CHAIN> s_pendingChains;
++
++
++void SIGNAL_CHAINS::SetPending( const std::vector<SIGNAL_CHAIN>& aChains )
++{
++    s_pendingChains = aChains;
++}
++
++
++std::vector<SIGNAL_CHAIN> SIGNAL_CHAINS::TakePending()
++{
++    std::vector<SIGNAL_CHAIN> chains;
++    chains.swap( s_pendingChains );
++    return chains;
++}
+diff --git a/pcbnew/signal_chains.h b/pcbnew/signal_chains.h
+new file mode 100644
+index 0000000..ce00dd0
+--- /dev/null
++++ b/pcbnew/signal_chains.h
+@@ -0,0 +1,69 @@
++/*
++ * This program source code file is part of iS1 ECAD Editor, a modified version of KiCad.
++ *
++ * Copyright (C) 2026 Solution.ONE GmbH
++ *
++ * This program is free software: you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License as published by the
++ * Free Software Foundation, either version 3 of the License, or (at your
++ * option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful, but
++ * WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++
++#ifndef SIGNAL_CHAINS_H
++#define SIGNAL_CHAINS_H
++
++#include <cstdint>
++#include <vector>
++#include <wx/string.h>
++
++class BOARD;
++class NETINFO_ITEM;
++struct SIGNAL_CHAIN;
++
++/**
++ * iS1 ECAD Editor: signal chains (Altium's xSignals). A chain is the nets of one signal from its
++ * driver to its receiver through 2-pin series parts; its length (delay) is the sum of its nets'
++ * routed lengths (delays), pad-to-die included, as KiCad measures a single net.
++ */
++namespace SIGNAL_CHAINS
++{
++
++/// The chain a net belongs to, or nullptr.
++const SIGNAL_CHAIN* FindChain( const BOARD* aBoard, const wxString& aNetName );
++
++/// The routed length (IU) and delay (attoseconds) of the given nets together.
++void Measure( BOARD* aBoard, const std::vector<wxString>& aNets, int64_t& aLength, int64_t& aDelay );
++
++/// The length and delay of the chain's nets except aExcept (what the length tuner adds to a net).
++void MeasureOthers( BOARD* aBoard, const SIGNAL_CHAIN& aChain, const wxString& aExcept, int64_t& aLength,
++                    int64_t& aDelay );
++
++/**
++ * The quick wizard: the chain through 2-pin series parts that contains aNet, ordered from the
++ * driver (a net with an output pin, else the end found first) to the receiver. For a net of a
++ * differential pair, the chains of both nets, in one matched-length group named after the pair.
++ * Nets that look like supplies (zones, power names, many pads) end the walk.
++ * @return false with aError when no chain can be made (no series part, a branch).
++ */
++bool ChainsFromNet( BOARD* aBoard, NETINFO_ITEM* aNet, std::vector<SIGNAL_CHAIN>& aChains, wxString& aError );
++
++/// A chain name not used yet, from aBase.
++wxString UniqueName( const BOARD* aBoard, const std::vector<SIGNAL_CHAIN>& aMore, const wxString& aBase );
++
++/// Chains made by the wizard in the board editor, for the Signal Chains page of Board Setup to show
++/// (and add when the dialog's OK is pressed).
++void SetPending( const std::vector<SIGNAL_CHAIN>& aChains );
++std::vector<SIGNAL_CHAIN> TakePending();
++
++} // namespace SIGNAL_CHAINS
++
++#endif
+diff --git a/pcbnew/tools/board_editor_control.cpp b/pcbnew/tools/board_editor_control.cpp
+index 9d24980..ca735c5 100644
+--- a/pcbnew/tools/board_editor_control.cpp
++++ b/pcbnew/tools/board_editor_control.cpp
+@@ -49,6 +49,8 @@
+ #include <zone.h>
+ #include <pcb_marker.h>
+ #include <confirm.h>
++#include <signal_chains.h>
++#include <board_design_settings.h>
+ #include <dialogs/dialog_page_settings.h>
+ #include <dialogs/dialog_update_pcb.h>
+ #include <dialogs/dialog_assign_netclass.h>
+@@ -595,6 +597,47 @@ int BOARD_EDITOR_CONTROL::BoardSetup( const TOOL_EVENT& aEvent )
+ }
+ 
+ 
++int BOARD_EDITOR_CONTROL::CreateSignalChain( const TOOL_EVENT& aEvent )
++{
++    PCB_EDIT_FRAME*     frame = getEditFrame<PCB_EDIT_FRAME>();
++    PCB_SELECTION_TOOL* selTool = m_toolMgr->GetTool<PCB_SELECTION_TOOL>();
++    NETINFO_ITEM*       net = nullptr;
++
++    for( EDA_ITEM* item : selTool->GetSelection() )
++    {
++        if( BOARD_CONNECTED_ITEM* connected = dynamic_cast<BOARD_CONNECTED_ITEM*>( item ) )
++        {
++            if( connected->GetNetCode() > 0 )
++            {
++                net = connected->GetNet();
++                break;
++            }
++        }
++    }
++
++    if( !net )
++    {
++        frame->ShowInfoBarError( _( "Select a track, via or pad of the signal's net first." ) );
++        return 0;
++    }
++
++    std::vector<SIGNAL_CHAIN> chains;
++    wxString                  error;
++
++    if( !SIGNAL_CHAINS::ChainsFromNet( board(), net, chains, error ) )
++    {
++        DisplayErrorMessage( frame, error );
++        return 0;
++    }
++
++    // Shown on Board Setup's Signal Chains page, kept with OK.
++    SIGNAL_CHAINS::SetPending( chains );
++    frame->ShowBoardSetupDialog( _( "Signal Chains" ) );
++    SIGNAL_CHAINS::TakePending();
++    return 0;
++}
++
++
+ int BOARD_EDITOR_CONTROL::ImportNetlist( const TOOL_EVENT& aEvent )
+ {
+     getEditFrame<PCB_EDIT_FRAME>()->InstallNetlistFrame();
+@@ -2330,6 +2373,7 @@ void BOARD_EDITOR_CONTROL::setTransitions()
+     Go( &BOARD_EDITOR_CONTROL::OpenNonKicadBoard,      PCB_ACTIONS::openNonKicadBoard.MakeEvent() );
+     Go( &BOARD_EDITOR_CONTROL::ExportFootprints,       PCB_ACTIONS::exportFootprints.MakeEvent() );
+     Go( &BOARD_EDITOR_CONTROL::BoardSetup,             PCB_ACTIONS::boardSetup.MakeEvent() );
++    Go( &BOARD_EDITOR_CONTROL::CreateSignalChain,      PCB_ACTIONS::createSignalChain.MakeEvent() );
+     Go( &BOARD_EDITOR_CONTROL::ImportNetlist,          PCB_ACTIONS::importNetlist.MakeEvent() );
+     Go( &BOARD_EDITOR_CONTROL::ImportSpecctraSession,  PCB_ACTIONS::importSpecctraSession.MakeEvent() );
+     Go( &BOARD_EDITOR_CONTROL::ExportSpecctraDSN,      PCB_ACTIONS::exportSpecctraDSN.MakeEvent() );
+diff --git a/pcbnew/tools/board_editor_control.h b/pcbnew/tools/board_editor_control.h
+index cef6aae..50b5454 100644
+--- a/pcbnew/tools/board_editor_control.h
++++ b/pcbnew/tools/board_editor_control.h
+@@ -68,6 +68,7 @@ public:
+     int FindNext( const TOOL_EVENT& aEvent );
+ 
+     int BoardSetup( const TOOL_EVENT& aEvent );
++    int CreateSignalChain( const TOOL_EVENT& aEvent );   // iS1 ECAD Editor
+     int ImportNetlist( const TOOL_EVENT& aEvent );
+     int ImportSpecctraSession( const TOOL_EVENT& aEvent );
+     int ExportSpecctraDSN( const TOOL_EVENT& aEvent );
+diff --git a/pcbnew/tools/pcb_actions.cpp b/pcbnew/tools/pcb_actions.cpp
+index 3eb17cc..7074cd7 100644
+--- a/pcbnew/tools/pcb_actions.cpp
++++ b/pcbnew/tools/pcb_actions.cpp
+@@ -1243,6 +1243,15 @@ TOOL_ACTION PCB_ACTIONS::boardSetup( TOOL_ACTION_ARGS()
+         .Tooltip( _( "Edit board setup including layers, design rules and various defaults" ) )
+         .Icon( BITMAPS::options_board ) );
+ 
++// iS1 ECAD Editor: the signal chain wizard
++TOOL_ACTION PCB_ACTIONS::createSignalChain( TOOL_ACTION_ARGS()
++        .Name( "pcbnew.EditorControl.createSignalChain" )
++        .Scope( AS_GLOBAL )
++        .FriendlyName( _( "Create Signal Chain..." ) )
++        .Tooltip( _( "Make a signal chain (driver to receiver through series resistors and capacitors) from the "
++                     "selected net or differential pair, for length and delay rules and tuning" ) )
++        .Icon( BITMAPS::ps_tune_length ) );
++
+ TOOL_ACTION PCB_ACTIONS::importNetlist( TOOL_ACTION_ARGS()
+         .Name( "pcbnew.EditorControl.importNetlist" )
+         .Scope( AS_GLOBAL )
+diff --git a/pcbnew/tools/pcb_actions.h b/pcbnew/tools/pcb_actions.h
+index cbd76ca..cdb79dd 100644
+--- a/pcbnew/tools/pcb_actions.h
++++ b/pcbnew/tools/pcb_actions.h
+@@ -429,6 +429,7 @@ public:
+     static TOOL_ACTION openNonKicadBoard;
+     static TOOL_ACTION exportFootprints;
+     static TOOL_ACTION boardSetup;
++    static TOOL_ACTION createSignalChain;   // iS1 ECAD Editor
+ 
+     static TOOL_ACTION importNetlist;
+ 

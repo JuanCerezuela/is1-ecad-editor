@@ -1,0 +1,843 @@
+diff --git a/wasm/bindings/is1_agent_common.h b/wasm/bindings/is1_agent_common.h
+index 877af05..6495557 100644
+--- a/wasm/bindings/is1_agent_common.h
++++ b/wasm/bindings/is1_agent_common.h
+@@ -58,7 +58,7 @@ namespace is1_agent
+ {
+ using json = nlohmann::json;
+ 
+-inline int version() { return 5; }   // 2: layers/stackup, libraries, sheets, Specctra; 3: import_altium; 4: import_project; 5: relink_symbols
++inline int version() { return 6; }   // 2: layers/stackup, libraries, sheets, Specctra; 3: import_altium; 4: import_project; 5: relink_symbols; 6: impedance profiles, signal chains
+ 
+ inline std::string u8( const wxString& aText ) { return std::string( aText.utf8_str() ); }
+ inline wxString    wx( const std::string& aText ) { return wxString::FromUTF8( aText.c_str() ); }
+diff --git a/wasm/bindings/is1_agent_pcb.h b/wasm/bindings/is1_agent_pcb.h
+index d027ba1..eb19480 100644
+--- a/wasm/bindings/is1_agent_pcb.h
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -155,6 +155,17 @@ inline json drc( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+ 
+     engine->SetDrawingSheet( fr->GetCanvas()->GetDrawingSheet() );
+ 
++    // The rules as they are now, as the DRC dialog's Run does (DIALOG_DRC::OnRunDRCClick): implicit
++    // rules from net classes, impedance profiles and signal chains changed since the last run.
++    try
++    {
++        engine->InitEngine( fr->GetDesignRulesPath() );
++    }
++    catch( PARSE_ERROR& pe )
++    {
++        return fail( "RULES", "The custom design rules don't parse: " + u8( pe.What() ) );
++    }
++
+     if( parity )
+     {
+         // The schematic's netlist as Update PCB gets it (fetchNetlist, pcbnew_embind.cpp).
+@@ -1151,6 +1162,8 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+ } // namespace is1_agent
+ 
+ #include "is1_agent_pcb2.h"
++// High-speed design (patch 0012): impedance profiles and signal chains.
++#include "is1_agent_pcb3.h"
+ #include "is1_import_project_pcb.h"
+ 
+ namespace is1_agent
+@@ -1206,6 +1219,8 @@ inline std::string call( std::string aJson )
+         onCoroutine( fr, id, [fr, req, id]() { return pcb_import::importAltium( fr, req, id ); } );
+     else if( pcb2::dispatch( fr, op, req, id ) )
+         ;
++    else if( pcb3::dispatch( fr, op, req, id ) )
++        ;
+     else
+     {
+         finish( id, fail( "INVALID", "Unknown op " + op ) );
+diff --git a/wasm/bindings/is1_agent_pcb3.h b/wasm/bindings/is1_agent_pcb3.h
+new file mode 100644
+index 0000000..44e26d5
+--- /dev/null
++++ b/wasm/bindings/is1_agent_pcb3.h
+@@ -0,0 +1,784 @@
++/*
++ * iS1 ECAD Editor: high-speed design operations for the agent (patch 0012). Included by
++ * is1_agent_pcb.h before its dispatcher, outside any namespace; uses that file's helpers and the
++ * engine's impedance and signal chain code (KiCad patches 0014-0018: pcbnew/is1_impedance.h,
++ * pcbnew/signal_chains.h).
++ *
++ *   impedance_profiles        {name?, results?}  Board Setup > Impedance Profiles: each profile
++ *                             with its rows (layer, references, width, gap, coplanar gap, unit
++ *                             delay) and the field solver's impedance, effective Dk and loss of
++ *                             each row on the board's stackup, and the net classes using it
++ *   impedance_profile_set     {name, new_name?, type?, target?, loss_frequency_ghz?,
++ *                             roughness_model?, rows? (with copper_foil), calculate?, net_classes?}  change, NO undo (as Board Setup):
++ *                             creates or changes a profile; calculate = Calculate All (in a
++ *                             profile without rows: one row per copper layer, referenced to its
++ *                             neighbours); net_classes get the profile
++ *   impedance_profile_delete  {name}  change, NO undo: net classes using it lose it
++ *   signal_chains             Board Setup > Signal Chains with each chain's routed length/delay
++ *   signal_chain_create       {net}  change, NO undo: Route > Create Signal Chain from that net
++ *                             (both chains of a differential pair), kept; notes say where a
++ *                             chain stopped at a connector and why
++ *   signal_chain_set          {name, new_name?, limit?, min?, max?, group?, tolerance?}
++ *   signal_chain_delete       {name}
++ *
++ * Lengths in mm, delays in ps, impedances in ohm. Profiles are saved in the project file and
++ * chains in the board's design settings (the project file), as Board Setup does.
++ */
++#pragma once
++
++#ifdef __EMSCRIPTEN__
++
++#include <eda_units.h>
++#include <is1_impedance.h>
++#include <project/project_file.h>
++#include <project/tuning_profiles.h>
++#include <signal_chains.h>
++#include <transline_calculations/copper_roughness.h>
++
++namespace is1_agent
++{
++namespace pcb3
++{
++using namespace is1_agent::pcb;
++
++inline std::shared_ptr<TUNING_PROFILES> profiles( PCB_EDIT_FRAME* fr )
++{
++    return fr->Prj().GetProjectFile().TuningProfileParameters();
++}
++
++inline std::string layerName( BOARD* aBoard, PCB_LAYER_ID aLayer )
++{
++    return aLayer == UNDEFINED_LAYER ? std::string() : u8( aBoard->GetLayerName( aLayer ) );
++}
++
++/// A copper layer by its name ("F.Cu" or the user name); UNDEFINED_LAYER for "", "none" or unknown.
++inline PCB_LAYER_ID copperLayer( BOARD* aBoard, const json& aName, bool& aBad )
++{
++    if( !aName.is_string() )
++        return UNDEFINED_LAYER;
++
++    const wxString name = wx( aName.get<std::string>() );
++
++    if( name.IsEmpty() || name.CmpNoCase( wxS( "none" ) ) == 0 || name == wxS( "<None>" ) )
++        return UNDEFINED_LAYER;
++
++    PCB_LAYER_ID id = aBoard->GetLayerID( name );
++
++    if( id == UNDEFINED_LAYER || !IsCopperLayer( id ) || !aBoard->IsLayerEnabled( id ) )
++    {
++        aBad = true;
++        return UNDEFINED_LAYER;
++    }
++
++    return id;
++}
++
++inline double psPerCm( int aDelay )
++{
++    return EDA_UNIT_UTILS::UI::ToUserUnit( pcbIUScale, EDA_UNITS::PS_PER_CM, aDelay );
++}
++
++inline IS1_IMPEDANCE::ROW_GEOMETRY geometryOf( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& aEntry,
++                                               const TUNING_PROFILE&                        aProfile )
++{
++    IS1_IMPEDANCE::ROW_GEOMETRY g;
++    g.Signal = aEntry.GetSignalLayer();
++    g.Top = aEntry.GetTopReferenceLayer();
++    g.Bottom = aEntry.GetBottomReferenceLayer();
++    g.Width = aEntry.GetWidth();
++    g.Gap = aEntry.GetDiffPairGap();
++    g.CoplanarGap = aEntry.GetCoplanarGap();
++    g.Foil = aEntry.GetCopperFoil();
++    g.RoughnessModel = aProfile.m_RoughnessModel;
++    return g;
++}
++
++inline json profileJson( PCB_EDIT_FRAME* fr, const TUNING_PROFILE& aProfile, bool aResults )
++{
++    BOARD*              board = fr->GetBoard();
++    const BOARD_STACKUP stackup = board->GetStackupOrDefault();
++    const bool          diff = aProfile.m_Type == TUNING_PROFILE::PROFILE_TYPE::DIFFERENTIAL;
++    json                rows = json::array();
++
++    for( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : aProfile.m_TrackPropagationEntries )
++    {
++        json row{ { "layer", layerName( board, e.GetSignalLayer() ) },
++                  { "top_reference", layerName( board, e.GetTopReferenceLayer() ) },
++                  { "bottom_reference", layerName( board, e.GetBottomReferenceLayer() ) },
++                  { "width", mm( e.GetWidth() ) },
++                  { "unit_delay_ps_per_cm", psPerCm( e.GetDelay( true ) ) } };
++
++        if( diff )
++            row["gap"] = mm( e.GetDiffPairGap() );
++
++        if( e.GetCoplanarGap() > 0 )
++            row["coplanar_gap"] = mm( e.GetCoplanarGap() );
++
++        row["copper_foil"] = e.GetCopperFoil().IsEmpty() ? std::string( "smooth" ) : u8( e.GetCopperFoil() );
++
++        if( aResults && e.GetWidth() > 0 && ( !diff || e.GetDiffPairGap() > 0 ) )
++        {
++            IS1_IMPEDANCE::ROW_GEOMETRY g = geometryOf( e, aProfile );
++            FS2D_RESULT                 r;
++            wxString                    error;
++
++            if( IS1_IMPEDANCE::SolveRow( stackup, g, diff, aProfile.m_LossFrequency, aProfile.m_TargetImpedance,
++                                         IS1_IMPEDANCE::SOLVE::ANALYSE, r, error ) )
++            {
++                row["impedance"] = std::round( r.Impedance() * 100.0 ) / 100.0;
++                row["effective_dk"] = std::round( r.EpsEff * 1000.0 ) / 1000.0;
++                row["loss_db_per_m"] = std::round( r.LossTotal() * 1000.0 ) / 1000.0;
++                row["conductor_loss_db_per_m"] = std::round( r.LossConductor * 1000.0 ) / 1000.0;
++                row["dielectric_loss_db_per_m"] = std::round( r.LossDielectric * 1000.0 ) / 1000.0;
++                row["roughness_factor"] = std::round( g.Roughness * 1000.0 ) / 1000.0;
++            }
++            else
++            {
++                row["error"] = u8( error );
++            }
++        }
++
++        rows.push_back( row );
++    }
++
++    json classes = json::array();
++
++    for( const auto& [name, nc] : board->GetDesignSettings().m_NetSettings->GetNetclasses() )
++    {
++        if( nc->GetTuningProfile() == aProfile.m_ProfileName )
++            classes.push_back( u8( name ) );
++    }
++
++    if( board->GetDesignSettings().m_NetSettings->GetDefaultNetclass()->GetTuningProfile() == aProfile.m_ProfileName )
++        classes.push_back( "Default" );
++
++    return json{ { "name", u8( aProfile.m_ProfileName ) },
++                 { "type", diff ? "differential" : "single" },
++                 { "target", aProfile.m_TargetImpedance },
++                 { "loss_frequency_ghz", aProfile.m_LossFrequency / 1e9 },
++                 { "roughness_model", aProfile.m_RoughnessModel.IsEmpty() ? std::string( "smooth" )
++                                                                          : u8( aProfile.m_RoughnessModel ) },
++                 { "rows", rows },
++                 { "net_classes", classes } };
++}
++
++inline json impedanceProfiles( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    const std::string only = aReq.value( "name", "" );
++    const bool        results = aReq.value( "results", true );
++    json              list = json::array();
++
++    for( const TUNING_PROFILE& p : profiles( fr )->GetTuningProfiles() )
++    {
++        if( only.empty() || u8( p.m_ProfileName ) == only )
++            list.push_back( profileJson( fr, p, results ) );
++    }
++
++    if( !only.empty() && list.empty() )
++        return fail( "NOT_FOUND", "No impedance profile " + only );
++
++    std::vector<std::string> copper;
++
++    for( PCB_LAYER_ID layer : LSET::AllCuMask( fr->GetBoard()->GetCopperLayerCount() ).CuStack() )
++        copper.push_back( layerName( fr->GetBoard(), layer ) );
++
++    return done( json{ { "kind", "impedance_profiles" }, { "profiles", list }, { "copper_layers", copper } } );
++}
++
++/// The project file and the board after a change of profiles or chains (as Board Setup's OK).
++inline void saved( PCB_EDIT_FRAME* fr )
++{
++    pcb2::afterSetup( fr );
++
++    // The DRC engine's rules again (as Board Setup's rules page does on OK): the implicit rules of the
++    // profiles and chains are made when the engine is initialised, and ecad_drc runs it as it is.
++    try
++    {
++        fr->GetBoard()->GetDesignSettings().m_DRCEngine->InitEngine( fr->GetDesignRulesPath() );
++    }
++    catch( PARSE_ERROR& )
++    {
++        // A broken custom rules file: DRC reports it when it runs.
++    }
++}
++
++inline json impedanceProfileSet( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    const std::string name = aReq.value( "name", "" );
++
++    if( name.empty() )
++        return fail( "INVALID", "Give the profile's name" );
++
++    beforeChange();
++
++    BOARD*                           board = fr->GetBoard();
++    std::shared_ptr<TUNING_PROFILES> params = profiles( fr );
++    std::vector<TUNING_PROFILE>      list = params->GetTuningProfiles();
++    std::vector<std::string>         changed;
++    json                             ignored = json::array();
++
++    auto it = std::find_if( list.begin(), list.end(),
++                            [&]( const TUNING_PROFILE& p ) { return u8( p.m_ProfileName ) == name; } );
++    const bool created = it == list.end();
++
++    if( created )
++    {
++        TUNING_PROFILE p;
++        p.m_ProfileName = wx( name );
++        p.m_Type = TUNING_PROFILE::PROFILE_TYPE::SINGLE;
++        p.m_TargetImpedance = 50.0;
++        p.m_EnableTimeDomainTuning = false;
++        p.m_ViaPropagationDelay = 0;
++        list.push_back( p );
++        it = list.end() - 1;
++        changed.push_back( "created" );
++    }
++
++    TUNING_PROFILE& p = *it;
++    const wxString  oldName = p.m_ProfileName;
++
++    if( aReq.contains( "new_name" ) && aReq["new_name"].is_string() && !aReq["new_name"].get<std::string>().empty() )
++    {
++        const std::string newName = aReq["new_name"].get<std::string>();
++
++        for( const TUNING_PROFILE& other : list )
++        {
++            if( &other != &p && u8( other.m_ProfileName ) == newName )
++                return fail( "INVALID", "A profile " + newName + " exists already" );
++        }
++
++        p.m_ProfileName = wx( newName );
++        changed.push_back( "name" );
++    }
++
++    if( aReq.contains( "type" ) && aReq["type"].is_string() )
++    {
++        const std::string t = aReq["type"].get<std::string>();
++
++        if( t != "single" && t != "differential" )
++            return fail( "INVALID", "type: single or differential" );
++
++        p.m_Type = t == "single" ? TUNING_PROFILE::PROFILE_TYPE::SINGLE : TUNING_PROFILE::PROFILE_TYPE::DIFFERENTIAL;
++        changed.push_back( "type" );
++    }
++
++    if( aReq.contains( "target" ) && aReq["target"].is_number() )
++    {
++        if( !( aReq["target"].get<double>() > 0.0 ) )
++            return fail( "INVALID", "target: the impedance in ohm, more than 0" );
++
++        p.m_TargetImpedance = aReq["target"].get<double>();
++        changed.push_back( "target" );
++    }
++
++    if( aReq.contains( "loss_frequency_ghz" ) && aReq["loss_frequency_ghz"].is_number()
++        && aReq["loss_frequency_ghz"].get<double>() > 0.0 )
++    {
++        p.m_LossFrequency = aReq["loss_frequency_ghz"].get<double>() * 1e9;
++        changed.push_back( "loss_frequency_ghz" );
++    }
++
++    if( aReq.contains( "roughness_model" ) && aReq["roughness_model"].is_string() )
++    {
++        const std::string m = aReq["roughness_model"].get<std::string>();
++
++        if( m != "smooth" && m != "hammerstad" && m != "huray" )
++            return fail( "INVALID", "roughness_model: smooth, hammerstad or huray" );
++
++        p.m_RoughnessModel = m == "smooth" ? wxString() : wx( m );
++        changed.push_back( "roughness_model" );
++    }
++
++    const bool diff = p.m_Type == TUNING_PROFILE::PROFILE_TYPE::DIFFERENTIAL;
++
++    if( aReq.contains( "rows" ) && aReq["rows"].is_array() )
++    {
++        std::vector<DELAY_PROFILE_TRACK_PROPAGATION_ENTRY> entries;
++
++        for( const json& r : aReq["rows"] )
++        {
++            bool         bad = false;
++            PCB_LAYER_ID signal = copperLayer( board, r.value( "layer", json() ), bad );
++
++            if( signal == UNDEFINED_LAYER || bad )
++            {
++                ignored.push_back( { { "row", r }, { "reason", "layer: a copper layer of the board (copper_layers)" } } );
++                continue;
++            }
++
++            DELAY_PROFILE_TRACK_PROPAGATION_ENTRY e;
++            e.SetSignalLayer( signal );
++            e.SetTopReferenceLayer( copperLayer( board, r.value( "top_reference", json() ), bad ) );
++            e.SetBottomReferenceLayer( copperLayer( board, r.value( "bottom_reference", json() ), bad ) );
++
++            if( bad )
++            {
++                ignored.push_back( { { "row", r }, { "reason", "a reference is no copper layer of the board" } } );
++                continue;
++            }
++
++            e.SetWidth( r.value( "width", json() ).is_number() ? iu( r["width"].get<double>() ) : 0 );
++            e.SetDiffPairGap( r.value( "gap", json() ).is_number() ? iu( r["gap"].get<double>() ) : 0 );
++            e.SetCoplanarGap( r.value( "coplanar_gap", json() ).is_number() ? iu( r["coplanar_gap"].get<double>() ) : 0 );
++
++            if( r.value( "copper_foil", json() ).is_string() )
++            {
++                const std::string foil = r["copper_foil"].get<std::string>();
++
++                if( !COPPER_ROUGHNESS::FindFoil( foil ) )
++                {
++                    ignored.push_back( { { "row", r }, { "reason", "copper_foil: smooth, std, rtf, vlp or hvlp" } } );
++                    continue;
++                }
++
++                e.SetCopperFoil( foil == "smooth" ? wxString() : wx( foil ) );
++            }
++            e.SetEnableTimeDomainTuning( p.m_EnableTimeDomainTuning );
++            entries.push_back( e );
++        }
++
++        p.m_TrackPropagationEntries = entries;
++        changed.push_back( "rows" );
++    }
++
++    json calculation = json::array();
++
++    if( aReq.value( "calculate", false ) )
++    {
++        const BOARD_STACKUP stackup = board->GetStackupOrDefault();
++
++        // Calculate All: a new profile first gets one row per copper layer, referenced to its neighbours.
++        if( p.m_TrackPropagationEntries.empty() )
++        {
++            const std::vector<PCB_LAYER_ID> layers = LSET::AllCuMask( board->GetCopperLayerCount() ).CuStack();
++
++            for( size_t i = 0; i < layers.size(); ++i )
++            {
++                DELAY_PROFILE_TRACK_PROPAGATION_ENTRY e;
++                e.SetSignalLayer( layers[i] );
++                e.SetTopReferenceLayer( i > 0 ? layers[i - 1] : UNDEFINED_LAYER );
++                e.SetBottomReferenceLayer( i + 1 < layers.size() ? layers[i + 1] : UNDEFINED_LAYER );
++                e.SetCopperFoil( wxS( "std" ) );   // as a new row in the dialog
++                e.SetEnableTimeDomainTuning( p.m_EnableTimeDomainTuning );
++                p.m_TrackPropagationEntries.push_back( e );
++            }
++        }
++
++        for( DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : p.m_TrackPropagationEntries )
++        {
++            IS1_IMPEDANCE::ROW_GEOMETRY g = geometryOf( e, p );
++            FS2D_RESULT                 r;
++            wxString                    error;
++
++            if( IS1_IMPEDANCE::SolveRow( stackup, g, diff, p.m_LossFrequency, p.m_TargetImpedance,
++                                         IS1_IMPEDANCE::SOLVE::WIDTH, r, error ) )
++            {
++                e.SetWidth( g.Width );
++
++                if( diff )
++                    e.SetDiffPairGap( g.Gap );
++
++                e.SetDelay( g.Delay );
++                calculation.push_back( { { "layer", layerName( board, e.GetSignalLayer() ) }, { "ok", true } } );
++            }
++            else
++            {
++                calculation.push_back( { { "layer", layerName( board, e.GetSignalLayer() ) },
++                                         { "ok", false },
++                                         { "error", u8( error ) } } );
++            }
++        }
++
++        changed.push_back( "calculated" );
++    }
++    else if( aReq.contains( "rows" ) )
++    {
++        // The unit delay of rows with sizes, from the solver (as a changed row in the dialog).
++        const BOARD_STACKUP stackup = board->GetStackupOrDefault();
++
++        for( DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : p.m_TrackPropagationEntries )
++        {
++            IS1_IMPEDANCE::ROW_GEOMETRY g = geometryOf( e, p );
++            FS2D_RESULT                 r;
++            wxString                    error;
++
++            if( e.GetWidth() > 0
++                && IS1_IMPEDANCE::SolveRow( stackup, g, diff, p.m_LossFrequency, p.m_TargetImpedance,
++                                            IS1_IMPEDANCE::SOLVE::ANALYSE, r, error ) )
++            {
++                e.SetDelay( g.Delay );
++            }
++        }
++    }
++
++    p.m_TrackPropagationEntriesMap.clear();
++
++    for( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : p.m_TrackPropagationEntries )
++        p.m_TrackPropagationEntriesMap[e.GetSignalLayer()] = e;
++
++    std::shared_ptr<NET_SETTINGS> ns = board->GetDesignSettings().m_NetSettings;
++
++    // A renamed profile stays with its net classes.
++    if( !created && p.m_ProfileName != oldName )
++    {
++        for( const auto& [ncName, nc] : ns->GetNetclasses() )
++        {
++            if( nc->GetTuningProfile() == oldName )
++                nc->SetTuningProfile( p.m_ProfileName );
++        }
++    }
++
++    for( const std::string& cls : strings( aReq.value( "net_classes", json::array() ) ) )
++    {
++        std::shared_ptr<NETCLASS> nc = cls == "Default" ? ns->GetDefaultNetclass()
++                                       : ns->HasNetclass( wx( cls ) ) ? ns->GetNetClassByName( wx( cls ) )
++                                                                      : nullptr;
++
++        if( !nc )
++        {
++            ignored.push_back( { { "net_class", cls }, { "reason", "no such net class (ecad_board_setup lists them)" } } );
++            continue;
++        }
++
++        nc->SetTuningProfile( p.m_ProfileName );
++        changed.push_back( "net class " + cls );
++    }
++
++    if( changed.empty() )
++        return fail( "INVALID", "Nothing to change: give type, target, loss_frequency_ghz, roughness_model, rows, calculate or net_classes" );
++
++    params->ClearTuningProfiles();
++
++    for( TUNING_PROFILE& each : list )
++        params->AddTuningProfile( std::move( each ) );
++
++    ns->ClearAllCaches();
++    saved( fr );
++
++    const TUNING_PROFILE* now = nullptr;
++
++    for( const TUNING_PROFILE& each : params->GetTuningProfiles() )
++    {
++        if( each.m_ProfileName == ( aReq.contains( "new_name" ) && aReq["new_name"].is_string()
++                                            && !aReq["new_name"].get<std::string>().empty()
++                                            ? wx( aReq["new_name"].get<std::string>() )
++                                            : wx( name ) ) )
++        {
++            now = &each;
++        }
++    }
++
++    json out{ { "kind", "impedance_profile_set" }, { "changed", changed } };
++
++    if( now )
++        out["profile"] = profileJson( fr, *now, true );
++
++    if( !calculation.empty() )
++        out["calculation"] = calculation;
++
++    if( !ignored.empty() )
++        out["ignored"] = ignored;
++
++    out["note"] = "Impedance profiles have no undo step (as Board Setup); ecad_drc checks the tracks of the "
++                  "net classes using a profile against its widths";
++    return done( out );
++}
++
++inline json impedanceProfileDelete( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    const wxString                   name = wx( aReq.value( "name", "" ) );
++    std::shared_ptr<TUNING_PROFILES> params = profiles( fr );
++    std::vector<TUNING_PROFILE>      list = params->GetTuningProfiles();
++    const size_t                     before = list.size();
++
++    std::erase_if( list, [&]( const TUNING_PROFILE& p ) { return p.m_ProfileName == name; } );
++
++    if( list.size() == before )
++        return fail( "NOT_FOUND", "No impedance profile " + u8( name ) );
++
++    beforeChange();
++    params->ClearTuningProfiles();
++
++    for( TUNING_PROFILE& each : list )
++        params->AddTuningProfile( std::move( each ) );
++
++    std::shared_ptr<NET_SETTINGS> ns = fr->GetBoard()->GetDesignSettings().m_NetSettings;
++    json                          cleared = json::array();
++
++    for( const auto& [ncName, nc] : ns->GetNetclasses() )
++    {
++        if( nc->GetTuningProfile() == name )
++        {
++            nc->SetTuningProfile( wxEmptyString );
++            cleared.push_back( u8( ncName ) );
++        }
++    }
++
++    if( ns->GetDefaultNetclass()->GetTuningProfile() == name )
++    {
++        ns->GetDefaultNetclass()->SetTuningProfile( wxEmptyString );
++        cleared.push_back( "Default" );
++    }
++
++    ns->ClearAllCaches();
++    saved( fr );
++    return done( json{ { "kind", "impedance_profile_delete" }, { "deleted", u8( name ) }, { "net_classes_cleared", cleared } } );
++}
++
++// ── signal chains ──────────────────────────────────────────────────────────────────────────
++
++inline double chainValue( int aValue, bool aTimeDomain )
++{
++    return aTimeDomain ? EDA_UNIT_UTILS::UI::ToUserUnit( pcbIUScale, EDA_UNITS::PS, aValue ) : mm( aValue );
++}
++
++inline int chainUnits( double aValue, bool aTimeDomain )
++{
++    return aTimeDomain ? KiROUND( EDA_UNIT_UTILS::UI::FromUserUnit( pcbIUScale, EDA_UNITS::PS, aValue ) ) : iu( aValue );
++}
++
++inline json chainJson( BOARD* aBoard, const SIGNAL_CHAIN& aChain )
++{
++    int64_t length = 0, delay = 0;
++    SIGNAL_CHAINS::Measure( aBoard, aChain.m_Nets, length, delay );
++    // Measure counts the nets of other boards of the project too (mated connectors: length, no
++    // delay); their part on its own:
++    const int64_t remote = SIGNAL_CHAINS::MeasureRemote( aBoard, aChain.m_Nets );
++
++    json nets = json::array(), parts = json::array();
++
++    for( const wxString& n : aChain.m_Nets )
++        nets.push_back( u8( n ) );
++
++    for( const wxString& p : aChain.m_Parts )
++        parts.push_back( u8( p ) );
++
++    const char* unit = aChain.m_TimeDomain ? "ps" : "mm";
++    json        c{ { "name", u8( aChain.m_Name ) },
++                   { "nets", nets },
++                   { "series_parts", parts },
++                   { "limit", aChain.m_TimeDomain ? "delay" : "length" },
++                   { "unit", unit },
++                   { "routed_length_mm", std::round( mm( length ) * 1000.0 ) / 1000.0 },
++                   { "routed_delay_ps", std::round( EDA_UNIT_UTILS::UI::ToUserUnit( pcbIUScale, EDA_UNITS::PS,
++                                                                                     static_cast<double>( delay ) ) * 10.0 ) / 10.0 } };
++
++    if( remote > 0 )
++        c["other_boards_length_mm"] = std::round( mm( remote ) * 1000.0 ) / 1000.0;
++
++    if( aChain.m_Min > 0 )
++        c["min"] = chainValue( aChain.m_Min, aChain.m_TimeDomain );
++
++    if( aChain.m_Max > 0 )
++        c["max"] = chainValue( aChain.m_Max, aChain.m_TimeDomain );
++
++    if( !aChain.m_Group.IsEmpty() )
++        c["group"] = u8( aChain.m_Group );
++
++    if( aChain.m_GroupTolerance > 0 )
++        c["tolerance"] = chainValue( aChain.m_GroupTolerance, aChain.m_TimeDomain );
++
++    return c;
++}
++
++inline json signalChains( PCB_EDIT_FRAME* fr )
++{
++    json list = json::array();
++
++    for( const SIGNAL_CHAIN& c : fr->GetBoard()->GetDesignSettings().m_SignalChains )
++        list.push_back( chainJson( fr->GetBoard(), c ) );
++
++    return done( json{ { "kind", "signal_chains" }, { "chains", list } } );
++}
++
++inline json signalChainCreate( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    BOARD*        board = fr->GetBoard();
++    NETINFO_ITEM* net = board->FindNet( wx( aReq.value( "net", "" ) ) );
++
++    if( !net || net->GetNetCode() <= 0 )
++        return fail( "NOT_FOUND", "No net " + aReq.value( "net", "" ) + " on the board" );
++
++    std::vector<SIGNAL_CHAIN> chains;
++    wxString                  error, notes;
++
++    if( !SIGNAL_CHAINS::ChainsFromNet( board, net, chains, error, &notes ) )
++        return fail( "INVALID", u8( error ) );
++
++    beforeChange();
++
++    std::vector<SIGNAL_CHAIN>& all = board->GetDesignSettings().m_SignalChains;
++    json                       made = json::array();
++
++    for( SIGNAL_CHAIN& chain : chains )
++    {
++        // A chain of the same nets (or sharing one) is replaced, as on the Signal Chains page.
++        std::erase_if( all,
++                       [&]( const SIGNAL_CHAIN& c )
++                       {
++                           for( const wxString& n : chain.m_Nets )
++                           {
++                               if( std::find( c.m_Nets.begin(), c.m_Nets.end(), n ) != c.m_Nets.end() )
++                                   return true;
++                           }
++
++                           return false;
++                       } );
++
++        chain.m_Name = SIGNAL_CHAINS::UniqueName( board, {}, chain.m_Name );
++        all.push_back( chain );
++        made.push_back( chainJson( board, chain ) );
++    }
++
++    saved( fr );
++
++    json out{ { "kind", "signal_chain_create" }, { "chains", made } };
++
++    if( !notes.IsEmpty() )
++        out["notes"] = u8( notes );
++
++    out["note"] = "Signal chains have no undo step (as Board Setup); set limits with signal_chain_set";
++    return done( out );
++}
++
++inline SIGNAL_CHAIN* chainNamed( BOARD* aBoard, const std::string& aName )
++{
++    for( SIGNAL_CHAIN& c : aBoard->GetDesignSettings().m_SignalChains )
++    {
++        if( u8( c.m_Name ) == aName )
++            return &c;
++    }
++
++    return nullptr;
++}
++
++inline json signalChainSet( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    BOARD*        board = fr->GetBoard();
++    SIGNAL_CHAIN* c = chainNamed( board, aReq.value( "name", "" ) );
++
++    if( !c )
++        return fail( "NOT_FOUND", "No signal chain " + aReq.value( "name", "" ) + " (signal_chains lists them)" );
++
++    beforeChange();
++    std::vector<std::string> changed;
++
++    if( aReq.contains( "new_name" ) && aReq["new_name"].is_string() && !aReq["new_name"].get<std::string>().empty() )
++    {
++        if( chainNamed( board, aReq["new_name"].get<std::string>() ) )
++            return fail( "INVALID", "A signal chain " + aReq["new_name"].get<std::string>() + " exists already" );
++
++        c->m_Name = wx( aReq["new_name"].get<std::string>() );
++        changed.push_back( "name" );
++    }
++
++    if( aReq.contains( "limit" ) && aReq["limit"].is_string() )
++    {
++        const std::string limit = aReq["limit"].get<std::string>();
++
++        if( limit != "length" && limit != "delay" )
++            return fail( "INVALID", "limit: length or delay" );
++
++        const bool timeDomain = limit == "delay";
++
++        if( timeDomain != c->m_TimeDomain )
++        {
++            // The old values mean nothing in the other unit.
++            c->m_Min = c->m_Max = c->m_GroupTolerance = 0;
++            c->m_TimeDomain = timeDomain;
++        }
++
++        changed.push_back( "limit" );
++    }
++
++    for( auto [key, value] : { std::pair<const char*, int*>{ "min", &c->m_Min },
++                               std::pair<const char*, int*>{ "max", &c->m_Max },
++                               std::pair<const char*, int*>{ "tolerance", &c->m_GroupTolerance } } )
++    {
++        if( aReq.contains( key ) && ( aReq[key].is_number() || aReq[key].is_null() ) )
++        {
++            const double v = aReq[key].is_number() ? aReq[key].get<double>() : 0.0;
++
++            if( v < 0.0 )
++                return fail( "INVALID", std::string( key ) + " must not be negative (0 or null: none)" );
++
++            *value = chainUnits( v, c->m_TimeDomain );
++            changed.push_back( key );
++        }
++    }
++
++    if( c->m_Min > 0 && c->m_Max > 0 && c->m_Min > c->m_Max )
++        return fail( "INVALID", "min is more than max" );
++
++    if( aReq.contains( "group" ) && ( aReq["group"].is_string() || aReq["group"].is_null() ) )
++    {
++        c->m_Group = aReq["group"].is_string() ? wx( aReq["group"].get<std::string>() ) : wxString();
++        changed.push_back( "group" );
++    }
++
++    if( changed.empty() )
++        return fail( "INVALID", "Nothing to change: give new_name, limit, min, max, group or tolerance" );
++
++    saved( fr );
++    json out{ { "kind", "signal_chain_set" }, { "changed", changed }, { "chain", chainJson( board, *c ) } };
++    out["note"] = "ecad_drc checks the chain's limits";
++    return done( out );
++}
++
++inline json signalChainDelete( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    if( json no = changeRefused( fr ); !no.is_null() )
++        return no;
++
++    std::vector<SIGNAL_CHAIN>& all = fr->GetBoard()->GetDesignSettings().m_SignalChains;
++    const std::string          name = aReq.value( "name", "" );
++    const size_t               before = all.size();
++
++    beforeChange();
++    std::erase_if( all, [&]( const SIGNAL_CHAIN& c ) { return u8( c.m_Name ) == name; } );
++
++    if( all.size() == before )
++        return fail( "NOT_FOUND", "No signal chain " + name );
++
++    saved( fr );
++    return done( json{ { "kind", "signal_chain_delete" }, { "deleted", name }, { "remaining", all.size() } } );
++}
++
++inline bool dispatch( PCB_EDIT_FRAME* fr, const std::string& op, const json& req, int id )
++{
++    if( op == "impedance_profiles" )
++        onMain( fr, id, [fr, req]() { return impedanceProfiles( fr, req ); } );
++    else if( op == "impedance_profile_set" )
++        onCoroutine( fr, id, [fr, req]() { return impedanceProfileSet( fr, req ); } );
++    else if( op == "impedance_profile_delete" )
++        onCoroutine( fr, id, [fr, req]() { return impedanceProfileDelete( fr, req ); } );
++    else if( op == "signal_chains" )
++        onMain( fr, id, [fr]() { return signalChains( fr ); } );
++    else if( op == "signal_chain_create" )
++        onCoroutine( fr, id, [fr, req]() { return signalChainCreate( fr, req ); } );
++    else if( op == "signal_chain_set" )
++        onCoroutine( fr, id, [fr, req]() { return signalChainSet( fr, req ); } );
++    else if( op == "signal_chain_delete" )
++        onCoroutine( fr, id, [fr, req]() { return signalChainDelete( fr, req ); } );
++    else
++        return false;
++
++    return true;
++}
++
++} // namespace pcb3
++} // namespace is1_agent
++
++#endif // __EMSCRIPTEN__

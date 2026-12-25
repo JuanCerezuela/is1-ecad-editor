@@ -1,0 +1,31 @@
+iS1: new symbol and design block libraries go into the project's table by default
+
+In New Symbol Library (and Add Symbol Library, New Design Block Library) the
+choice "Add new library to project library table" is preselected: the
+project's table travels with the project in the PDM, the global one stays in
+the browser. Footprint libraries already defaulted to the project's table.
+
+--- a/common/widgets/design_block_pane.cpp
++++ b/common/widgets/design_block_pane.cpp
+@@ -150,7 +150,8 @@
+ wxString DESIGN_BLOCK_PANE::createNewDesignBlockLibrary( const wxString& aDialogTitle )
+ {
+     wxFileName               fn;
+-    static bool              isGlobal = true;
++    // iS1: the project's library table first: it travels with the project in the PDM.
++    static bool              isGlobal = false;
+     FILEDLG_HOOK_NEW_LIBRARY tableChooser( isGlobal );
+ 
+     if( !m_frame->LibraryFileBrowser( aDialogTitle, false, fn, FILEEXT::KiCadDesignBlockLibPathWildcard(),
+--- a/eeschema/symbol_editor/symbol_edit_frame.cpp
++++ b/eeschema/symbol_editor/symbol_edit_frame.cpp
+@@ -1195,7 +1195,8 @@
+ wxString SYMBOL_EDIT_FRAME::AddLibraryFile( bool aCreateNew )
+ {
+     wxFileName               fn = m_libMgr->GetUniqueLibraryName();
+-    bool                     useGlobalTable = true;
++    // iS1: the project's library table first: it travels with the project in the PDM.
++    bool                     useGlobalTable = false;
+     FILEDLG_HOOK_NEW_LIBRARY tableChooser( useGlobalTable );
+ 
+     if( !LibraryFileBrowser( aCreateNew ? _( "New Symbol Library" ) : _( "Add Symbol Library" ),

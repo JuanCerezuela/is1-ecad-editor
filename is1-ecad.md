@@ -137,6 +137,41 @@ masked per user), so nothing new on the server.
 - Tests: `web/src/ecadview/*.test.ts`, `e2e/ecad-viewer.e2e.ts`; `scripts/ecadview/bench.ts`
   (timings per file) and `fidelity.ts` (pixel diff against `kicad-cli` plots).
 
+### iS1 ECAD Compare (two versions of a KiCad project)
+
+`/projects/:id/ecaddiff?path=…&from=…&to=…[&kind=sch|pcb][&item=…]` (`web/src/ecadview/diff/`), also
+inside the design panel's Compare tab for KiCad designs (Altium and other files keep the thumbnail
+comparison), from *Compare with previous* on a row of the design's history, and from *Compare with
+rev …* on a release page. `from`/`to`: a version number, `latest`, or `rev:<revision>` (a
+release's revision is its version). Read access is enough; nothing is exported or downloaded.
+
+- Files: the design at the exact version; the other KiCad files of the folder (the sheets, the
+  board) as they were when that version was made (newest version before the next version of the
+  design, for a release before its release time), as the BOM comparison does. Fetched with
+  `designs/download?view=1&hash=` (the viewer's route): no new server route.
+- In the worker (`run.ts`): both versions parsed once, the hierarchy followed (every sheet instance,
+  references per instance), the drawing built with each instance tagged with the item that drew it
+  (`SceneBuilder.tagOwners`, `keys.ts`: symbols, footprints, labels, sheets and zones by uuid;
+  wires, tracks, vias and graphics by geometry), then compared (`compare.ts`): components / footprints
+  by sheet path + uuid, else reference (value, footprint, fields such as MPN, position, rotation,
+  mirror, side, DNP, pad nets); nets from connectivity (`nets.ts`: wires, junctions, labels, power
+  symbols, hierarchical pins; matches KiCad's netlist on a 135-net project), renamed nets matched by
+  members; tracks and vias per net and layer (a renamed net is one row, not every track again);
+  zones, board outline (with its size), graphics per layer, sheets, notes. Rows grouped, each with its
+  box; the statuses go into the drawing's net slot and the WebGL shader colours by status (added
+  green, removed red, changed amber, unchanged grey; the older place of a moved item as a faint
+  red ghost; what changed at least two pixels wide).
+- Overlay (the newer drawing plus what is gone) or side by side with one view (pan, zoom, pinch
+  synced); per sheet; on boards layer sets (front, back seen from below, copper, silkscreen,
+  outline, all) and each layer on its own. J/K next/previous change, F fit.
+- Demo projects: the files never leave the server for their visitors (`demo-pictures`), so they get
+  no comparison (the page says so; the Compare tab keeps the thumbnails); administrators compare.
+- Not compared: buses as nets (bus members), changes only inside `lib_symbols` (a symbol's
+  library drawing), KiCad 5 schematics; TrueType text and pictures are drawn from the version shown
+  (not coloured). Review comments can't be attached to a comparison row (pins are page/3D points).
+- Tests: `web/src/ecadview/diff/compare.test.ts` (fixtures in `fixtures.ts`), `e2e/ecad-diff.e2e.ts`
+  (`ECAD_DIFF_REAL=<KiCad folder> ECAD_DIFF_REAL_V2=<changed .kicad_pcb>` for timings on a real board).
+
 ## Libraries
 
 KiCad's official libraries are one global set for every company and every editor session; the
@@ -459,6 +494,7 @@ The groups (action: effect → the operation it runs, described in the tables be
 | `ecad_view` | select, highlight, zoom_to, switch_editor, open_drc, open_erc, open_calculator: all view |
 | `ecad_schematic` (schematic editor) | set_field, set_footprint, add_symbol, annotate, edit_items, new_sheet, add_sheet_pins, relink_symbols: all change |
 | `ecad_board` (board editor, except place/update_pcb) | move_footprint, flip_footprint, change_footprint, add_footprint, fill_zones, edit_items, place, update_pcb, board_setup_change, set_layer_count, set_stackup, import_ses, autoroute: change; export_dsn: read |
+| `ecad_high_speed` (board editor) | impedance_profiles, signal_chains: read; impedance_profile_set, impedance_profile_delete, signal_chain_create, signal_chain_set, signal_chain_delete: change (no undo, the user confirms) |
 | `ecad_checks` | erc, drc, board_stats, net_lengths: all read |
 | `ecad_outputs` | export, export_file, export_plot, export_positions, export_fabrication, export_step, netlist, bom: all read |
 | `ecad_simulate` | run: read |
@@ -710,6 +746,188 @@ bar of the PDM page and of a step's window always shows the PDM's address (`/pro
   `kicad_tools`). PCBJam's own
   project page lists them; the PDM should not offer them.
 
+## Generated drawings (fabrication and assembly)
+
+Export › Manufacturing › **Fabrication and assembly drawings…** (and the Drawings folder of the
+manufacturing package) makes iS1 PDM's counterpart of a draftsman tool's drawings. They are not
+plots of layers: the PDM page computes them in the browser from the checked-in `.kicad_pcb`
+(`web/src/ecaddrawings/`, PDM code that reads the KiCad file format; no editor code, see Licence
+boundary) and writes PDF (pdf-lib, Helvetica), SVG and DXF itself. The editor's engine isn't
+asked, so the drawings need no engine build and come out the same whatever build is served.
+
+- **Fabrication drawing**: the board outline (Edge.Cuts joined into contours: the largest is the
+  outline, the others cutouts; two lines and two half circles are a routed slot) with its overall
+  width and height and the outline tolerance; the datum (the board's lower-left corner, or the
+  drill/place file origin) with "0,0"; mounting holes (KiCad's MountingHole footprints, H1/MH1)
+  and non-plated holes, routed slots and cutouts tagged (H1, S1, C1), with ordinate dimensions
+  from the datum when there are at most 24 different positions per axis, and listed with their
+  positions, sizes and tolerances in a table; every hole with its drill symbol (one per tool);
+  front and right edge views with the thickness. Tables: drill table (symbol, finished diameter,
+  slot length, plated or not, tolerance, count, via/pad/slot/mounting; blind and buried vias by
+  their span), layer stack-up from Board Setup › Physical Stackup (layer, type, material or
+  colour, thickness with dielectric sub-layers summed, Dk, Df, copper weight, total), the
+  controlled impedance table when the project file has impedance profiles (KiCad 10's
+  `tuning_profiles`, Board Setup › Impedance Profiles: profile, type, target, layer, references,
+  width, gap), and the fabrication notes.
+- **Assembly drawings**, one per side with parts: the outline and each part's F.Fab/B.Fab drawing
+  (else its courtyard, else the box of its pads) with the reference designator fitted inside, a
+  dot on pin 1 of polarised parts (three or more pads, diodes, LEDs, polarised capacitors, ICs),
+  parts not to place dashed with "DNP", and the parts table of that side (item, quantity,
+  references compacted as R1–R3, value, footprint; parts excluded from the BOM and board-only
+  items left out). The bottom side is drawn as seen from below (mirrored) and says so.
+- **Sheets**: the project's drawing sheet when its `.kicad_pro` names one inside the project
+  (`pcbnew.page_layout_descr_file`; lines, rectangles and texts with `${…}` and KiCad 5's `%`
+  codes; logos and bitmaps left out), else our frame with zone markers and a title block. The
+  paper is A3 unless the board's page is bigger (or the setting says). Tables that don't fit go
+  on below the view and on further sheets ("continued"); the title block counts the sheets. The
+  **revision** is the release's when the board's checked-in version (or the project file's) is
+  released, else the title block's.
+- **Settings** (the dialog's Settings, kept by the server: `GET/PUT …/ecad/drawing-settings`):
+  paper, datum, IPC class, tolerances (outline, plated and non-plated holes, slots, thickness),
+  what to write when the board's stack-up doesn't say (finish, solder mask and silkscreen
+  colours, base material), edge views, and the notes template: one note per line with fields
+  filled in from the board (`{ipcClass}`, `{material}`, `{layers}`, `{thickness}`,
+  `{thicknessTol}`, `{outerCopper}`, `{innerCopper}`, `{finish}`, `{maskColor}`, `{silkColor}`,
+  `{outlineTol}`, `{platedTol}`, `{nonPlatedTol}`, `{slotTol}`, `{impedanceNote}` (only with
+  impedance profiles), `{edgeNote}` (castellated pads, plated edge, edge connector)); a line
+  whose fields are all empty is left out. A project's managers save them for the project, an
+  administrator as the company default.
+- The dialog previews every sheet (the SVG as a picture) with the warnings (no closed outline,
+  open Edge.Cuts pieces, no stack-up, parts without a fabrication outline) before **Export
+  drawings**; the manufacturing package's dialog links to it.
+
+## Impedance profiles (high-speed design)
+
+Board Setup › **Impedance Profiles** (right after Physical Stackup; KiCad 10's Tuning Profiles
+page, `patches/kicad/0014`). A profile has a type (single-ended or differential), a target
+impedance and one row per signal layer: the reference layers above and below (`<None>` for an
+open side), the track width, a pair's gap, a **Coplanar Gap** (to copper on the same layer, for
+coplanar lines; empty: none) and the delay per length; the solver adds the line's impedance (Z0,
+or Zdiff for a pair), effective Dk and loss (dB/m, or dB/in in inch units) at the frequency in
+**Loss at** (GHz, default 1).
+
+- **Calculate All** sizes every row for the target (in a new profile, with no rows, it first adds
+  one per copper layer, referenced to the layers next to it; delete the rows of plane layers): the width (a pair keeps its gap, or starts
+  from the height over the nearest plane), then the delay. The refresh button of a width, gap or
+  delay cell calculates that cell alone (a gap for a given width). Changing a row's layers or
+  sizes shows that row's impedance at once.
+- The cross-section comes from the stack-up as edited on the Physical Stackup page (not yet
+  saved): every dielectric layer between the track and its references with its own thickness,
+  Dk and loss tangent; copper layers in between that are no reference count as resin; on an
+  outer layer the solder mask covers the track conformally; the copper thickness of the layer.
+- **Field solver**: `common/transline_calculations/field_solver_2d.{h,cpp}`, plain C++ in the
+  engine (it runs in the user's browser, in the editor's WebAssembly; nothing on the server).
+  Bilinear finite elements on a graded mesh over half the cross-section (the symmetry plane
+  carries the even or odd mode of a pair), solved twice (with the dielectrics and in air) for
+  C and C0: Z0 = 1/(c·√(C·C0)), εeff = C/C0; three mesh levels and Richardson extrapolation.
+  Dielectric loss from the energy-weighted loss tangent, conductor loss by Wheeler's incremental
+  inductance (smooth copper, σ = 5.8e7 S/m). Width and gap synthesis: a secant search on a fast
+  mesh, then corrected with the accurate one. About 0.3 s per single-ended row and 1 s per pair
+  natively; a few times that in the browser.
+- **Net classes**: Board Setup › Net Classes, column Tuning Profile. The router takes the width
+  and gap of the profile on each layer, and DRC builds a rule per layer (track width, pair gap).
+  A track of the class whose width differs is a DRC error, "Tuning profile track geometries"
+  (Violation Severity: KiCad has it ignored by default; we made it an error).
+- **Copper roughness** (`patches/kicad/0018`): the conductor loss of smooth copper times a
+  roughness factor K(f) ≥ 1. The model per profile (**Roughness:** next to Calculate All): Smooth
+  copper (K = 1), **Hammerstad-Jensen** (K = 1 + (RF − 1)·(2/π)·atan(1.4·(Rq/δ)²), RF = 2; saturates at
+  2) or **Huray (cannonball)** (Simonovich's cannonball stack of Huray's snowballs from the foil's
+  Rz: r = Rz/(2√3)/(2(1+√2)), 14 spheres on a (6r)² tile, K = 1 + (7π/3)/(1 + δ/r + δ²/(2r²)); no
+  saturation, the better model above a few GHz). The foil per row (**Copper Foil** column, after
+  Delay): Smooth, Standard ED (Rq 2.6 µm, Rz 5.7 µm), RTF (reverse treated, 1.2/3.2 µm), VLP
+  (0.68/2.5 µm), HVLP (0.4/1.5 µm); rows that Calculate All adds get Standard ED. The **Conductor
+  Loss** column shows the rough conductor loss with its factor ("4.21 dB/m (×1.70)"); Loss is the
+  total. Roughness changes the loss only, not the impedance or the width. Code:
+  `common/transline_calculations/copper_roughness.{h,cpp}`; the profile's rows are solved by
+  `pcbnew/is1_impedance.{h,cpp}` (shared by the page and the agent's tools).
+- Saved in the project file (`.kicad_pro`, `tuning_profiles`), with `is1_coplanar_gap` and
+  `is1_copper_foil` per row and `is1_loss_frequency` and `is1_roughness_model` per profile (KiCad 10
+  reads the file and ignores them).
+
+Why in the engine and not in the browser layer: the dialog, the DRC rules and the router that
+use the widths are KiCad's C++, so the solver replaces KiCad's closed-form call where it is made,
+without a bridge to JavaScript, and runs in the same WebAssembly on the client. The same source
+builds natively for the reference test.
+
+**Accuracy** (`scripts/is1-ecad/engine-tests/field_solver_2d_test.cpp`, run by
+`node --test --import tsx scripts/is1-ecad/engine-tests/field-solver.test.ts`, which builds the
+solver from the patch with the system's C++ compiler; 69 cases):
+
+| Geometry | Reference | Cases | Largest deviation | Tolerance |
+|---|---|---:|---:|---:|
+| Stripline, thin strip | exact (Cohn, conformal mapping) | 4 | 0.09 % | 0.5 % |
+| Stripline, thick strip | Wheeler 1978 | 6 | 0.33 % | 1 % |
+| Asymmetric stripline | parallel halves (approx.) | 3 | 1.32 % (h1/b = 0.35); 3.5 % at h1/b = 0.25, informational | 2 % |
+| Edge-coupled stripline (Zdiff, Zeven) | exact (Cohn) | 6 | 0.17 % | 0.5 % |
+| Microstrip (Z0, εeff), εr 2.2 / 4.3 / 10.2 | Hammerstad-Jensen | 18 | 0.21 % | 1 % |
+| Microstrip with copper thickness | Hammerstad-Jensen | 4 | 0.14 % | 1.5 % |
+| Edge-coupled microstrip (Zdiff, Zeven) | Kirschning-Jansen | 8 | 0.34 % | 1.5 % |
+| Coplanar without ground | Ghione | 3 | 0.42 % | 1.5 % |
+| Coplanar with ground | Ghione | 2 | 0.55 % | 2 % |
+| Embedded microstrip (homogeneous cover) | exact | 1 | 0.00 % | 0.5 % |
+| IPC-2141A formulas | IPC-2141A (itself ±5–10 %) | 6 | +4.8 %, −6.5 % | informational |
+| Conductor loss, microstrip / stripline | incremental inductance on H-J / Wheeler | 2 | 1.72 % | 3 % |
+| Dielectric loss | exact (homogeneous) | 1 | 0.00 % | 0.1 % |
+| Synthesis: 50 Ω width, 90 Ω pair, 100 Ω masked gap | H-J, Cohn, target | 4 | 0.10 % | 0.5 % |
+| Solder mask lowers Z0 (none, 15 µm, 40 µm) | physics | 1 | 51.53 / 50.19 / 48.97 Ω | monotonic |
+
+**Roughness** (`scripts/is1-ecad/engine-tests/copper_roughness_test.cpp`, run by
+`node --test --import tsx scripts/is1-ecad/engine-tests/copper-roughness.test.ts`; 25 cases, all
+within 0.03 % of the published values):
+
+| Case | Reference | Expected | Ours |
+|---|---|---:|---:|
+| Skin depth of copper at 1 / 10 GHz | textbook | 2.09 / 0.661 µm | 2.090 / 0.661 µm |
+| Hammerstad-Jensen at δ = Rq; limits | Hammerstad, Jensen, IEEE MTT-S 1980 | 1.6051; 1 and 2 | 1.6051; 1.0000 and 2.0000 |
+| Hammerstad-Jensen, Rq 1 µm at 1 GHz | same | 1.1976 | 1.1975 |
+| Modified H-J, TWS foil Rq 2.6 µm, RF 1.85 (limit; 1 GHz) | Shlepnev, Nwachukwu: Roughness Characterization for Interconnect Analysis (Isola/Simberian, 2011) | 1.85; 1.616 | 1.850; 1.616 |
+| Cannonball radius, RT foil drum Rz 3.175 µm / matte 4.443 µm | Simonovich, Cannonball-Huray model (application note AP8203) | 0.1898 / 0.2657 µm | 0.1898 / 0.2656 µm |
+| Cannonball K, drum side at 1, 5, 10, 20, 40 GHz | same, eq. 5 (10 GHz: 1 + 7.330/10.544) | 1.101 … 1.695 … 2.722 | equal (0.000 %) |
+| Huray high-frequency limit 1 + 7π/3 | Bracken, A Causal Huray Model for Surface Roughness (DesignCon 2012) | 8.3304 | 8.3303 |
+| Presets at 10 GHz (Huray): Standard ED, RTF, VLP, HVLP | ordered, > 1 | — | 2.52, 1.70, 1.48, 1.21 |
+
+## Signal chains (xSignals)
+
+A signal chain is one signal from its driver to its receiver through series parts: the nets
+between them, driver first (`patches/kicad/0015`). Board Setup › Design Rules › **Signal Chains**
+lists them: Name, Nets (driver first; type them separated by commas), Series Parts, Limit (Length
+or Delay), Min, Max, Match Group, Tolerance, and Routed (the chain's length and delay on the board
+now).
+
+- **Create Signal Chain** (Route menu of the board editor; the command palette has it too): select
+  a track, via or pad of the signal, run it, and Board Setup opens on Signal Chains with the new
+  chain, the cursor on its Max. The wizard follows the net through 2-pin parts (a footprint whose
+  pads with nets are on exactly two nets: resistors, capacitors, ferrite beads, jumpers) in both
+  directions, never into supply or ground nets (nets with zones, power-like names such as GND,
+  VCC, +3V3, VTT, or more than 8 pads), and stops with an error at a branch (a net with more than
+  two series parts). The end whose net has an output pin (pin types from the schematic) comes
+  first. A net of a differential pair gives both chains, in a Match Group named after the pair.
+  **Add from Net...** on the page does the same for a net picked from a list. Cancel keeps nothing.
+- **DRC**: a chain with Min or Max gets the rule "signal chain NAME" (a length constraint, or
+  delay with Limit Delay), a Match Group with a Tolerance the rule "signal chain group NAME" (a
+  skew constraint over its chains). KiCad's matched-length check measures the nets of a chain as
+  one connection (track, via and pad-to-die lengths summed, named "signal chain NAME"), for these
+  rules and for custom rules on any of its nets (`(constraint length ...)`, `skew`, `via_count`).
+- **Connectors** (`patches/kicad/0016`): a chain that reaches a connector (a footprint with the
+  field **Mate**, a reference J, P, X, CN, CON, XS, XP or XJ and a number, or a footprint of a
+  library named "connector") goes on through the mating pin when the mate is known: the field
+  Mate names it, `J4` (on this board: a cable or a loop-back) or `daughter.kicad_pcb:J1` (a board
+  in the same project folder; `daughter:J1` too), or a board of the project names this connector
+  in its own Mate field (`main.kicad_pcb:J3`). Pin n mates with pin n; the field **Mate Pins**
+  `reverse` mates pin n with pin N+1−n (a cable that turns over). The other boards are read from
+  the project folder (cached while unchanged). Their nets are written `daughter.kicad_pcb:RX` in the
+  chain, the connector pair as a series part `J1↔daughter.kicad_pcb:J2`, and their routed length
+  counts in Routed and in DRC (length only: delay needs the other board's stack-up). Without a known
+  mate, or when the mating pin has no net, the chain stops there and Board Setup says where and why
+  (orange text over the list, "The chain stops at J3 pin 1 (net TX2B): its mating connector is not
+  known in the project: give it the field Mate (e.g. J4 on this board, or other_board.kicad_pcb:J1)").
+  Supply and ground nets and branches stop it on the other board as here; at most 32 boards.
+- **Length tuning**: Route › Tune Length of a Single Track / Differential Pair / Skew add the
+  routed length (delay) of the chain's other nets to the tuned net, so the target is the whole
+  chain's and the tuner's status shows the chain's length.
+- Saved in the project file: `board.design_settings.is1_signal_chains` (name, nets, parts,
+  time_domain, min, max in mm or ps, group, group_tolerance). KiCad 10 keeps and ignores it.
+
 ## The agent's engine operations
 
 The tools that need KiCad's engine (its checkers, connectivity, exchange, plotters) are our
@@ -758,6 +976,15 @@ remove_netclasses, board_thickness} (no undo, as Board Setup; the page asks the 
 `PLACE_FILE_EXPORTER`, the IPC-2581 and ODB++ plugins; `step_board` writes the board and the
 STEP job for the page's OpenCASCADE worker).
 
+High-speed design (`patches/pcbjam/0012-is1-agent-high-speed.patch`: `wasm/bindings/is1_agent_pcb3.h`,
+engine version 6): `impedance_profiles` {name, results}, `impedance_profile_set` {name, new_name,
+type, target, loss_frequency_ghz, roughness_model, rows, calculate, net_classes},
+`impedance_profile_delete` {name}, `signal_chains`, `signal_chain_create` {net},
+`signal_chain_set` {name, new_name, limit, min, max, group, tolerance}, `signal_chain_delete`
+{name}. They solve rows with the same code as the Impedance Profiles page
+(`pcbnew/is1_impedance.{h,cpp}`, `patches/kicad/0017`) and make chains with the same walk as Create
+Signal Chain; changes have no undo step (as Board Setup) and are saved with the project.
+
 Schematic (`is1SchAgentCall`): `erc` (as `DIALOG_ERC`: annotation check, `ERC_TESTER::RunTests`,
 markers, report = `ERC_REPORT::WriteJsonReport`, as `kicad-cli sch erc`), `sheets`,
 `sheet_items` {sheet, types, ids, sexpr, cursor, limit} (any sheet, with nets), `symbols`
@@ -787,6 +1014,12 @@ its list). E = needs the engine patch (wasm step); W = web code only:
 | `ecad_zones`, `ecad_board_setup` | read | E | zones; rules, net classes, layers, stackup |
 | `ecad_flip_footprint`, `ecad_change_footprint`, `ecad_add_footprint`, `ecad_fill_zones` | change | E | one undo step each |
 | `ecad_board_setup_change` | change | E | no undo (as Board Setup); the user confirms |
+| `ecad_impedance_profiles` | read | E | the impedance profiles with the field solver's result per row (impedance, effective Dk, total/conductor/dielectric loss, roughness factor) and their net classes (patch 0012, engine version 6) |
+| `ecad_impedance_profile_set` | change | E | create or change a profile: type, target, loss frequency, roughness model, rows (layer, references, width, gap, coplanar gap, copper foil), `calculate` (Calculate All), `net_classes`, `new_name` (net classes follow); no undo, the user confirms |
+| `ecad_impedance_profile_delete` | change | E | net classes lose it; no undo, the user confirms |
+| `ecad_signal_chains` | read | E | the chains: nets (other boards' as `file.kicad_pcb:NET`), series parts, limits, routed length (with other boards': `other_boards_length_mm`) and delay |
+| `ecad_signal_chain_create` | change | E | the chain(s) of a net as Route › Create Signal Chain (a chain sharing a net is replaced; `notes` where it stopped at a connector); no undo, the user confirms |
+| `ecad_signal_chain_set`, `ecad_signal_chain_delete` | change | E | limit length/delay, min, max, group, tolerance (null clears), rename; delete; no undo, the user confirms |
 | `ecad_annotate`, `ecad_add_symbol` | change | E | one undo step each |
 | `ecad_relink_symbols` | change | E | `refs`, `lib_id`: the placed symbols switch to that library symbol (fields, values and positions stay); skipped units and references not found are listed; one undo step |
 | `ecad_netlist`, `ecad_bom`, `ecad_export_plot`, `ecad_export_positions`, `ecad_export_fabrication` | read | E | files as attachments (16 MB at most) |

@@ -16,8 +16,8 @@ the served build is `source.tar.gz`, next to the editor (`/is1-ecad/source.tar.g
 Modified by Solution.ONE GmbH for iS1 PDM, 2026-12-16 (first version, PCBJam v0.4.5, commit ad61129).
 The changes are made by `rebrand.py` at build time; the exact result is `is1-ecad.patch` in the
 source archive. KiCad's C++ sources are changed only for the Help menu and the About dialog (11),
-the 3D mouse (12), the program's name (15), Preferences and ERC (19) and the importers of other
-tools' projects (22); wxWidgets only for the light chrome (10), the links of 11, typed values,
+the 3D mouse (12), the program's name (15), Preferences and ERC (19), the importers of other
+tools' projects (22), the impedance profiles (56, 60), signal chains (57, 58) and the agent's high-speed tools (59); wxWidgets only for the light chrome (10), the links of 11, typed values,
 dialog keys and buttons (13), controls, focus and menus (19) and the context menu (20).
 
 1. **Name.** "PCBJam" is replaced by "iS1 ECAD Editor" where a person reads it in the web editor
@@ -446,3 +446,61 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     Info, the Version tab, "by ..." after the version, the KiCad credits note), the legal page and
     the notices name the company Solution.ONE GmbH (until 0.4.5-is1.31: "iSolution"); the domain
     isolution.one is unchanged (`patches/kicad/0001-is1-help-menu-about.patch`, legal.html).
+56. **Impedance profiles from the layer stack, with a field solver** (2026-12-20). KiCad 10's
+    Board Setup › Tuning Profiles calculated track widths with closed-form microstrip and stripline
+    formulas over one averaged Dk, without solder mask or coplanar ground. The page is now
+    "Impedance Profiles", right after Physical Stackup, and calculates with a 2D quasi-static
+    field solver of our own (`common/transline_calculations/field_solver_2d.{h,cpp}`, new, GPL v3
+    or later, Solution.ONE GmbH): finite elements on the line's cross-section built from the
+    stack-up being edited in the dialog (every dielectric layer with its own thickness, Dk and
+    loss tangent, the conformal solder mask of an outer layer, the copper thickness); microstrip,
+    embedded microstrip, symmetric and asymmetric stripline, coplanar lines with or without a
+    ground plane (new column Coplanar Gap) and the edge-coupled pair of each. A row shows the
+    impedance (Z0 or Zdiff), effective Dk, delay and loss (conductor plus dielectric, at the
+    frequency in "Loss at"); "Calculate All" sizes every layer's width (and a pair's gap) for the
+    target impedance. Each row's results are recalculated when its sizes or layers change. The
+    profile's coplanar gaps and loss frequency are saved in the project file (`is1_coplanar_gap`,
+    `is1_loss_frequency`; KiCad ignores them). The DRC check "Tuning profile track geometries"
+    (a track's width, a pair's gap, on its layer, against the profile of its net class) is an
+    error by default instead of ignored. The solver's reference table (exact Cohn, Wheeler,
+    Hammerstad-Jensen, Kirschning-Jansen, Ghione, IPC-2141A, losses) is
+    `engine-tests/field_solver_2d_test.cpp`. `patches/kicad/0014-is1-impedance-field-solver.patch`.
+57. **Signal chains across parts** (2026-12-20). A signal chain is one signal from its driver to its
+    receiver through series parts (resistors, AC-coupling capacitors): its nets, driver first
+    (Altium calls them xSignals). New Board Setup page Design Rules › Signal Chains: name, nets,
+    the series parts, a limit as Length or Delay (Min, Max), a Match Group with its Tolerance and
+    the chain's routed length and delay. Route › Create Signal Chain (and "Add from Net..." on the
+    page) follows the selected net through 2-pin parts in both directions (not into supply or
+    ground nets: zones, power names, more than 8 pads), puts the end with an output pin first, and
+    makes both chains of a differential pair in one group. DRC's length, skew and via-count checks
+    measure the nets of a chain together, as one connection named after the chain, for these
+    limits (implicit rules "signal chain NAME" and "signal chain group NAME") and for custom
+    rules alike; the length tuners (single track, differential pair, skew) add the rest of the
+    chain to the tuned net, so they tune the whole chain to its target. Saved in the project file
+    (`board.design_settings.is1_signal_chains`; KiCad ignores it). `pcbnew/signal_chains.{h,cpp}`,
+    `pcbnew/dialogs/panel_setup_signal_chains.{h,cpp}` (new, GPL v3 or later, Solution.ONE GmbH),
+    `patches/kicad/0015-is1-signal-chains.patch`.
+58. **Signal chains through connectors** (2026-12-21; 0.4.5-is1.33). A chain that reaches a connector
+    goes on through the mating pin when the mate is known in the project: the footprint field
+    Mate names it (`J4` on the same board, `daughter.kicad_pcb:J1` on another board of the project
+    folder), or another board's connector names this one; the field Mate Pins `reverse` mates pin n
+    with pin N+1−n. Other boards are read from the project folder; their nets appear as
+    `daughter.kicad_pcb:RX`, the connector pair as `J1↔daughter.kicad_pcb:J2`, and their routed
+    length counts in the chain's length and in DRC. Without a known mate (or with an unconnected
+    mating pin) the chain stops there and Board Setup › Signal Chains says where and why. Supply
+    nets and branches still stop a chain. `patches/kicad/0016-is1-signal-chains-through-connectors.patch`.
+59. **The agent's high-speed tools** (2026-12-21). The editor's design agent lists, reads, creates,
+    calculates (Calculate All), assigns to net classes, renames and deletes impedance profiles, and
+    lists, creates from a net, limits and deletes signal chains (group `ecad_high_speed`; each change
+    confirmed by the user, as Board Setup has no undo). The row solver moved out of the dialog into
+    `pcbnew/is1_impedance.{h,cpp}` so the page and the agent compute the same
+    (`patches/kicad/0017-is1-impedance-rows-shared.patch`); the engine operations are
+    `wasm/bindings/is1_agent_pcb3.h` (`patches/pcbjam/0012-is1-agent-high-speed.patch`, operations
+    version 6); the tools `agent-high-speed-tools.ts` (new).
+60. **Copper roughness in the conductor loss** (2026-12-21). Impedance profiles get a roughness model
+    (Smooth, Hammerstad-Jensen, Huray cannonball) and each row a copper foil (Smooth, Standard ED,
+    RTF, VLP, HVLP, with typical Rq/Rz); the conductor loss is multiplied by the model's factor at
+    the loss frequency and shown with it (new column Conductor Loss). Saved as `is1_roughness_model`
+    and `is1_copper_foil` (KiCad ignores them). Checked against published values
+    (`engine-tests/copper_roughness_test.cpp`). `common/transline_calculations/copper_roughness.{h,cpp}`
+    (new, GPL v3 or later, Solution.ONE GmbH), `patches/kicad/0018-is1-copper-roughness.patch`.

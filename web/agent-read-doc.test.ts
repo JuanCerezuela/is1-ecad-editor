@@ -2,7 +2,7 @@
 //   node --test --import tsx scripts/is1-ecad/web/agent-read-doc.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readDocChooser, type ReadDocDeps } from "./agent-read-doc.ts";
+import { BoardFile, idsOfRefs, netMembers, netPads, partOf, partsOf, pinsOf, readDocChooser, type DocItems, type DocSlot, type Node, type ReadDocDeps } from "./agent-read-doc.ts";
 
 type Doc = { items: string[]; from?: string };
 const SHEET = "/home/pcbjam/projects/3-abc/APP-1.kicad_sch";
@@ -91,4 +91,120 @@ test("Import non-KiCad project does not wait for a shared document (its editor h
   assert.equal(waitsForDocument("ecad_import_project"), false);
   assert.equal(waitsForDocument("ecad_import_altium"), false);
   for (const tool of ["ecad_find_components", "ecad_drc", "ecad_move_footprint", "ecad_export", "ecad_net_report"]) assert.equal(waitsForDocument(tool), true, tool);
+});
+
+/** KiCad's text as PCBJam keeps it: every list with a uuid an item of its own, the rest in its parent's body. */
+function docOf(src: string): { items: DocItems; read: string[] } {
+  const all = new Map<string, { type: string; parent: string | null; body: DocSlot[] }>(), read: string[] = [];
+  const tokens = src.match(/"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+/g)!;
+  let i = 0;
+  type Node = (string | Node)[];
+  const list = (): Node => { const out: Node = []; for (i++; tokens[i] !== ")"; ) { if (tokens[i] === "(") out.push(list()); else out.push(tokens[i++]!); } i++; return out; };
+  const slots = (nodes: Node, parent: string | null): DocSlot[] => nodes.map((n): DocSlot => {
+    if (typeof n === "string") return { atom: n };
+    const own = n.find((x): x is Node => Array.isArray(x) && x[0] === "uuid");
+    if (!own) return { k: n[0] as string, v: slots(n.slice(1), parent) };
+    const id = (own[1] as string).slice(1, -1);
+    all.set(id, { type: n[0] as string, parent, body: [] });
+    all.get(id)!.body = slots(n.slice(1), id);
+    return { item: id };
+  });
+  slots(list(), null);
+  return {
+    read,
+    items: {
+      each: (type) => [...all].filter(([, x]) => x.type === type).map(([id]) => id),
+      ids: (types) => [...all].filter(([, x]) => types.includes(x.type)).map(([id]) => id).sort(),
+      type: (id) => all.get(id)?.type,
+      parent: (id) => all.get(id)?.parent ?? null,
+      body: (id) => (read.push(id), all.get(id)?.body ?? []),
+    },
+  };
+}
+const BOARD = `(kicad_pcb (net 0 "") (net 1 "GND") (net 2 "/USB_D+") (net 3 "Unused")
+  (footprint "R:0603" (layer "B.Cu") (uuid "f1") (at 10 20 90)
+    (property "Reference" "R10" (at 0 0) (uuid "f1r")) (property "Value" "10k \\"1%\\"" (at 0 0) (uuid "f1v")) (property ki_fp_filters "R_*")
+    (fp_line (start 0 0) (end 1 1) (uuid "f1l"))
+    (pad "1" smd rect (at 0 0) (net 1 "GND") (pinfunction "A") (uuid "p1")) (pad "2" smd rect (at 1 0) (net 2) (uuid "p2")) (pad "" np_thru_hole circle (at 2 0) (uuid "p3")))
+  (footprint "R:0603" (layer "F.Cu") (uuid "f2") (at 1 2) (property "Reference" "R2" (uuid "f2r")) (pad "1" smd rect (at 0 0) (net "GND") (uuid "p4")))
+  (footprint "Logo" (layer "F.Cu") (uuid "f3") (at 0 0) (property "Reference" "" (uuid "f3r")))
+  (segment (start 0 0) (end 1 1) (layer "F.Cu") (net 1) (uuid "s1")))`;
+const TABLE = new Map([["0", ""], ["1", "GND"], ["2", "/USB_D+"], ["3", "Unused"]]);
+
+test("a board read field by field: parts, one part's pads with their nets, old and new nets", () => {
+  const { items } = docOf(BOARD);
+  assert.deepEqual([...partsOf(items)].map((p) => p.ref), ["R10", "R2"], "a logo without a reference is no component");
+  const p = partOf(items, "f1")!;
+  assert.deepEqual([p.value, p.footprint, p.lib, p.layer, p.x, p.y, p.rotation, p.fields.ki_fp_filters], ['10k \\"1%\\"', "R:0603", "R:0603", "B.Cu", 10, 20, 90, "R_*"]);
+  assert.equal(partOf(items, "s1"), null);
+  assert.equal(partOf(items, "nobody"), null);
+  assert.deepEqual(pinsOf(items, "f1", TABLE), [{ number: "1", name: "A", net: "GND" }, { number: "2", net: "/USB_D+" }, { number: "" }]);
+});
+
+test("the nets: from the pads alone, no footprint is read; one net's members read only their footprints", () => {
+  const all = docOf(BOARD);
+  assert.deepEqual(Object.fromEntries(netPads(all.items, TABLE)), { GND: 2, "/USB_D+": 1, Unused: 0 });
+  assert.deepEqual([...new Set(all.read)].sort(), ["p1", "p2", "p3", "p4"]);
+  const one = docOf(BOARD);
+  assert.deepEqual(netMembers(one.items, TABLE, "GND"), ["R2.1", "R10.1 (A)"]);
+  assert.ok(!one.read.includes("f3") && !one.read.includes("f1l"));
+});
+
+test("references to ids: in the order asked, a symbol's units each, power symbols never", () => {
+  const { items, read } = docOf(BOARD);
+  assert.deepEqual(idsOfRefs(items, ["R2", "X1", "R10"]), { ids: ["f2", "f1"], missing: ["X1"] });
+  assert.ok(!read.some((id) => id.startsWith("p")), "no pads");
+  const sheet = docOf(`(kicad_sch (symbol (lib_id "A:B") (at 1 2 0) (unit 2) (uuid "b") (property "Reference" "U1") (property "Footprint" "Q:T") (pin "3" (uuid "b3")))
+    (symbol (lib_id "A:B") (at 1 2 0) (unit 1) (uuid "a") (property "Reference" "U1") (pin "1" (uuid "a1")) (pin "2")) (symbol (lib_id "power:GND") (uuid "g") (property "Reference" "#PWR1")))`).items;
+  assert.deepEqual(idsOfRefs(sheet, ["U1", "#PWR1"]), { ids: ["a", "b"], missing: ["#PWR1"] });
+  assert.deepEqual([partOf(sheet, "b")!.unit, partOf(sheet, "b")!.lib, partOf(sheet, "b")!.footprint, "layer" in partOf(sheet, "b")!], [2, "A:B", "Q:T", false]);
+  assert.deepEqual(pinsOf(sheet, "a", new Map()), [{ number: "1" }, { number: "2" }]);
+});
+
+function parseForm(src: string): Node[] {
+  const tokens = src.match(/"(?:[^"\\]|\\.)*"|[()]|[^\s()"]+/g)!;
+  let i = 0;
+  const list = (): Node[] => { const out: Node[] = []; for (i++; tokens[i] !== ")"; ) { if (tokens[i] === "(") out.push(list()); else out.push(tokens[i++]!); } i++; return out; };
+  return list();
+}
+function fileOf(text: string, piece = 1 << 20) {
+  const bytes = new TextEncoder().encode(text);
+  let most = 0;
+  return { most: () => most, file: { size: bytes.length, read: (at: number, n: number) => { most = Math.max(most, n); return bytes.slice(at, at + Math.min(n, piece)); } } };
+}
+// Ids as KiCad writes them, so that a pad can be looked for.
+const LONG = BOARD.replace(/\(uuid "(\w+)"\)/g, (_, id) => `(uuid "0000-000-${id}")`);
+const L = (id: string) => `0000-000-${id}`;
+
+test("a board file read in pieces: the same answers as from a document", () => {
+  // Pieces of a few bytes: whatever lies across the end of one is still found.
+  const { file } = fileOf(LONG), doc = docOf(LONG).items;
+  for (const piece of [1, 7, 1 << 20]) {
+    let whole = true;
+    // The index reads what it is given, however little; a form is read whole.
+    const b = new BoardFile({ size: file.size, read: (at, n) => file.read(at, whole && n === 1 << 20 ? piece : n) }, parseForm);
+    whole = false;
+    assert.deepEqual([...partsOf(b)], [...partsOf(doc)]);
+    assert.deepEqual(netPads(b, TABLE), netPads(doc, TABLE));
+    assert.deepEqual(netMembers(b, TABLE, "GND"), netMembers(doc, TABLE, "GND"));
+    assert.deepEqual(idsOfRefs(b, ["R2", "X", "R10"]), { ids: [L("f2"), L("f1")], missing: ["X"] });
+    assert.deepEqual(pinsOf(b, L("f1"), TABLE), pinsOf(doc, L("f1"), TABLE));
+    assert.deepEqual(b.layout.map((s) => ("k" in s ? s.k : "?")), ["net", "net", "net", "net"]);
+    assert.deepEqual(b.top([]).map((x) => x.type), ["footprint", "footprint", "footprint", "segment"]);
+    assert.equal(b.size, 4);
+    // A pad of a form that isn't open, by its id alone; and one that isn't there.
+    assert.equal(b.body(L("s1")).length, 5);
+    assert.deepEqual([b.type(L("p2")), b.parent(L("p2")), b.node(L("p2"))![1]], ["pad", L("f1"), '"2"']);
+    assert.deepEqual([b.type("0000-000-none"), b.node("0000-000-none"), b.parent(L("f1"))], [undefined, null, null]);
+  }
+});
+
+test("a board file: brackets, quotes and a uuid inside a text change nothing; a uuid twice, a cut file", () => {
+  const text = `(kicad_pcb (version 1) (layers (0 "F.Cu" signal) (31 "B.Cu" signal)) (net 1 "A) (uuid \\"x\\"") (gr_text "(uuid \\"no\\") ) ü" (uuid "0000-000-t"))
+    (gr_line (uuid 0000-000-t) (layer "F.Cu")) (gr_text "none (uuid)") (gr_line (layer "x") (uuid 0000-000-l)))`;
+  const b = new BoardFile(fileOf(text).file, parseForm);
+  assert.deepEqual(b.top([]), [{ id: "0000-000-l", type: "gr_line" }, { id: "0000-000-t", type: "gr_text" }]);
+  assert.equal(b.node("0000-000-t")![1], '"(uuid \\"no\\") ) ü"');
+  assert.equal(b.layout.length, 2);
+  assert.throws(() => new BoardFile(fileOf(text.slice(0, -40)).file, parseForm), /isn't complete/);
 });

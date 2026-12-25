@@ -24,11 +24,14 @@ import { currentRoute } from "./error-reporting";
 import { withBase } from "./base-path";
 import { fetchFileBytes, uploadFileBytes } from "@/lib/api";
 import { projectSource } from "@/lib/project-source";
-import { hostSaved, hostSaveFailed } from "./host-bridge";
+import { designChangedAt, hostCheck, hostSaved, hostSaveFailed, hostSaveStarted } from "./host-bridge";
 import { memfsProjectDir } from "@/wasm/constants";
 import { indexedItemNames } from "@/wasm/libs/is1-lazy-libs";
 import { highSpeedTools } from "./agent-high-speed-tools";
 import { fitCheckReport } from "./check-report-fit";
+import { quietNow, type SettleDump } from "./is1-engine-settled";
+import { docFingerprints, routesRefused, withProjectFiles } from "./agent-doc-state";
+import { abilitiesOf, BackgroundRuns, CHECK_HOLDS_MS, NO_ABILITIES, type Abilities, type Run, schematicProblem, withoutSchematic, type SchematicProblem } from "./agent-drc";
 
 type Args = Record<string, unknown>;
 type Json = Record<string, unknown>;
@@ -39,6 +42,8 @@ interface EngineModule {
   is1SchAgentCall?(json: string): string;
   is1SchAgentStatus?(id: number): string;
   kicadSimNetlist?(): string;
+  /** Another string when a setting of the project that a check reads is another one, saved or not. */
+  is1PcbSettingsState?(): string;
 }
 interface MemFs { readFile(path: string): Uint8Array; readFile(path: string, opts: { encoding: "utf8" }): string; unlink?(path: string): void }
 
@@ -58,13 +63,16 @@ function need(app: App, what: string): void {
   if (editor() !== app) throw new Error(`${what} runs in the ${app === "pcbnew" ? "board" : "schematic"} editor: switch first (ecad_switch_editor)`);
 }
 
-/** A short fingerprint of the shared document's state: equal strings, same content. */
+const fingerprint = docFingerprints<Y.Doc>({ snapshot: Y.snapshot, encodeSnapshot: Y.encodeSnapshot });
+/** A short fingerprint of the open board or sheet alone: another one after everything added, deleted or undone. */
+export const docRevision = (): string | null => fingerprint(win().__pcbjamCollabDoc);
+/** The same with the project's settings and design rules as they are in the files, and in memory where the engine tells: what a check depends on. */
 export function docState(): string | null {
-  const d = win().__pcbjamCollabDoc;
-  if (!d) return null;
-  let h = 0x811c9dc5;
-  for (const b of Y.encodeStateVector(d)) { h ^= b; h = Math.imul(h, 0x01000193) >>> 0; }
-  return h.toString(16).padStart(8, "0");
+  const doc = docRevision();
+  const { project, file } = currentRoute();
+  const base = `${project ? memfsProjectDir(project) : ""}/${(file ?? "").replace(/\.kicad_(sch|pcb|pro)$/, "")}`;
+  const text = (ext: string) => { try { return win().FS!.readFile(`${base}.${ext}`, { encoding: "utf8" }); } catch { return null; } };
+  return withProjectFiles(doc, [text("kicad_pro"), text("kicad_dru"), win().Module?.is1PcbSettingsState?.() ?? null]);
 }
 
 /** The envelope every report-like result carries, for the PDM to store. */
@@ -509,7 +517,9 @@ async function uploadProjectFiles(list: unknown): Promise<{ path: string; saved:
     if (!abs.startsWith(root)) { out.push({ path: abs, saved: false, message: "outside the project folder" }); continue; }
     const rel = abs.slice(root.length);
     try {
-      const outcome = await uploadFileBytes(slug, rel, fs.readFile(abs), undefined, { editorSave: true });
+      const bytes = fs.readFile(abs);
+      hostSaveStarted(rel);
+      const outcome = await uploadFileBytes(slug, rel, bytes, undefined, { editorSave: true });
       out.push({ path: rel, saved: outcome.kind === "committed", ...(outcome.kind !== "committed" ? { message: (outcome as { message?: string }).message ?? outcome.kind } : {}) });
       // The PDM page hears of it as of KiCad's own saves (a refused one keeps the project unsaved).
       if (outcome.kind === "committed") hostSaved(rel);
@@ -568,28 +578,102 @@ function boxSymbol(box: Json): string {
 
 type Impl = (a: Args) => Promise<unknown> | unknown;
 /** The last DRC of this session, with the document state it saw (net reports reuse it while the board is unchanged). */
-export const lastDrc: { value: { state: string | null; at: string; parity: boolean; r: Json } | null } = { value: null };
-/** KiCad's DRC now, kept as the last one. */
+export const lastDrc: { value: { state: string | null; /** when it began */ from: string; at: string; parity: boolean; r: Json } | null } = { value: null };
 /** The DRC running now, if any: a second request for the same board waits for it instead of starting another. */
 export const pendingDrc: { value: { key: string; started: string; done: Promise<Json> } | null } = { value: null };
-export function runDrc(parity = true, allTrackErrors?: boolean): Promise<Json> {
+/** The agent's changes so far. Some (Board Setup) leave the document as it was. */
+let changes = 0;
+/** The agent changed the design, or may have: the last results are of another one. */
+export function designChanged(): void { changes++; lastDrc.value = null; lastErc.value = null; }
+let abilities: { of: EngineModule; is: Abilities } | null = null;
+/** What the open editor's check can do. Asked once; not while the engine isn't there or is busy. */
+export async function checkAbilities(): Promise<Abilities> {
+  const mod = win().Module;
+  if (!mod?.is1PcbAgentCall || currentRoute().app !== "pcbnew") return NO_ABILITIES;
+  if (abilities?.of !== mod) {
+    const answer = await engine("pcbnew", "capabilities", {}, 5_000).catch((e: Error) => (/unknown op/i.test(e.message) ? null : undefined));
+    if (answer === undefined) return NO_ABILITIES;
+    abilities = { of: mod, is: abilitiesOf(answer) };
+  }
+  return abilities.is;
+}
+/** As far as it is known now. */
+export const inBackground = (): boolean => !!abilities && abilities.of === win().Module && abilities.is.background;
+export const drcRuns = new BackgroundRuns({
+  call: (request) => JSON.parse(win().Module!.is1PcbAgentCall!(JSON.stringify(request))) as Json,
+  status: (operation) => JSON.parse(win().Module!.is1PcbAgentStatus!(operation)) as Json,
+  changedAt: designChangedAt,
+  tell: hostCheck,
+  dialog: () => quietNow((globalThis as { __wxScheduler?: { dump(): SettleDump } }).__wxScheduler?.dump()).dialog,
+});
+/** The run the panel began: a newer one of its own takes its place. */
+let panels: Run | null = null;
+/**
+ * KiCad's DRC in the background, from its start. One of this board is joined. One of an older board that the panel began
+ * is ended when the panel asks again; any other (the Verify dialog's, the check before a check-in) is waited for.
+ */
+export async function startDrc(parity: boolean, allTrackErrors?: boolean, panel = false): Promise<Run> {
+  for (let old = drcRuns.current; old; old = drcRuns.current) {
+    if (old.parity === parity && designChangedAt() <= old.started) return old;
+    if (panel && old === panels) drcRuns.cancel(old.id);
+    await old.end;
+  }
+  // What came just before is seen now, not a second later as a change of the running check's.
+  designChangedAt();
+  const before = changes;
+  const run = drcRuns.start(given({ parity, all_track_errors: allTrackErrors }) as { parity: boolean });
+  if (panel) panels = run;
+  void run.end.then((e) => {
+    if (e.status === "done" && !e.outdated && before === changes) lastDrc.value = { state: docState(), from: new Date(e.from).toISOString(), at: new Date(e.at).toISOString(), parity, r: e.r };
+  });
+  return run;
+}
+/** The user cancelled it. */
+export class DrcCancelled extends Error {}
+/** Why the board can't be compared with its schematic (agent-drc.ts); null: it can, or that isn't known. */
+export function noSchematic(): SchematicProblem | null {
+  const { project, file } = currentRoute();
+  const fs = win().FS;
+  if (!fs || !project || !file) return null;
+  const base = `${memfsProjectDir(project)}/${file.replace(/\.kicad_(sch|pcb|pro)$/, "")}`;
+  for (const ext of ["kicad_sch", "sch"]) try { return schematicProblem(fs.readFile(`${base}.${ext}`, { encoding: "utf8" })); } catch { /* not this one */ }
+  return schematicProblem(null);
+}
+/** KiCad's DRC now, kept as the last one. Without a schematic to compare with, the result says so. */
+export async function runDrc(parity = true, allTrackErrors?: boolean): Promise<Json> {
+  const problem = parity ? noSchematic() : null;
+  return withoutSchematic(await runDrcNow(parity && !problem, allTrackErrors), problem);
+}
+async function runDrcNow(parity: boolean, allTrackErrors?: boolean): Promise<Json> {
+  if (!(await checkAbilities()).background) return runDrcHere(parity, allTrackErrors);
+  const e = await (await startDrc(parity, allTrackErrors)).end;
+  if (e.status === "cancelled") throw new DrcCancelled("The design rules check was cancelled: there is no result");
+  if (e.status === "failed") throw new Error(e.error);
+  return { ...e.r, ...(e.outdated ? { outdated: true } : {}), checked_from: new Date(e.from).toISOString() };
+}
+/** On the page's own thread, which stands still meanwhile. */
+function runDrcHere(parity: boolean, allTrackErrors?: boolean): Promise<Json> {
   const state = docState();
   const key = `${state}|${parity}|${!!allTrackErrors}`;
   const p = pendingDrc.value;
-  if (p && p.key === key) return p.done;
+  // One that has said nothing for so long is lost: not waited for, a new one is started.
+  if (p && p.key === key && Date.now() - Date.parse(p.started) < CHECK_HOLDS_MS) return p.done;
+  const before = changes;
+  const from = new Date().toISOString();
   const done = engine("pcbnew", "drc", given({ parity, all_track_errors: allTrackErrors }), 1_800_000).then((r) => {
-    lastDrc.value = { state, at: new Date().toISOString(), parity, r };
+    if (before === changes) lastDrc.value = { state, from, at: new Date().toISOString(), parity, r };
     return r;
   }).finally(() => { if (pendingDrc.value?.done === done) pendingDrc.value = null; });
-  pendingDrc.value = { key, started: new Date().toISOString(), done };
+  pendingDrc.value = { key, started: from, done };
   return done;
 }
 
 /** The last ERC of this session, as lastDrc. */
 export const lastErc: { value: { state: string | null; at: string; r: Json } | null } = { value: null };
 export async function runErc(): Promise<Json> {
+  const state = docState();
   const r = await engine("eeschema", "erc", {}, 600_000);
-  lastErc.value = { state: docState(), at: new Date().toISOString(), r };
+  lastErc.value = { state, at: new Date().toISOString(), r };
   return r;
 }
 
@@ -610,8 +694,13 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ parity: S.bool("Compare with the schematic (default true)"), all_track_errors: S.bool("Report every track error, not one per track (default false)") }),
     run: async (a) => {
       need("pcbnew", "DRC");
-      const r = await runDrc(bool(a.parity) ?? true, bool(a.all_track_errors));
-      return check("drc", r, { counts: r.counts, parity_checked: r.parity_checked, ...(r.parity_problem ? { parity_problem: r.parity_problem } : {}) }, "fixing the first violations and running again", a.full === true);
+      const r = await runDrc(bool(a.parity) ?? true, bool(a.all_track_errors)).catch((e: unknown) => {
+        // For the page (Verify, before a check-in), which asks then; the model gets the sentence.
+        if (a.full === true && e instanceof DrcCancelled) return null;
+        throw e;
+      });
+      if (!r) return { cancelled: true };
+      return check("drc", r, { counts: r.counts, parity_checked: r.parity_checked, ...(r.parity_problem ? { parity_problem: r.parity_problem } : {}), ...(r.parity_code ? { parity_code: r.parity_code } : {}), ...(r.outdated ? { outdated: true, checked_from: r.checked_from } : {}) }, "fixing the first violations and running again", a.full === true);
     },
   },
   {
@@ -961,7 +1050,7 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     run: async () => {
       need("pcbnew", "Specctra export");
       const r = await engine("pcbnew", "export_dsn", {});
-      return { dsn: r.dsn, board_revision: docState(), unrouted: r.unrouted, tracks: r.tracks };
+      return { dsn: r.dsn, board_revision: docRevision(), unrouted: r.unrouted, tracks: r.tracks };
     },
   },
   {
@@ -970,10 +1059,10 @@ export const ENGINE_TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ ses: S.str("The session text"), board_revision: S.str("From export_dsn"), force: S.bool("Apply although the board changed (default false)") }, ["ses"]),
     run: async (a) => {
       need("pcbnew", "Specctra import");
-      const rev = str(a.board_revision), now = docState();
-      if (rev && now && rev !== now && !bool(a.force)) throw new Error("The board changed since export_dsn (board_revision differs): export and route again, or give force: true when the user accepts losing those changes to tracks");
+      const refused = routesRefused(str(a.board_revision), docRevision(), !!bool(a.force));
+      if (refused) throw new Error(refused);
       const r = await engine("pcbnew", "import_ses", { ses: str(a.ses) ?? "" }, 300_000);
-      delete r.status; return { ...r, board_revision: docState() };
+      delete r.status; return { ...r, board_revision: docRevision() };
     },
   },
   {

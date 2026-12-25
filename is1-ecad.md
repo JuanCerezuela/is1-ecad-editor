@@ -229,6 +229,22 @@ every PDM container of a host and set `ECAD_LIBRARY_DIR`; nothing is copied per 
 editor build pins the tag (`ECAD_LIB_TAG`, written into `VITE_LIBS_MANIFEST_URL` /
 `VITE_MODELS_MANIFEST_URL` and `BUILD-INFO.txt`).
 
+### Which libraries are KiCad's own
+
+The public parts library (`/library`, `server/src/publicLibrary.ts`) shows KiCad's official release and nothing else, and knows it by its
+content: `server/data/kicad-official.json` has a hash of every library and every folder of 3D models per KiCad version
+(`server/src/kicadOfficial.ts`). A library with one part changed or added isn't shown, wherever it lies; a version that isn't in the
+list shows nothing. So with **every new tag**, after the steps libs and libs-report:
+
+```bash
+node --import tsx scripts/is1-ecad/kicad-official.ts <tag> ~/.cache/is1-ecad-release/libs ~/.cache/is1-ecad-build/cache/kicad-libs/<tag>
+```
+
+It compares every published symbol and footprint with KiCad's own file and every 3D model byte for byte, and writes only when all of them
+match. KiCad's files are the ones the libs step unpacked and checked against `scripts/is1-ecad/kicad-libs/<tag>.json` (git blob ids of KiCad's
+repositories). Commit the file. `server/test/kicadOfficial.test.ts` fails when the tag the editor build uses isn't in the list, and, with
+`IS1_KICAD_LIBS=<published libraries>`, when the published libraries and the list don't match.
+
 **Moving the tag** (10.0.5 → 10.0.9 on 2026-12-17: 77 symbol, 41 footprint and 9 3D-model
 commits; same file formats, symbols 20251024, footprints 20260206). A project never depends on
 the published libraries to open: a schematic carries a copy of every symbol it places
@@ -361,7 +377,7 @@ rc14 on a heavily loaded machine: 0.04-0.1 s to the first paint (before: 2-4 s, 
 - **Pre-warm**: when the first editor is ready and the browser idle (4 s, then `requestIdleCallback`),
   the other editor loads hidden, once per session; not with Save-Data, nor when
   `navigator.deviceMemory` is under 8 (Chrome's highest answer); `localStorage["is1-ecad-prewarm"]
-  = "0"` turns it off.
+  = "0"` turns it off. Not with a big board ("Big boards"), whichever editor is shown.
 - **Memory**: at most the two editors. Under 4 GB (`deviceMemory`) only one lives (a switch reloads,
   saving first, as before). With both alive, `performance.measureUserAgentSpecificMemory()` every
   minute: over the budget (60 % of the device's memory) the hidden editor is saved and unloaded; an
@@ -390,6 +406,79 @@ rc14 on a heavily loaded machine: 0.04-0.1 s to the first paint (before: 2-4 s, 
   kifaces and pcbnew opens a hidden schematic frame for Update PCB, but showing a second top-level
   frame needs wx-dom (one canvas/DOM root per page), KiCad (raise/hide a player from the host) and
   the web shell (one tool, route, title, save and dirty tracking per page) to change: not done.
+
+## Big boards
+
+The page, both editors and the shared document live in one tab's JavaScript heap (about 4 GB in Chrome). KiCad's Jetson
+demo board (84.8 MB, 376,771 items) ran out of it 8 to 10 s after "ready" (0.59.0, 0.60.0): the guide asked the editor for
+the USB nets, and the answer parsed every footprint and kept it. Without that question it stayed open.
+
+- **What the page asks by itself costs nothing, on any board.** The guide's net names come from the board's file in the
+  editor's memory, 1 MB at a time (`ecadNetNames.ts`). No call to the editor's tools without the user that reads the whole
+  design.
+- **The agent's questions** (nets, summary, find components, select) read the document field by field and keep nothing
+  (`agent-read-doc.ts`); the reports take one item after the other (`agent-tools.ts` `KEEP_ITEMS`). In a read-only view, which has no document, a
+  board file above 10 MB is read in pieces (`BoardFile`), not made into one.
+- **The other editor** isn't started by itself beside a board of more than 50,000 items (`ecadFrames.ts` `mayWarmBoth`).
+  Where the count isn't known (a read-only view; the schematic is shown and the board would start), the board file's size
+  decides: 10 MB. Neither known: not started. A switch loads it as usual.
+- **"Describe a board"** doesn't compare a board file above 10 MB with what it drew: the panel says so, with "Compare now".
+- Something left out for a board's size is said where the user would miss it, with a way to ask for it.
+
+Tests, only when asked for (GBs of memory): `e2e/ecad-heap.e2e.ts` (`HEAP_BOARD`: the heap's peak while the board opens, in
+the minute after "ready", and with an automatic draft) and `e2e/ecad-big-agent.e2e.ts` (`BIG_AGENT_BOARD`: the agent's first
+questions). Not measured yet.
+
+## Automatic drafts
+
+The page saves what an editor holds into the user's draft by itself (the working copy on the server, NEVER a
+version): 30 s after a change, at the next pause. `web/src/pages/ecadAutosave.ts` decides (pure, unit tested),
+`ecadPause.ts` reads what the editor is doing, `EcadEditor.tsx` asks once a second and saves with the same
+`save` message as before. `localStorage["is1-ecad-autosave"]`: "0" turns it off in that browser, a number is
+the seconds after a change (the e2e tests).
+
+- **Why never during a tool** (KiCad 10.0.9's sources): Save (`common.Control.save`) neither cancels nor commits
+  a running tool. `TOOL_MANAGER::processEvent` offers the event to the tools first; the move tools, the router
+  and the wire tool hand it on (`SetPassEvent`), and `BOARD_EDITOR_CONTROL::Save` / `SCH_EDITOR_CONTROL::Save`
+  write the file as it is in memory, without asking whether a tool runs. The move tool moves the board's own
+  items while the user drags (`edit_tool_move_fct.cpp`: `commit->Modify`, then `item->Move`), so the file gets
+  the half-way position; `SavePcbFile` clears the modified mark, and Esc (`BOARD_COMMIT::Revert`) puts the item
+  back without setting it again: a wrong draft, and nothing left to save. That is also so for a Ctrl+S pressed
+  during a move. The router keeps its track in a world of its own: a Save then writes the board without it.
+- **A tool running**: `Module.kicadPluginSelectItems("[0]")` answers `TOOL_ACTIVE` while KiCad's tool stack
+  holds anything, else `INVALID` (an entry that is no text): refused before anything is selected, so the question
+  changes nothing (`collab_presence_core.h` `pluginSelect`; `kicadPluginSelectVersion` must be 1: look at it again
+  when PCBJam is updated). An editor that can't be asked is never saved by itself.
+- **The router up without a track** (the Route step puts it up): the tool stack can't tell it from a track under
+  way. Taken as a pause only after an Esc that reached it, until the next press or key. Someone who routes on
+  and on without Esc gets no automatic draft until then. An export of the router's `RoutingInProgress()` would
+  close that gap (an editor build).
+- **Dialogs**: the frame's `pcbjam:editor-event` (`dialogShown` / `dialogClosed`, also those that don't block, as DRC
+  and Find), and the wx scheduler's `modal` / `nested` waits. The 3D viewer and the library editors are windows,
+  not dialogs. Also held: a button or finger down, an open menu, a text field typed in within 10 s, any key,
+  press or wheel within 3 s, the pointer moving (until the change is 2 minutes old), a call of the agent's, KiCad
+  at work.
+- **The page**: not in a read-only or demo session, with the session ended or offline, in a background tab
+  (KiCad gets no frames there), with one of its dialogs open, during Save to PDM (also from another window: it asks
+  this one to save, then this one waits for its end, 60 s at most), checks, exports, imports.
+- **Cost**: KiCad writes the file on the editor's main thread, which the page and a hidden editor share: a save waits
+  for the pause in both, one at a time. The next one comes at least 20 times the last one's duration later (10
+  minutes at most). A save asked for meanwhile (a switch, Save to PDM) waits for the one under way. The console
+  has both times: "draft written by KiCad (pcb) in … ms", "draft saved by itself (pcb) in … ms".
+- **The top bar**: "Draft saved 14:32" ("✓ 14:32" on narrow and touch screens) for every draft the server
+  confirmed; "Draft not saved" with the reason and the next try (10 s, doubling, 5 minutes at most), without a
+  toast; the banner over the editor comes at the third failure, or at once when the server has a newer version.
+  A refused file without new edits is handed to the editor's upload again (`kicadCollab.onSave`): KiCad's
+  schematic editor takes it as saved and would write nothing ("Save again" had no effect there).
+- **After a crash or a closed tab** the editor opens the draft, as before; new is the notice "You are working on your
+  draft from …" with "No, open the version in the PDM" (throws the draft away, asked first; it waits while the crashed page still counts as open, 45 s, because the
+  server keeps the draft that long). `draftAt` in the
+  status says when it was saved.
+- **Not covered**: what KiCad marks as changed while it converts a KiCad 5 file isn't saved by itself (it isn't
+  the user's edit, and the two can't be told apart), so the first save of such a project is the user's. PCBJam's save hook keeps
+  64 MB of files (`MAX_RETAINED_SAVE_BYTES`): a larger board isn't uploaded by any save, and only the editor's own
+  status says so.
+- Tests: `ecadAutosave.test.ts`, `ecadPause.test.ts`, `e2e/ecad-autosave.e2e.ts` (real editor; prints "[autosave-perf]").
 
 ## Demo visitors: the demo jail
 
@@ -491,7 +580,7 @@ a `source` (live editor, saved file, KiCad's DRC) and, for nets, `status` {verif
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `ecad_net_report` | `net` or `nets` (≤ 8, wildcards), `drc` auto/run/skip, `schematic`, `max_pads`, `max_vias` | pads (ref, pad number, SMD/THT/NPTH, layers, position, pin name/type), components with the nets of their other pins, tracks per layer (segments, length, widths), vias, layer changes (vias, THT pads), zones (layers, filled area, island removal, fill islands), KiCad's Net Inspector numbers, connectivity from KiCad's DRC (unconnected items, copper groups, unrouted positions; the last DRC is reused while the board is unchanged), the net's DRC items. From the schematic editor: the board file as saved, no connectivity |
+| `ecad_net_report` | `net` or `nets` (≤ 8, wildcards), `drc` auto/last/run/skip, `schematic`, `max_pads`, `max_vias` | pads (ref, pad number, SMD/THT/NPTH, layers, position, pin name/type), components with the nets of their other pins, tracks per layer (segments, length, widths), vias, layer changes (vias, THT pads), zones (layers, filled area, island removal, fill islands), KiCad's Net Inspector numbers, connectivity from KiCad's DRC (unconnected items, copper groups, unrouted positions; the last DRC is reused while the board is unchanged), the net's DRC items. From the schematic editor: the board file as saved, no connectivity |
 | `ecad_component_report` | `ref`; or `refs` patterns with `missing_fields` (e.g. MPN; common aliases such as Manufacturer_Part_Number count), `include_dnp` | footprint (library id, side, position, mount, DNP/BOM attributes, 3D models), pads with nets and pins, symbol (library id, sheet, units, pins), fields, BOM flags, schematic/board differences; or the parts lacking the fields, grouped by value and footprint |
 | `ecad_schematic_read` | `net`, `ref`, `symbols`, `sheets` | sheet hierarchy, a net's pins and labels, a symbol. Schematic editor: live (KiCad's connection graph). Board editor: the schematic files as last saved in the project (the editor's file system), so unsaved changes never block it and no switch is needed |
 | `ecad_drc_summary` | `net`, `max_per_type`, `fresh` | DRC grouped: counts, violations by type with nets and positions, unconnected items by net, parity |

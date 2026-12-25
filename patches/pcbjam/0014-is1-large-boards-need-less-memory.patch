@@ -1,0 +1,483 @@
+--- a/web/pcbjam-shared/src/kicad-doc.ts
++++ b/web/pcbjam-shared/src/kicad-doc.ts
+@@ -620,3 +620,86 @@
+   const v = field(slots, k);
+   return v ? args(v)[0] : undefined;
+ }
++
++/**
++ * The document without its items: root and the layout's own fields (setup, layers, title
++ * block, ...), exactly as `fileToDoc` reads them, minus the `{item}` slots. For whoever needs
++ * only the header of a board: `fileToDoc` of a very large one costs hundreds of megabytes and
++ * seconds of the page's thread, and did so after every save (iS1).
++ *
++ * The text is walked once; a top-level form that carries a uuid of its own is skipped without
++ * being parsed. A form whose uuid was used before sends the file through `fileToDoc`,
++ * whose rule for duplicates (the second stays a field) needs every item.
++ */
++export function fileToLayoutDoc(text: string): KicadDoc {
++  const full = (): KicadDoc => withoutItems(fileToDoc(text));
++  const open = /^\s*\(\s*([^\s()"]+)/.exec(text);
++  if (!open) return full();
++  const seen = new Set<string>();
++  const kept: string[] = [];
++  const n = text.length;
++  let i = open[0].length;
++  let depth = 1;
++  let start = i; // of the top-level form or atom being walked
++  let isItem = false;
++  let keptFrom = i; // the text since the last skipped item
++  while (i < n) {
++    const c = text.charCodeAt(i);
++    if (c === 34 /* " */) {
++      i++;
++      while (i < n && text.charCodeAt(i) !== 34) i += text.charCodeAt(i) === 92 /* \ */ ? 2 : 1;
++      i++;
++    } else if (c === 40 /* ( */) {
++      if (depth === 1) {
++        start = i;
++        isItem = false;
++      }
++      depth++;
++      i++;
++      if (depth >= 3 && text.startsWith("uuid", i)) {
++        const m = UUID_FORM.exec(text.slice(i, i + 96));
++        if (!m) continue;
++        const id = m[1]!;
++        // Only a top-level form's own uuid decides over the layout; one used twice deeper down
++        // stays inside the item that is skipped.
++        if (depth === 3) {
++          if (seen.has(id)) return full();
++          isItem = true;
++        }
++        seen.add(id);
++      }
++    } else if (c === 41 /* ) */) {
++      depth--;
++      i++;
++      if (depth === 1 && isItem) {
++        kept.push(text.slice(keptFrom, start));
++        keptFrom = i;
++      }
++      if (depth === 0) {
++        kept.push(text.slice(keptFrom, i));
++        if (text.slice(i).trim() !== "") return full(); // more than one form: its error
++        return withoutItems(fileToDoc(`(${open[1]} ${kept.join("")}`));
++      }
++    } else i++;
++  }
++  return full(); // unbalanced: its error
++}
++
++const UUID_FORM = /^uuid\s+"?([^\s()"]+)/;
++
++/** `doc` without its top-level items: what a layout baseline keeps. Items inside a field stay. */
++export function withoutItems(doc: KicadDoc): KicadDoc {
++  const layout = doc.layout.filter((s) => !("item" in s));
++  const items: Record<string, KicadItem> = {};
++  const keep = (slots: readonly Slot[]): void => {
++    for (const s of slots) {
++      if ("k" in s) keep(s.v);
++      else if ("item" in s && !(s.item in items) && doc.items[s.item]) {
++        items[s.item] = doc.items[s.item]!;
++        keep(items[s.item]!.body);
++      }
++    }
++  };
++  keep(layout);
++  return { root: doc.root, items, layout };
++}
+--- a/web/pcbjam-shared/src/kicad-y.ts
++++ b/web/pcbjam-shared/src/kicad-y.ts
+@@ -919,8 +919,9 @@
+ 
+ /** Board items still pointing at a net by its number (the pre-KiCad-10 form). */
+ function hasNumericNetRef(ydoc: Y.Doc): boolean {
+-  for (const item of Object.values(yToDoc(ydoc).items)) {
+-    for (const s of item.body) {
++  // Item by item: a copy of the whole document for this was the largest one of opening a board (iS1).
++  for (const ym of kicadItemsMap(ydoc).values()) {
++    for (const s of yToItemUnchecked(ym).body) {
+       if (!("k" in s) || s.k !== "net") continue;
+       const first = s.v[0];
+       if (first && "atom" in first && /^\d+$/.test(first.atom)) return true;
+--- /dev/null
++++ b/web/pcbjam-shared/test/layout-doc.test.ts
+@@ -0,0 +1,39 @@
++import { describe, expect, it } from "vitest";
++import { fileToDoc, fileToLayoutDoc, withoutItems } from "../src/kicad-doc.js";
++
++const U = (n: number) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
++const same = (text: string) => expect(fileToLayoutDoc(text)).toEqual(withoutItems(fileToDoc(text)));
++
++describe("fileToLayoutDoc: the header of a file, without building its items", () => {
++  it("reads what fileToDoc reads, minus the items", () => {
++    const text = `(kicad_pcb (version 20241229) (generator "pcbnew")
++      (title_block (title "a (b) \\" uuid) c"))
++      (setup (stackup (layer "F.Cu" (type "copper"))) (pcbplotparams (x 1)))
++      (net 0 "") (net 1 "GND")
++      (footprint "R" (layer "F.Cu") (uuid "${U(1)}") (pad "1" smd (uuid "${U(2)}")))
++      (segment (start 1 2) (uuid ${U(3)}))
++      (gr_text "no uuid (uuid x) here")
++      (embedded_fonts no))`;
++    same(text);
++    const d = fileToLayoutDoc(text);
++    expect(d.items).toEqual({});
++    expect(d.layout.map((s) => ("k" in s ? s.k : s))).toEqual(
++      ["version", "generator", "title_block", "setup", "net", "net", "gr_text", "embedded_fonts"]);
++  });
++  it("a uuid used twice keeps fileToDoc's rule: the second stays a field", () => {
++    same(`(kicad_pcb (version 1) (via (uuid "${U(1)}")) (via (at 1 1) (uuid "${U(1)}")))`);
++    same(`(kicad_pcb (footprint (uuid "${U(1)}") (pad (uuid "${U(2)}"))) (via (uuid "${U(2)}")))`);
++  });
++  it("items inside a field stay readable", () => {
++    same(`(kicad_sch (version 1) (uuid "${U(9)}") (lib_symbols (symbol "R" (pin (uuid "${U(1)}")))) (wire (uuid "${U(2)}")))`);
++  });
++  it("an old file's tstamp makes no item, as in fileToDoc", () => {
++    same(`(kicad_pcb (version 1) (via (tstamp ${U(1)})) (segment (tstamp ${U(2)}) (uuid ${U(3)})))`);
++  });
++  it("damaged text fails like fileToDoc", () => {
++    for (const t of ["", "(a", "(a))", "(a) (b)", "x", '(a "b)']) {
++      expect(() => fileToDoc(t)).toThrow();
++      expect(() => fileToLayoutDoc(t)).toThrow();
++    }
++  });
++});
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -1,11 +1,12 @@
+ import { withBase } from "@/lib/base-path";
++import { hostNotSaved } from "@/lib/host-bridge";
+ import * as React from "react";
+ import {
+   commentAuthorColors,
+   commentsLiftedMarker,
+   commentsRoomId,
+   FILELESS_TOOLS,
+-  fileToDoc,
++  fileToLayoutDoc,
+   liftLegacyComments,
+   listThreads,
+   projectPath,
+@@ -1728,6 +1729,7 @@
+                 // Durable per-path block (409 conflict / unknown commit
+                 // state): surface it as the persistent save-blocked banner.
+                 onBlocked: (block: SaveBlock) => setSaveBlocked(block),
++                onNotSaved: hostNotSaved,
+                 // A sheet created mid-session ("Add Sheet") saves to a new .kicad_sch path the
+                 // page-load file list can't contain — warm its collab room so it stays in sync.
+                 onSaved: (relPath: string) => {
+@@ -1752,7 +1754,7 @@
+                     try {
+                       // The handle owns the layout baseline — shared with the
+                       // live header sync (proposal 21 WP4), merged per field (WP1).
+-                      collabHandleRef.current.layout.syncFromSave(fileToDoc(text), relPath);
++                      collabHandleRef.current.layout.syncFromSave(fileToLayoutDoc(text), relPath);
+                     } catch (err) {
+                       append(`[save] layout sync failed: ${String(err)}`);
+                     }
+--- a/web/standalone/src/plugins/document-api.ts
++++ b/web/standalone/src/plugins/document-api.ts
+@@ -56,6 +56,8 @@
+         name: string;
+     };
+     fileName: string;
++    /** The most items a caller may work with (default 50000, a plugin's limit). The agent's tools read item by item and go beyond it (iS1). */
++    maxItems?: number;
+     /** The project listing as it is now: it refreshes under a running plugin. */
+     files(): readonly {
+         path: string;
+@@ -76,7 +78,7 @@
+     options.signal.addEventListener('abort', dispose, { once: true });
+     if (options.signal.aborted)
+         dispose();
+-    const live = () => { options.signal.throwIfAborted(); const items = kicadItemsMap(options.doc); if (items.size > 50000)
++    const live = () => { options.signal.throwIfAborted(); const items = kicadItemsMap(options.doc); if (items.size > (options.maxItems ?? 50000))
+         throw new Error('Document has too many items'); return items; };
+     const item = (id: string, copy: ReturnType<typeof copier>) => {
+         const entry = live().get(id);
+--- a/web/standalone/src/vite-env.d.ts
++++ b/web/standalone/src/vite-env.d.ts
+@@ -11,6 +11,8 @@
+   readonly VITE_API_BASE_URL?: string;
+   /** "none" for a build with no backend at all (the demo). See HAS_BACKEND in lib/config.ts. */
+   readonly VITE_BACKEND?: string;
++  /** "off": the backend takes no drift reports, so the check behind them is not made (iS1). */
++  readonly VITE_DRIFT_REPORTS?: string;
+   /** The hosted product a no-backend build links to ("Open PCBJam"), e.g. https://app.pcbjam.com. */
+   readonly VITE_PRODUCT_URL?: string;
+   /** The public docs root, default https://app.pcbjam.com/docs. */
+--- a/web/standalone/src/wasm/collab/drift-detect.ts
++++ b/web/standalone/src/wasm/collab/drift-detect.ts
+@@ -25,6 +25,7 @@
+   type DriftReportBody,
+   driftDocDelta,
+   fileToDoc,
++  fileToLayoutDoc,
+   isEmptyKicadDelta,
+   type KicadDoc,
+   layoutFormatVersion,
+@@ -73,6 +74,8 @@
+   targetPath: string;
+   /** Run a drift check every N Y.Doc updates (default 50). No periodic timer. */
+   everyN?: number;
++  /** Whether the backend takes drift reports (default: unless VITE_DRIFT_REPORTS is "off"). */
++  collects?: boolean;
+   log?: (m: string) => void;
+ }
+ 
+@@ -150,7 +153,7 @@
+     (opts.mod as { kicadCollabBusy?: () => boolean }).kicadCollabBusy?.() === true;
+ 
+   /** What the editor would save right now, or null when it cannot be read. Never while busy. */
+-  function serialize(): KicadDoc | null {
++  function serialize(read: (text: string) => KicadDoc = fileToDoc): KicadDoc | null {
+     save(scratchPath);
+     let text: unknown;
+     try {
+@@ -162,7 +165,7 @@
+         /* scratch cleanup is best-effort */
+       }
+     }
+-    return typeof text === "string" ? fileToDoc(text) : null;
++    return typeof text === "string" ? read(text) : null;
+   }
+ 
+   /** Old header over new items: make the header the editor's (see the module header). */
+@@ -233,11 +236,22 @@
+     }
+   }
+ 
++  // iS1 PDM takes no drift reports (its server answers 404): the check would save the whole document, build
++  // it twice and compare it, for nothing, every N edits and when the page closes (iS1). What
++  // stays useful is keeping the header's format current, and that needs a save only when a
++  // room's header is older than the editor's.
++  const collects = opts.collects ?? import.meta.env.VITE_DRIFT_REPORTS !== "off";
++  const headerIsOld = (): boolean => {
++    const room = layoutFormatVersion(opts.doc.getArray<Slot>(Y_KDOC_LAYOUT).toArray());
++    return room !== undefined && editorVersion !== undefined && room < editorVersion;
++  };
++
+   const onUpdate = (): void => {
+     if (stopped) return;
+     if (++changes >= everyN) {
+       changes = 0;
+-      void checkOnce();
++      if (collects) void checkOnce();
++      else if (upgradeTimer === undefined && headerIsOld()) upgradeTimer = setTimeout(() => upgradePass(UPGRADE_MAX_TRIES), 0);
+     }
+   };
+   opts.doc.on("update", onUpdate);
+@@ -250,7 +264,7 @@
+       /* best-effort at page close */
+     }
+   };
+-  window.addEventListener("beforeunload", onBeforeUnload);
++  if (collects) window.addEventListener("beforeunload", onBeforeUnload);
+ 
+   // The early upgrade pass. Cheap test first (the header text, no full save):
+   // only a doc whose header is older than the editor's format pays for a save.
+@@ -272,15 +286,15 @@
+       return;
+     }
+     try {
+-      const wasmDoc = serialize();
++      // The upgrade reads only the layout; a schematic's lib_symbols need no items either (iS1).
++      const wasmDoc = serialize(fileToLayoutDoc);
+       if (wasmDoc) upgradeFormat(wasmDoc);
+     } catch (e) {
+       log(`[drift] format upgrade failed: ${String(e)}`);
+     }
+   };
+-  const roomVersion = layoutFormatVersion(opts.doc.getArray<Slot>(Y_KDOC_LAYOUT).toArray());
+   const editorVersion = editorFormatVersion();
+-  if (roomVersion !== undefined && editorVersion !== undefined && roomVersion < editorVersion) {
++  if (headerIsOld()) {
+     upgradeTimer = setTimeout(() => upgradePass(UPGRADE_MAX_TRIES), 0);
+   }
+ 
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/drift-no-reports.test.ts
+@@ -0,0 +1,15 @@
++import { expect, it, vi } from "vitest"; import * as Y from "yjs";
++import { docToY, fileToDoc, fileToLayoutDoc, kicadItemsMap, layoutFormatVersion, withoutItems } from "@pcbjam/shared";
++import { startDriftDetection } from "./drift-detect";
++const U = (n: number) => "00000000-0000-0000-0000-" + String(n).padStart(12, "0");
++const text = (v: number) => `(kicad_pcb (version ${v}) (setup (x ${v})) (segment (start 1 2) (net "A") (uuid "${U(1)}")))`;
++it("mine is used", () => { expect(typeof fileToLayoutDoc).toBe("function"); expect(typeof withoutItems).toBe("function"); });
++for (const old of [true, false]) it("no reports: a save only for an old header, none for edits or closing; old=" + old, async () => {
++  vi.useFakeTimers(); const listeners: string[] = []; vi.stubGlobal("window", { addEventListener: (n: string) => listeners.push(n), removeEventListener() {} });
++  const doc = new Y.Doc(); docToY(fileToDoc(text(old ? 1 : 2)), doc); let saves = 0; const fs = new Map<string, string>();
++  const mod = { kicadSaveBoard: (p: string) => { saves++; fs.set(p, text(2)); }, kicadCollabHeaderText: () => "(kicad_pcb (version 2))" } as never;
++  const names = ["kicadSaveBoard"]; void names;
++  const d = startDriftDetection({ doc, mod: new Proxy(mod as object, { get: (t, k) => (t as never)[k] ?? (String(k).toLowerCase().includes("save") ? (t as never)["kicadSaveBoard"] : undefined) }) as never, win: { FS: { readFile: (p: string) => fs.get(p)!, unlink() {} } } as never, tool: "pcbnew", slug: "s", targetPath: "b.kicad_pcb", everyN: 5, collects: false });
++  await vi.runAllTimersAsync(); expect(saves).toBe(old ? 1 : 0); expect(layoutFormatVersion(doc.getArray("kdoc_layout").toArray() as never)).toBe(2);
++  for (let i = 0; i < 40; i++) kicadItemsMap(doc).get(U(1))!.set("z" + i, 1); await vi.runAllTimersAsync();
++  expect(saves).toBe(old ? 1 : 0); expect(listeners).toEqual([]); d.stop(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+--- a/web/standalone/src/wasm/collab/index.ts
++++ b/web/standalone/src/wasm/collab/index.ts
+@@ -1,5 +1,5 @@
+ import * as Y from "yjs";
+-import { Y_KDOC_META, type KicadDoc, type KicadItem } from "@pcbjam/shared";
++import { withoutItems, Y_KDOC_META, type KicadDoc, type KicadItem } from "@pcbjam/shared";
+ import { clog, cwarn } from "./debug";
+ import {
+   connectProvider,
+@@ -314,6 +314,7 @@
+   // frame that isn't live, so the doc root decides, not export presence.
+   const root =
+     opts?.seedDoc?.root ?? (session.doc.getMap(Y_KDOC_META).get("root") as string | undefined);
++  const opened = opts?.layoutBaseline ?? opts?.seedDoc;
+   const layout = startLayoutSync({
+     doc: session.doc,
+     win,
+@@ -325,7 +326,8 @@
+           : undefined,
+     heads: root === "kicad_sch" ? SCH_HEADER_HEADS : PCB_HEADER_HEADS,
+     root: root ?? "kicad_pcb",
+-    baseline: opts?.layoutBaseline ?? opts?.seedDoc,
++    // The layout only: the opened board's items stayed in memory for the whole session (iS1).
++    baseline: opened && withoutItems(opened),
+     readOnly: opts?.readOnly,
+     embedded: root === "kicad_pcb" || root === "kicad_sch",
+   });
+--- a/web/standalone/src/wasm/collab/kicad-binding.ts
++++ b/web/standalone/src/wasm/collab/kicad-binding.ts
+@@ -148,6 +148,9 @@
+   refreshLibIds?: Iterable<string>;
+ }
+ 
++/** An item of a view as a value of its own: it stays what it is when the doc changes. */
++const plainItem = (it: KicadItem): KicadItem => ({ type: it.type, parent: it.parent, body: it.body });
++
+ /** Root ancestor of `uuid` within `view` (cycle-guarded; dangling chains stop). */
+ function liftRoot(view: Record<string, KicadItem>, uuid: string): string {
+   let cur = uuid;
+@@ -278,7 +281,7 @@
+         const id = stack.pop()!;
+         const it = view[id];
+         if (!it) continue;
+-        nativeView[id] = it;
++        nativeView[id] = plainItem(it);
+         stack.push(...(children.get(id) ?? []));
+       }
+     }
+@@ -292,11 +295,22 @@
+    * Unchecked reads (opt 12): this runs on every local emit AND every remote
+    * batch; the zod walk of each body tree dominated at scale. The wire parse
+    * zod-validates at the trust boundary; seed/materialize keep checked reads.
++   *
++   * An item's body is read when someone looks at it, not for every item (iS1): moving one
++   * part of a 370,000-item board copied all bodies, hundreds of megabytes per edit. So a view
++   * is for the moment, before the doc changes again; what is kept is copied (`plainItem`).
+    */
+   const itemsView = (): Record<string, KicadItem> => {
+     const view: Record<string, KicadItem> = {};
+     items.forEach((ym, uuid) => {
+-      view[uuid] = yToItemUnchecked(ym);
++      let body: KicadItem["body"] | undefined;
++      view[uuid] = {
++        type: (ym.get("type") as string) ?? "",
++        parent: (ym.get("parent") as string | null) ?? null,
++        get body() {
++          return (body ??= yToItemUnchecked(ym).body);
++        },
++      };
+     });
+     return view;
+   };
+--- a/web/standalone/src/wasm/save-flow.test.ts
++++ b/web/standalone/src/wasm/save-flow.test.ts
+@@ -581,4 +581,24 @@
+     expect(saveBytes.mock.calls[0]?.[0]).toBe("root.kicad_pro");
+     expect(status.some((s) => /root\.kicad_sch.*collab room/.test(s))).toBe(true);
+   });
++
++  it("a save that cannot be sent is told, and a board of 100 MB is sent (iS1)", () => {
++    const told: string[] = [];
++    const saveBytes = vi.fn(() => new Promise<never>(() => {}));
++    let source = new Uint8Array(100 * 1024 * 1024);
++    const win: SaveHookWindow = { FS: { readFile: () => source } as unknown as SaveHookWindow["FS"], kicadCollab: {} };
++    registerSaveHook(win, { slug: SLUG, saveBytes, log: () => {}, onStatus: () => {}, onNotSaved: (path, why) => told.push(`${path}: ${why}`) });
++    win.kicadCollab!.onSave!(`${PROJ}/big.kicad_pcb`);
++    expect(saveBytes).toHaveBeenCalledTimes(1);
++    expect(told).toEqual([]);
++    source = new Uint8Array(200 * 1024 * 1024);
++    win.kicadCollab!.onSave!(`${PROJ}/other.kicad_pcb`);
++    expect(told).toEqual(["other.kicad_pcb: an earlier save is still under way. Wait a moment and save again."]);
++    source = new Uint8Array(300 * 1024 * 1024);
++    win.kicadCollab!.onSave!(`${PROJ}/huge.kicad_pcb`);
++    expect(told[1]).toBe("huge.kicad_pcb: the file is too large to save here (300 MB).");
++    (win.FS as { readFile: unknown }).readFile = () => { throw new Error("gone"); };
++    win.kicadCollab!.onSave!(`${PROJ}/gone.kicad_pcb`);
++    expect(told[2]).toBe("gone.kicad_pcb: the saved file could not be read. Save again.");
++  });
+ });
+--- a/web/standalone/src/wasm/save-flow.ts
++++ b/web/standalone/src/wasm/save-flow.ts
+@@ -30,7 +30,11 @@
+ ) => Promise<SaveOutcome>;
+ 
+ /** Active plus latest save snapshots retained by one registered hook. */
+-export const MAX_RETAINED_SAVE_BYTES = 64 * 1024 * 1024;
++// iS1: 64 MB before, so a larger board was marked as saved and never sent. The PDM takes files up
++// to 128 MB: one on its way and its successor.
++/** Why a save never started for the server (onNotSaved), for the page around the editor. */
++export type NotSavedCode = "TOO_LARGE" | "BUSY" | "UNREADABLE" | "NO_MEMORY";
++export const MAX_RETAINED_SAVE_BYTES = 256 * 1024 * 1024;
+ /** One active lane per distinct path; each lane retains at most two snapshots. */
+ export const MAX_SAVE_PATHS = 256;
+ 
+@@ -111,6 +115,11 @@
+     maxRetainedBytes?: number;
+     /** Test/host override for concurrently active distinct paths. */
+     maxPaths?: number;
++    /**
++     * A save KiCad made that will not reach `saveBytes` (queue full, file unreadable, no memory):
++     * KiCad shows the document as saved, so whoever shows the state must hear of it (iS1).
++     */
++    onNotSaved?: (relPath: string, message: string, code: NotSavedCode) => void;
+     /** Durable per-path safety block; only hook retirement clears it. */
+     onBlocked?: (block: SaveBlock) => void;
+     /**
+@@ -165,6 +174,8 @@
+     retainedBytes -= snapshot.bytes.byteLength;
+   };
+ 
++  const lanesActive = (): boolean => persistenceLanes.size > 0;
++
+   const reportCapacityFailure = (
+     relPath: string,
+     generation: number,
+@@ -179,6 +190,15 @@
+     if (generation === statusGeneration) {
+       opts.onStatus(`Save failed: ${relPath} - save queue is full`);
+     }
++    opts.onNotSaved?.(
++      relPath,
++      reason === "paths"
++        ? "too many files are being saved at once. Wait a moment and save again."
++        : lanesActive() && bytes <= maxRetainedBytes
++          ? "an earlier save is still under way. Wait a moment and save again."
++          : `the file is too large to save here (${Math.round(bytes / 1024 / 1024)} MB).`,
++      reason === "paths" || (lanesActive() && bytes <= maxRetainedBytes) ? "BUSY" : "TOO_LARGE",
++    );
+   };
+ 
+   const retireUncommittedLane = (
+@@ -349,6 +369,7 @@
+     } catch (err) {
+       opts.log(`[save] FAILED to read ${absPath} back from MEMFS: ${String(err)}`);
+       if (generation === statusGeneration) opts.onStatus(`Save failed: ${relPath}`);
++      opts.onNotSaved?.(relPath, "the saved file could not be read. Save again.", "UNREADABLE");
+       return;
+     }
+ 
+@@ -381,6 +402,7 @@
+       if (generation === statusGeneration) {
+         opts.onStatus(`Save failed: ${relPath} - not enough memory`);
+       }
++      opts.onNotSaved?.(relPath, "the browser has not enough memory for it. Close other tabs and save again.", "NO_MEMORY");
+       return;
+     }
+     retainedBytes += snapshot.bytes.byteLength;

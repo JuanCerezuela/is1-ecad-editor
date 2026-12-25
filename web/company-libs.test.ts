@@ -106,3 +106,25 @@ test("the company's 3D models: one footprint library carries their variable; a m
   assert.equal(await s.getItemBytes!("co-fp-Company_P", "doc", "x.pdf"), null);
   assert.equal(calls.filter((c) => c.url.includes("/models/")).length, 2);
 });
+
+test("a symbol whose parent is gone: the others load, and the PDM's reason is shown once", async () => {
+  const seen: string[] = [];
+  const g = globalThis as { window?: unknown };
+  const had = g.window;
+  g.window = { dispatchEvent: (e: CustomEvent) => seen.push((e.detail as { text: string }).text) };
+  try {
+    const why = "The symbol LO is incomplete: it derives from GONE.";
+    const { f } = fakeFetch({
+      [`GET ${B}`]: () => ({ json: list }),
+      [`GET ${B}/co-sym-Company_Reg/bodies`]: () => ({ json: { items: [{ kind: "symbol", name: "OK", body: "abc" }], broken: [{ name: "LO", message: why }] } }),
+      [`GET ${B}/co-sym-Company_Reg/items/symbol/LO`]: () => ({ status: 409, json: { code: "symbol-incomplete", message: why } }),
+    });
+    const s = withCompanyLibs(official, "/api/v1/ecad", f);
+    assert.deepEqual((await s.getAllItems!("co-sym-Company_Reg")).map((i) => i.name), ["OK"]);
+    assert.equal(await s.getItemBody("co-sym-Company_Reg", "symbol", "LO"), null);
+    assert.deepEqual(seen, [why]);
+  } finally {
+    if (had === undefined) delete g.window;
+    else g.window = had;
+  }
+});

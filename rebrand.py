@@ -107,6 +107,8 @@ if need(f'{SA}/src/main.tsx'):
     write(f'{SA}/src/lib/agent-reports.ts', ours('agent-reports.ts'), 'agent report computations (new)')
     write(f'{SA}/src/lib/agent-read-doc.ts', ours('agent-read-doc.ts'), 'which document the agent reads: the file in a read-only view (new)')
     write(f'{SA}/src/lib/agent-args.ts', ours('agent-args.ts'), "a tool call's arguments checked against its schema (new)")
+    write(f'{SA}/src/lib/agent-doc-state.ts', ours('agent-doc-state.ts'), 'a fingerprint of the open design, with its deletions (new)')
+    write(f'{SA}/src/lib/agent-drc.ts', ours('agent-drc.ts'), 'when the agent uses, waits for or is refused beside a DRC (new)')
     write(f'{SA}/src/lib/agent-safety.ts', ours('agent-safety.ts'), "no file contents to the model, the agent's words quoted in dialogs (new)")
     write(f'{SA}/src/lib/base-path.ts', ours('base-path.ts'), 'base path for hard navigations (new)')
     # The library editors' files (.kicad_sym, .kicad_mod, lib tables, .kicad_dru) go through the save hook too.

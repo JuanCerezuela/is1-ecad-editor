@@ -74,6 +74,10 @@ test("board from a file: footprints, absolute pad positions, pad types, tracks, 
   assert.equal(z.island_removal, "keep all islands");
   assert.deepEqual(z.fills, [{ layer: "B.Cu", islands: 2, area_mm2: 28 }]);
   assert.ok(b.nets.includes("Kelvin SC"));
+  // One item after the other (a big board is read so), the same board.
+  const root = R.parseSexpr(BOARD)[0] as R.SNode[], top = root.filter(R.isList);
+  const one = function* () { yield* top; };
+  assert.deepEqual(R.boardOf(one(), R.netTableOf(root), b.copperLayers), b);
 });
 
 test("net report: one call has pads with numbers and types, tracks per layer, vias, zones, return-path nets, connectivity and DRC", () => {

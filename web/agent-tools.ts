@@ -38,10 +38,11 @@ import { updatePcb } from "@/plugins/update-pcb";
 import { getLocalSelection } from "@/wasm/collab/local-selection";
 import { parseSheetsState } from "@/components/SheetPanel";
 import { markDeliberateNavigation } from "@/components/wasm-tool/quit-hook";
-import { ENGINE_TOOLS, engine as engineOp, docState, lastDrc, lastErc, pendingDrc, runDrc, runErc } from "./agent-engine-tools";
+import { ENGINE_TOOLS, engine as engineOp, checkAbilities, designChanged, docState, drcRuns, inBackground, lastDrc, lastErc, noSchematic, pendingDrc, runDrc, runErc, startDrc } from "./agent-engine-tools";
 import * as R from "./agent-reports";
-import { changeRefusal, readDocChooser, waitsForDocument } from "./agent-read-doc";
+import { BoardFile, changeRefusal, idsOfRefs, netMembers, netPads, partOf, partsOf, pinsOf, readDocChooser, waitsForDocument, type DocItems, type Node, type Part, type Pin } from "./agent-read-doc";
 import { checkArgs } from "./agent-args";
+import { comparison, changeDuringCheck, drcChoice, NOT_CHECKED, resultWithin, withoutSchematic } from "./agent-drc";
 import { memfsProjectDir } from "@/wasm/constants";
 import { createDocumentAPI } from "@/plugins/document-api";
 import { editSize } from "@/plugins/edits";
@@ -84,8 +85,15 @@ const engine = () => (window as unknown as { Module?: EngineModule }).Module;
  * always go to the shared document (doc()).
  */
 const chooseReadDoc = readDocChooser<Y.Doc>();
-function readDocInfo() {
+/** What the reads read: a document, or a big board's file (a read-only view). */
+type Design = Y.Doc | BoardFile;
+function readDocInfo(): { doc: Design; from: "shared" | "file" } {
   const shared = (window as unknown as { __pcbjamCollabDoc?: Y.Doc | null }).__pcbjamCollabDoc ?? null;
+  // A document of a big board's file would be a second whole board in memory.
+  if ((window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true && !(shared && kicadItemsMap(shared).size)) {
+    const path = shownFile(), big = path ? bigFile(path) : null;
+    if (big) return { doc: big, from: "file" };
+  }
   const got = chooseReadDoc({
     readOnly: (window as unknown as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly === true,
     shared,
@@ -112,7 +120,31 @@ function readDocInfo() {
   if (!got) return { doc: doc(), from: "shared" as const };
   return got;
 }
-const readDoc = (): Y.Doc => readDocInfo().doc;
+const readDoc = (): Design => readDocInfo().doc;
+/** A board file of this many bytes isn't read whole (as web/src/pages/ecadFrames.ts BIG_DESIGN_CHARS). */
+const BIG_FILE = 10_000_000;
+let bigFileKept: { key: string; file: BoardFile } | null = null;
+/** A board's file in the editor's memory, read item by item, when it is a big one. */
+function bigFile(path: string): BoardFile | null {
+  const fs = memfs();
+  if (!fs?.open || !fs.read || !fs.close || !/\.kicad_pcb$/i.test(path)) return null;
+  let size = 0, key = "";
+  try {
+    const s = fs.stat(path);
+    size = s.size ?? 0;
+    key = `${path}\u0000${size}\u0000${new Date(s.mtime).getTime()}`;
+  } catch { return null; }
+  if (size <= BIG_FILE) return null;
+  if (bigFileKept?.key !== key) {
+    bigFileKept = null;
+    const read = (at: number, length: number): Uint8Array => {
+      const out = new Uint8Array(Math.max(0, Math.min(length, size - at))), stream = fs.open!(path, "r");
+      try { return out.subarray(0, fs.read!(stream, out, 0, out.length, at)); } finally { fs.close!(stream); }
+    };
+    bigFileKept = { key, file: new BoardFile({ size, read }, (text) => parseSexpr(text)[0] as Node[]) };
+  }
+  return bigFileKept.file;
+}
 /** The shared document for a change; in a read-only view (its items come from the file) a sentence why not. */
 function editDoc(): Y.Doc {
   // A read-only session, whichever document its reads use (agent-read-doc.ts changeRefusal).
@@ -143,12 +175,26 @@ const children = (node: SNode[], head: string): SNode[][] => node.filter((c): c 
 const num = (atom: SNode | undefined): number => { const v = Number(atom); return Number.isFinite(v) ? v : 0; };
 const fmt = (v: number): string => String(Math.round(v * 1e6) / 1e6);
 
-/** An item of the shared document as KiCad's text (with its child items), parsed. */
+/**
+ * More items than this in a document: what a read of the whole of it parsed isn't kept, and each item is let go before
+ * the next (KiCad's Jetson demo board has 376,771: all of them parsed fill hundreds of MB beside the document itself,
+ * and the tab ran out of memory). PCBJam's plugin API gives up at the same number; the page starts no second
+ * editor by itself above it (web/src/pages/ecadFrames.ts BIG_DESIGN_ITEMS).
+ */
+const KEEP_ITEMS = 50_000;
+/** Asked once for each read, not for each item: Yjs counts them every time. */
+const keepsItems = (d: Design): boolean => !(d instanceof BoardFile) && kicadItemsMap(d).size <= KEEP_ITEMS;
+
+/** An item of the shared document as KiCad's text (with its child items), parsed; `keep`: for the next question too. */
 let cache: { doc: Y.Doc; nodes: Map<string, SNode[] | null> } | null = null;
-function itemNode(d: Y.Doc, id: string): SNode[] | null {
+function itemNode(d: Design, id: string, keep = true): SNode[] | null {
+  if (d instanceof BoardFile) return d.node(id);
   if (!cache || cache.doc !== d) {
     const fresh = { doc: d, nodes: new Map<string, SNode[] | null>() };
-    d.on("update", () => fresh.nodes.clear());
+    d.on("update", () => {
+      fresh.nodes.clear();
+      boardCache = null; // of the board as it was
+    });
     cache = fresh;
   }
   const known = cache.nodes.get(id);
@@ -174,79 +220,69 @@ function itemNode(d: Y.Doc, id: string): SNode[] | null {
     const forms = parseSexpr(renderItem({ items }, id));
     node = forms.length === 1 && isList(forms[0]) ? forms[0] : null;
   }
-  cache.nodes.set(id, node);
+  if (keep) cache.nodes.set(id, node);
   return node;
 }
+/** Every item of these types, one after the other: on a big board only one is in memory at a time. */
+function* nodesOfType(d: Design, types: string[]): Generator<SNode[]> {
+  const keep = keepsItems(d);
+  for (const id of idsOfType(d, types)) {
+    const node = itemNode(d, id, keep);
+    if (node) yield node;
+  }
+}
 
-function idsOfType(d: Y.Doc, types: string[]): string[] {
+/** The top-level items of these types (none given: all), sorted by id. */
+function topItems(d: Design, types: string[]): { id: string; type: string }[] {
+  if (d instanceof BoardFile) return d.top(types);
+  const top: { id: string; type: string }[] = [];
+  kicadItemsMap(d).forEach((item, id) => {
+    const type = String(item.get("type"));
+    if (!item.get("parent") && (!types.length || types.includes(type))) top.push({ id, type });
+  });
+  return top.sort((x, y) => (x.id < y.id ? -1 : 1));
+}
+
+function idsOfType(d: Design, types: string[]): string[] {
+  if (d instanceof BoardFile) return d.ids(types);
   const out: string[] = [];
   kicadItemsMap(d).forEach((item, id) => { if (types.includes(String(item.get("type")))) out.push(id); });
   return out.sort();
 }
 
+/** The document's own fields. */
+const layoutOf = (d: Design): Slot[] => (d instanceof BoardFile ? (d.layout as Slot[]) : d.getArray<Slot>(Y_KDOC_LAYOUT).toArray());
+
 /** The board's net table (older files number their nets: (net 3 "GND")). */
-function netTable(d: Y.Doc): Map<string, string> {
+function netTable(d: Design): Map<string, string> {
   const names = new Map<string, string>();
-  for (const slot of fields(d.getArray<Slot>(Y_KDOC_LAYOUT).toArray(), "net")) {
+  for (const slot of fields(layoutOf(d), "net")) {
     const a = args(slot);
     names.set(unquoteAtom(a[0] ?? ""), unquoteAtom(a[1] ?? a[0] ?? ""));
   }
   return names;
 }
-function netName(net: SNode[] | undefined, table: Map<string, string>): string {
-  if (!net) return "";
-  if (net.length >= 3) return unq(net[2]);
-  const one = unq(net[1]);
-  return table.get(one) ?? one;
-}
-
 // ------------------------------------------------------------------------- components
 
-interface Pin { number: string; name?: string; net?: string }
-interface Component {
-  id: string; ref: string; value: string; footprint: string; lib: string;
-  fields: Record<string, string>; x: number; y: number; rotation: number;
-  layer?: string; unit?: number; pins: Pin[];
-}
-
-function component(d: Y.Doc, id: string, table: Map<string, string> | null): Component | null {
-  const node = itemNode(d, id);
-  if (!node || (node[0] !== "symbol" && node[0] !== "footprint")) return null;
-  const props: Record<string, string> = {};
-  for (const p of children(node, "property")) props[unq(p[1])] = unq(p[2]);
-  const at = child(node, "at") ?? [];
-  const isFp = node[0] === "footprint";
-  const pins: Pin[] = isFp
-    ? children(node, "pad").map((pad) => {
-        const fn = unq(child(pad, "pinfunction")?.[1]);
-        const net = table ? netName(child(pad, "net"), table) : "";
-        return { number: unq(pad[1]), ...(fn ? { name: fn } : {}), ...(net ? { net } : {}) };
-      })
-    : children(node, "pin").map((pin) => ({ number: unq(pin[1]) }));
-  const unit = child(node, "unit");
+type Component = Part & { pins: Pin[] };
+/** The document's items for the reads that go field by field (agent-read-doc.ts). */
+function itemsOf(d: Design): DocItems {
+  if (d instanceof BoardFile) return d;
+  const stored = kicadItemsMap(d);
   return {
-    id,
-    ref: props.Reference ?? "",
-    value: props.Value ?? "",
-    footprint: isFp ? unq(node[1]) : props.Footprint ?? "",
-    lib: isFp ? unq(node[1]) : unq(child(node, "lib_id")?.[1]),
-    fields: props,
-    x: num(at[1]), y: num(at[2]), rotation: num(at[3]),
-    ...(isFp ? { layer: unq(child(node, "layer")?.[1]) } : {}),
-    ...(unit ? { unit: num(unit[1]) } : {}),
-    pins,
+    ids: (types) => idsOfType(d, types),
+    each: (type) => idsOfType(d, [type]),
+    type: (id) => stored.get(id)?.get("type") as string | undefined,
+    parent: (id) => (stored.get(id)?.get("parent") as string | null | undefined) ?? null,
+    body: (id) => { const y = stored.get(id); return y ? yToItemUnchecked(y).body : []; },
   };
 }
+/** The board's net table; a schematic has none. */
+const table = (d: Design): Map<string, string> => (editor() === "pcbnew" ? netTable(d) : new Map());
 
-function components(d: Y.Doc): Component[] {
-  const table = editor() === "pcbnew" ? netTable(d) : null;
-  return idsOfType(d, ["symbol", "footprint", "module"])
-    .map((id) => component(d, id, table))
-    .filter((c): c is Component => !!c && !!c.ref && !c.ref.startsWith("#"));
-}
-
-function byRef(d: Y.Doc, ref: string): Component[] {
-  const found = components(d).filter((c) => c.ref === ref);
+function byRef(d: Design, ref: string): Component[] {
+  const items = itemsOf(d), nets = table(d);
+  const found = idsOfRefs(items, [ref]).ids.map((id): Component => ({ ...partOf(items, id)!, pins: pinsOf(items, id, nets) }));
   if (found.length) return found;
   if (editor() === "eeschema") {
     const elsewhere = (hierarchyRefs() ?? []).find((r) => r.ref === ref);
@@ -258,24 +294,18 @@ function byRef(d: Y.Doc, ref: string): Component[] {
 const glob = (pattern: string): RegExp =>
   new RegExp("^" + pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$", "i");
 
-function brief(c: Component) {
+function brief(c: Part) {
   return { ref: c.ref, value: c.value, footprint: c.footprint, x: c.x, y: c.y, rotation: c.rotation, ...(c.layer ? { layer: c.layer } : {}), ...(c.unit && c.unit > 1 ? { unit: c.unit } : {}) };
 }
 
 // ------------------------------------------------------------------------- nets (board)
 
-function pcbNets(d: Y.Doc): Map<string, string[]> {
+/** The board and its nets, for a question about them. */
+function boardNets(): { items: DocItems; nets: Map<string, string> } {
   if (editor() !== "pcbnew")
     throw new Error("Nets come from KiCad's connectivity, which only the board's document carries; in the schematic use ecad_highlight with net names, or switch to the board (ecad_switch_editor)");
-  const nets = new Map<string, string[]>();
-  for (const c of components(d)) for (const p of c.pins) {
-    if (!p.net) continue;
-    const list = nets.get(p.net) ?? [];
-    list.push(`${c.ref}.${p.number}${p.name ? ` (${p.name})` : ""}`);
-    nets.set(p.net, list);
-  }
-  for (const name of netTable(d).values()) if (name && !nets.has(name)) nets.set(name, []);
-  return nets;
+  const d = readDoc();
+  return { items: itemsOf(d), nets: netTable(d) };
 }
 
 // ------------------------------------------------------------------------- changes
@@ -337,15 +367,10 @@ const obj = (properties: Record<string, object>, required: string[] = []) => ({ 
 
 /** PCBJam's plugin document API on the bound document (one per document: it counts revisions). */
 let docApi: { doc: Y.Doc; api: ReturnType<typeof createDocumentAPI> } | null = null;
-/** The plugin document API on the document the reads use (agent-read-doc.ts). */
-function readApi(): { api: ReturnType<typeof createDocumentAPI>; d: Y.Doc } {
-  const d = readDoc();
-  return { api: documentApi(d), d };
-}
 function documentApi(d: Y.Doc = doc()): ReturnType<typeof createDocumentAPI> {
   if (docApi?.doc === d) return docApi.api;
   const r = route();
-  const api = createDocumentAPI({
+  const api = createDocumentAPI({ maxItems: 2_000_000,
     doc: d,
     project: { id: r.project ?? "", scope: r.scope ?? "", name: r.project ?? "" },
     fileName: r.file ?? "",
@@ -358,8 +383,14 @@ function documentApi(d: Y.Doc = doc()): ReturnType<typeof createDocumentAPI> {
   return api;
 }
 
-function itemText(d: Y.Doc, id: string): string | null {
-  const node = itemNode(d, id);
+/** The document's revision for an answer. PCBJam's API has none above 50,000 items; the items can still be read. */
+function revisionOf(d: Design): { revision?: number; revision_note?: string } {
+  if (d instanceof BoardFile) return { revision_note: "none: read from the board's file" };
+  try { return { revision: documentApi(d).revision() }; } catch { return { revision_note: "none: more than 50,000 items" }; }
+}
+
+function itemText(d: Design, id: string, keep = true): string | null {
+  const node = itemNode(d, id, keep);
   return node ? printSexpr(node) : null;
 }
 
@@ -422,8 +453,10 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({}),
     run: () => {
       const info = readDocInfo(), d = info.doc, r = route(), tool = editor();
-      const comps = components(d);
-      const out: Record<string, unknown> = { editor: tool === "pcbnew" ? "pcb" : "schematic", app: tool, project: r.project, file: r.file, components: comps.length };
+      const items = itemsOf(d), layers = new Set<string>();
+      let count = 0;
+      for (const p of partsOf(items)) { count++; if (p.layer) layers.add(p.layer); }
+      const out: Record<string, unknown> = { editor: tool === "pcbnew" ? "pcb" : "schematic", app: tool, project: r.project, file: r.file, components: count };
       if (info.from === "file") out.read_only_view = "Read-only view: reads use KiCad's file of what is on screen; nothing can be changed here.";
       if (tool === "eeschema") {
         const state = parseSheetsState(engine()?.kicadSheetsGetTree?.() || "null");
@@ -432,21 +465,19 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
         if (all) out.components_in_hierarchy = new Set(all.map((row) => row.ref)).size;
         out.note = "Reads see the sheet on screen; ecad_zoom_to a reference shows its sheet.";
       } else {
-        const layers = new Set<string>();
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
         for (const id of idsOfType(d, ["segment", "arc", "via", "zone", "gr_line", "gr_arc", "gr_circle", "gr_rect", "gr_poly", "gr_curve"])) {
-          const node = itemNode(d, id);
-          if (!node) continue;
-          const layer = unq(child(node, "layer")?.[1]);
+          // The layer alone first: a zone's fill can be megabytes of text, and only the outline is measured.
+          const layer = unquoteAtom(args(field(items.body(id) as Slot[], "layer") ?? [])[0] ?? "");
           if (layer) layers.add(layer);
-          if (layer !== "Edge.Cuts") continue;
+          const node = layer === "Edge.Cuts" ? itemNode(d, id, false) : null;
+          if (!node) continue;
           const points: SNode[][] = ["start", "end", "mid", "center"].map((k) => child(node, k)).filter((p): p is SNode[] => !!p);
           const pts = child(node, "pts");
           if (pts) points.push(...children(pts, "xy"));
           for (const p of points) { const x = num(p[1]), y = num(p[2]); minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x); maxY = Math.max(maxY, y); }
         }
-        for (const c of comps) if (c.layer) layers.add(c.layer);
-        out.nets = pcbNets(d).size;
+        out.nets = netPads(items, netTable(d)).size;
         out.layers_used = [...layers].sort();
         if (Number.isFinite(minX)) out.board_mm = { width: +(maxX - minX).toFixed(3), height: +(maxY - minY).toFixed(3), x: minX, y: minY };
         else out.board_mm = null;
@@ -460,11 +491,11 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({}),
     run: () => {
       const d = readDoc(), ids = getLocalSelection().uuids;
-      const table = editor() === "pcbnew" ? netTable(d) : null;
+      const items = itemsOf(d);
       const out = ids.slice(0, 500).map((id) => {
-        const c = component(d, id, table);
+        const c = partOf(items, id);
         if (c) return brief(c);
-        return { id, type: String(kicadItemsMap(d).get(id)?.get("type") ?? "unknown") };
+        return { id, type: items.type(id) ?? "unknown" };
       });
       return capped({ count: ids.length, items: out }, "a smaller selection");
     },
@@ -476,13 +507,14 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     run: (a) => {
       const d = readDoc();
       const test = (pattern: unknown, text: string) => typeof pattern !== "string" || glob(pattern).test(text);
-      const found = components(d).filter((c) =>
+      const here = new Set<string>(), found: ReturnType<typeof brief>[] = [];
+      const wanted = (c: Part) =>
         (typeof a.query !== "string" || [c.ref, c.value, c.footprint].some((t) => glob(a.query as string).test(t))) &&
         test(a.reference, c.ref) && test(a.value, c.value) && test(a.footprint, c.footprint) &&
-        (typeof a.field !== "string" || test(a.field_value ?? "*", c.fields[a.field] ?? "\u0000")));
-      const result: Record<string, unknown> = { count: found.length, components: capped(found.map(brief), "a narrower pattern") };
+        (typeof a.field !== "string" || test(a.field_value ?? "*", c.fields[a.field] ?? "\u0000"));
+      for (const c of partsOf(itemsOf(d))) { here.add(c.ref); if (wanted(c)) found.push(brief(c)); }
+      const result: Record<string, unknown> = { count: found.length, components: capped(found, "a narrower pattern") };
       if (editor() === "eeschema") {
-        const here = new Set(components(d).map((c) => c.ref));
         const elsewhere = (hierarchyRefs() ?? []).filter((r) => !here.has(r.ref) && (typeof a.reference !== "string" || glob(a.reference).test(r.ref)) && (typeof a.query !== "string" || glob(a.query).test(r.ref)));
         if (elsewhere.length) result.on_other_sheets = capped(elsewhere.map((r) => ({ ref: r.ref, sheet: r.file.split("/").pop() })), "a narrower reference pattern");
       }
@@ -504,10 +536,11 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     description: "The pads on one net of the board (REF.PAD and pin function); ecad_net_report gives the whole net (pad types, tracks, vias, zones, connectivity) in one call.",
     input_schema: obj({ name: S.str("Net name, e.g. \"GND\" or \"/MCU/SDA\"") }, ["name"]),
     run: (a) => {
-      const nets = pcbNets(readDoc()), name = String(a.name);
-      const members = nets.get(name);
-      if (!members) {
-        const like = [...nets.keys()].filter((n) => n.toLowerCase().includes(name.toLowerCase())).slice(0, 20);
+      const { items, nets } = boardNets(), name = String(a.name);
+      const members = netMembers(items, nets, name);
+      const all = members.length ? null : netPads(items, nets);
+      if (all && !all.has(name)) {
+        const like = [...all.keys()].filter((n) => n.toLowerCase().includes(name.toLowerCase())).slice(0, 20);
         throw new Error(`No net "${name}" on the board${like.length ? `; similar: ${like.join(", ")}` : ""}`);
       }
       return { name, count: members.length, members: capped(members, "ecad_component for one part") };
@@ -518,9 +551,10 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     description: "The board's nets with how many pads each has; 'pattern' filters names (wildcards).",
     input_schema: obj({ pattern: S.str("e.g. \"*SDA*\"") }),
     run: (a) => {
-      const nets = [...pcbNets(readDoc()).entries()]
+      const b = boardNets();
+      const nets = [...netPads(b.items, b.nets)]
         .filter(([n]) => typeof a.pattern !== "string" || glob(a.pattern).test(n))
-        .map(([name, m]) => ({ name, pads: m.length }))
+        .map(([name, pads]) => ({ name, pads }))
         .sort((x, y) => x.name.localeCompare(y.name));
       return { count: nets.length, nets: capped(nets, "a pattern") };
     },
@@ -530,29 +564,25 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     description: "Items of the open document (the board, or the sheet on screen) as KiCad s-expressions with their ids, a page at a time (top-level items with their children inside; next_cursor for the next page). Filter by types, e.g. [\"footprint\"], [\"segment\",\"via\"], [\"symbol\",\"wire\",\"label\"]. Also the document revision.",
     input_schema: obj({ types: { type: "array", items: { type: "string" }, description: "Item types; empty: all" }, cursor: S.num("From next_cursor; 0 to start"), limit: S.num("Items per page, at most 200 (default 50)") }),
     run: (a) => {
-      const { api, d } = readApi();
+      const d = readDoc();
       const types = Array.isArray(a.types) ? (a.types as unknown[]).filter((t): t is string => typeof t === "string") : [];
       const limit = Math.min(Math.max(Number(a.limit) || 50, 1), 200);
-      let cursor = Math.max(Number(a.cursor) || 0, 0);
+      const cursor = Math.max(Math.floor(Number(a.cursor) || 0), 0);
       const out: { id: string; type: string; sexpr: string }[] = [];
       let chars = 0, next: number | null = null;
       // Top-level items only: a footprint's pads and a symbol's pins are inside its text.
-      for (;;) {
-        const page = api.items(cursor, 200, types);
-        let i = 0;
-        for (; i < page.items.length && out.length < limit; i++) {
-          const it = page.items[i] as { id: string; type: string; parent: string | null };
-          if (it.parent) continue;
-          const text = itemText(d, it.id) ?? "";
-          if (out.length && chars + text.length > MAX_RESULT_CHARS) break;
-          out.push({ id: it.id, type: it.type, sexpr: text.length > MAX_RESULT_CHARS ? text.slice(0, MAX_RESULT_CHARS) + " …(truncated: read it alone with ecad_get_items)" : text });
-          chars += text.length;
-        }
-        if (i < page.items.length) { next = cursor + i; break; }
-        if (page.nextCursor === null) break;
-        cursor = page.nextCursor;
+      // Pages of our own: PCBJam's API refuses a document of more than 50,000 items, and sorts all of them for each page.
+      const top = topItems(d, types);
+      if (cursor > top.length) throw new Error(`There is no item ${cursor}: ${top.length} items of these types. Start again with cursor 0`);
+      const keep = keepsItems(d);
+      for (let i = cursor; i < top.length; i++) {
+        if (out.length >= limit) { next = i; break; }
+        const it = top[i]!, text = itemText(d, it.id, keep) ?? "";
+        if (out.length && chars + text.length > MAX_RESULT_CHARS) { next = i; break; }
+        out.push({ ...it, sexpr: text.length > MAX_RESULT_CHARS ? text.slice(0, MAX_RESULT_CHARS) + " …(truncated: read it alone with ecad_get_items)" : text });
+        chars += text.length;
       }
-      return { revision: api.revision(), items: out, next_cursor: next };
+      return { ...revisionOf(d), items: out, next_cursor: next };
     },
   },
   {
@@ -560,15 +590,15 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     description: "Items by id as KiCad s-expressions (with their children), and the document revision.",
     input_schema: obj({ ids: { type: "array", items: { type: "string" }, description: "Item ids (uuids), at most 100" } }, ["ids"]),
     run: (a) => {
-      const { api, d } = readApi();
+      const d = readDoc(), stored = itemsOf(d);
       const ids = (Array.isArray(a.ids) ? a.ids : []).filter((id): id is string => typeof id === "string").slice(0, 100);
       const items = ids.map((id) => {
-        const type = kicadItemsMap(d).get(id)?.get("type");
+        const type = stored.type(id);
         if (type === undefined) return { id, error: "not in the open document" };
         const text = itemText(d, id) ?? "";
-        return { id, type: String(type), sexpr: text.length > MAX_RESULT_CHARS ? text.slice(0, MAX_RESULT_CHARS) + " …(truncated)" : text };
+        return { id, type, sexpr: text.length > MAX_RESULT_CHARS ? text.slice(0, MAX_RESULT_CHARS) + " …(truncated)" : text };
       });
-      return capped({ revision: api.revision(), items }, "fewer ids");
+      return capped({ ...revisionOf(d), items }, "fewer ids");
     },
   },
   {
@@ -659,8 +689,7 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ refs: S.refs }, ["refs"]),
     run: async (a) => {
       const d = readDoc(), refs = (a.refs as string[]) ?? [];
-      const comps = components(d), ids: string[] = [], missing: string[] = [];
-      for (const ref of refs) { const hit = comps.filter((c) => c.ref === ref); if (hit.length) ids.push(...hit.map((c) => c.id)); else missing.push(ref); }
+      const { ids, missing } = idsOfRefs(itemsOf(d), refs);
       const result = await selectItems(ids);
       return { selected: result.selected.length, ...(missing.length ? { missing, note: "not on the open board/sheet" } : {}), ...(result.held.length ? { held_by_collaborators: result.held.length } : {}) };
     },
@@ -671,8 +700,7 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
     input_schema: obj({ refs: S.refs, nets: { type: "array", items: { type: "string" }, description: "Net names" }, seconds: S.num("How long, default 15") }),
     run: (a) => {
       const d = readDoc(), refs = (a.refs as string[]) ?? [], nets = (a.nets as string[]) ?? [];
-      const comps = components(d), ids: string[] = [], missing: string[] = [];
-      for (const ref of refs) { const hit = comps.filter((c) => c.ref === ref); if (hit.length) ids.push(...hit.map((c) => c.id)); else missing.push(ref); }
+      const { ids, missing } = idsOfRefs(itemsOf(d), refs);
       const seconds = typeof a.seconds === "number" ? Math.min(Math.max(a.seconds, 1), 300) : 15;
       const r = highlight({ ids, nets, durationMs: seconds * 1000 });
       return { highlighted: r.highlighted.length, nets: r.nets, ...(missing.length ? { missing } : {}), ...(r.missingNets.length ? { missing_nets: r.missingNets } : {}) };
@@ -790,7 +818,8 @@ const TOOLS: (ToolSpec & { run: Impl })[] = [
 // other editor's file from the project in this editor's file system (the version last saved to the
 // working copy: never blocked by unsaved changes, never switching the editor).
 
-interface MemFsRead { readFile(path: string, opts: { encoding: "utf8" }): string; stat(path: string): { mtime: Date | number } }
+interface MemFsRead { readFile(path: string, opts: { encoding: "utf8" }): string; stat(path: string): { mtime: Date | number; size?: number };
+  open?(path: string, flags: string): object; read?(stream: object, buffer: Uint8Array, offset: number, length: number, position: number): number; close?(stream: object): void }
 const memfs = () => (window as unknown as { FS?: MemFsRead }).FS;
 
 /** The project file `rel` (project-relative) from the editor's file system, or null. */
@@ -814,25 +843,27 @@ function sibling(ext: "kicad_sch" | "kicad_pcb"): string {
   return file.replace(/\.kicad_(sch|pcb|pro)$/, "") + "." + ext;
 }
 
+const boardOf = (d: Design, layers: string[]): R.Board =>
+  R.boardOf(nodesOfType(d, ["footprint", "module", "segment", "arc", "via", "zone"]) as Iterable<R.SNode[]>, netTable(d), layers);
 /** The open board as report data (cached while the document is unchanged). */
 let boardCache: { state: string | null; board: R.Board } | null = null;
 async function liveBoard(): Promise<R.Board> {
   const d = readDoc(), state = docState();
   if (boardCache && boardCache.state === state && state !== null) return boardCache.board;
-  const nodes = idsOfType(d, ["footprint", "module", "segment", "arc", "via", "zone"]).map((id) => itemNode(d, id)).filter((n): n is SNode[] => !!n);
-  const board = R.boardOf(nodes as R.SNode[][], netTable(d), await copperLayers(d));
+  const layers = await copperLayers(d);
+  // Read and taken in item by item: the text of a big board is never there as a whole.
+  const board = boardOf(d, layers);
   boardCache = { state, board };
   return board;
 }
+/** The copper layers of the layer table in the document: (layers (0 "F.Cu" signal) ...). */
+const copperOf = (d: Design): string[] =>
+  (field(layoutOf(d), "layers") ?? []).flatMap((s) => ("k" in s ? [unquoteAtom(args(s.v)[0] ?? "")] : [])).filter((name) => /\.Cu$/.test(name));
 let layersCache: { state: string | null; layers: string[] } | null = null;
-async function copperLayers(d: Y.Doc): Promise<string[]> {
+async function copperLayers(d: Design): Promise<string[]> {
   const state = docState();
   if (layersCache && layersCache.state === state) return layersCache.layers;
-  const out: string[] = [];
-  // The layer table in the document: (layers (0 "F.Cu" signal) ...).
-  for (const s of field(d.getArray<Slot>(Y_KDOC_LAYOUT).toArray(), "layers") ?? []) {
-    if ("k" in s) { const name = unquoteAtom(args(s.v)[0] ?? ""); if (/\.Cu$/.test(name)) out.push(name); }
-  }
+  const out = copperOf(d);
   if (!out.length) {
     try {
       const r = await engineOp("pcbnew", "board_setup", {});
@@ -847,9 +878,12 @@ async function copperLayers(d: Y.Doc): Promise<string[]> {
 async function reportBoard(): Promise<{ board: R.Board; source: string; live: boolean }> {
   if (editor() === "pcbnew") return { board: await liveBoard(), source: "board editor, live (unsaved changes included)", live: true };
   const rel = sibling("kicad_pcb");
+  const slug = route().project, big = slug ? bigFile(`${memfsProjectDir(slug)}/${rel}`) : null;
+  const saved = (at: string) => `board file ${rel} as last saved${at ? ` (${at})` : ""}; open edits in a board tab are not in it`;
+  if (big) return { board: boardOf(big, copperOf(big)), source: saved(""), live: false };
   const f = projectFile(rel);
   if (!f) throw new Error(`The project has no board ${rel} in this editor's files`);
-  return { board: R.boardFromText(f.text), source: `board file ${rel} as last saved${f.saved ? ` (${f.saved})` : ""}; open edits in a board tab are not in it`, live: false };
+  return { board: R.boardFromText(f.text), source: saved(f.saved), live: false };
 }
 
 /** The schematic: live from KiCad's engine in the schematic editor, else from its saved files. */
@@ -886,22 +920,50 @@ const DRC_WAIT_MS = 80_000;
 class DrcRunning extends Error {}
 /**
  * The DRC result to use: the last one if the board is unchanged since, else a new run (drc: "run" always,
- * "skip" never). Without the schematic comparison unless asked: on a big board KiCad's parity check takes
+ * "last" only the last one, "skip" none). Without the schematic comparison unless asked: on a big board KiCad's parity check takes
  * many minutes (cm5_minima: 5 s without, over 10 min with), and connectivity doesn't need it.
  */
-async function drcFor(mode: unknown, parity = false): Promise<{ report: R.DrcReport; source: string } | null> {
-  if (editor() !== "pcbnew" || mode === "skip") return null;
+async function drcFor(mode: unknown, parity = false): Promise<{ report: R.DrcReport; source: string; /** when the check began: later changes aren't in it */ from: string; /** and there were some */ outdated?: boolean; /** why it wasn't compared with the schematic, when it was to be */ parity?: Record<string, unknown> } | null> {
+  const problem = parity ? noSchematic() : null;
+  if (problem) return drcFor(mode).then((d) => d && { ...d, parity: withoutSchematic({}, problem) });
+  if (editor() !== "pcbnew") return null;
   const last = lastDrc.value;
-  const fresh = last && last.state !== null && last.state === docState() && (last.parity || !parity);
-  const kind = (p: boolean) => (p ? "with the schematic comparison" : "without the schematic comparison (parity: true to add it)");
-  if (mode !== "run" && fresh) return { report: last!.r.report as R.DrcReport, source: `KiCad DRC of ${last!.at}, ${kind(last!.parity)}, board unchanged since` };
+  const fresh = !!last && last.state !== null && last.state === docState() && (!parity || comparison(last.r).compared);
+  const use = drcChoice(mode, fresh);
+  if (use === "none") return null;
+  // By what the answer says, not by what was asked: the schematic may not have been readable.
+  const told = (r: Record<string, unknown>) => { const c = comparison(r); return { kind: c.text, ...(parity && !c.compared ? { parity: { parity_checked: false, ...(c.problem ? { parity_problem: c.problem } : {}) } } : {}) }; };
+  if (use === "last") { const { kind, ...more } = told(last!.r); return { report: last!.r.report as R.DrcReport, source: `KiCad DRC of ${last!.at}, ${kind}, board unchanged since`, from: last!.from, ...more }; }
   const run = runDrc(parity);
   const started = pendingDrc.value?.started ?? new Date().toISOString();
-  let timer = 0;
-  const r = await Promise.race([run, new Promise<null>((ok) => { timer = window.setTimeout(() => ok(null), DRC_WAIT_MS); })]).finally(() => window.clearTimeout(timer));
+  const r = await resultWithin(run, DRC_WAIT_MS);
   if (!r) throw new DrcRunning(`KiCad's DRC is still running in the editor (started ${started}, a big board takes minutes). Ask again in a minute: the next report uses its result.`);
-  return { report: r.report as R.DrcReport, source: `KiCad DRC run now, ${kind(parity)}, board as it is (unsaved changes included)` };
+  const { kind, ...more } = told(r);
+  return { ...more, report: r.report as R.DrcReport, source: `KiCad DRC run now, ${kind}, board as it is (unsaved changes included)`, from: typeof r.checked_from === "string" ? r.checked_from : started, ...(r.outdated === true ? { outdated: true } : {}) };
 }
+
+/**
+ * The check in the background for the page (never in the list the model sees): "start" gives its run at once; "result"
+ * says how it went, "cancel" ends it. Apart from the other calls: they go on meanwhile.
+ */
+async function drcRunTool(a: Args): Promise<unknown> {
+  if (a.action === "start") {
+    if (editor() !== "pcbnew") throw new Error("DRC runs in the board editor: switch to the board (ecad_view switch_editor)");
+    await editorSettled(true);
+    if (!(await checkAbilities()).background) return { status: "not_here" };
+    const run = await startDrc(a.parity === true && !noSchematic(), undefined, true);
+    return { status: "running", run: run.id, started: run.started };
+  }
+  const run = drcRuns.get(String(a.run ?? ""));
+  if (!run) return { status: "failed", code: "LOST", error: "This check isn't known here any more: the editor was loaded again" };
+  if (a.action === "cancel") { drcRuns.cancel(run.id); return { status: (await run.end).status }; }
+  const e = run.ended;
+  if (!e) return { status: "running", run: run.id };
+  if (e.status !== "done") return e;
+  const s = R.drcSummary(e.r.report as R.DrcReport, R.itemIndex(await liveBoard()), { maxPerType: clampN(a.max_per_type, 1, 50, 5), net: typeof a.net === "string" ? a.net : undefined });
+  return R.shrink({ status: "done", outdated: e.outdated, checked_from: new Date(e.from).toISOString(), at: new Date(e.at).toISOString(), ...(run.parity && e.r.parity_checked === false ? { parity_checked: false, parity_problem: e.r.parity_problem } : {}), ...withoutSchematic({}, noSchematic()), ...s }, MAX_REPORT_CHARS);
+}
+export { checkAbilities };
 
 const MAX_REPORT_CHARS = 22_000;
 const strList = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : typeof v === "string" ? [v] : []);
@@ -927,7 +989,10 @@ async function netReports(a: Args) {
     try { const z = await engineOp("pcbnew", "zones", {}); zones = (z.zones as R.EngineZone[]) ?? null; fillsDirty = !!z.fills_dirty; } catch (e) { notes.push(`zone fills not available: ${(e as Error).message}`); }
   }
   let drc: Awaited<ReturnType<typeof drcFor>> = null;
-  try { drc = await drcFor(a.drc); } catch (e) { notes.push(e instanceof DrcRunning ? e.message : `DRC could not run: ${(e as Error).message}`); }
+  try {
+    drc = await drcFor(a.drc);
+    if (!drc && a.drc === "last" && live) notes.push(NOT_CHECKED);
+  } catch (e) { notes.push(e instanceof DrcRunning ? e.message : `DRC could not run: ${(e as Error).message}`); }
   let pins: ReturnType<typeof R.schematicPinMap> | null = null, schSource = "";
   if (a.schematic !== false) {
     try { const s = await reportSchematic(); pins = R.schematicPinMap(s.sch); schSource = s.source; } catch (e) { notes.push(`schematic not read: ${(e as Error).message}`); }
@@ -1023,7 +1088,7 @@ async function drcSummaryTool(a: Args) {
   }
   const board = await liveBoard();
   const s = R.drcSummary(d!.report, R.itemIndex(board), { maxPerType: clampN(a.max_per_type, 1, 50, 5), net: typeof a.net === "string" ? a.net : undefined });
-  return R.shrink({ source: d!.source, ...s }, MAX_REPORT_CHARS);
+  return R.shrink({ source: d!.source, ...d!.parity, checked_from: d!.from, ...(d!.outdated ? { outdated: true } : {}), ...s }, MAX_REPORT_CHARS);
 }
 
 async function ercSummaryTool(a: Args) {
@@ -1075,7 +1140,7 @@ const REPORT_TOOLS: (ToolSpec & { run: Impl })[] = [
   {
     name: "ecad_net_report", effect: "read",
     description: "Everything about a net in one call (board): pads (ref, pad number, SMD/THT/NPTH, layers, position mm, pin name and type from the schematic), the components on it with the nets of their other pins (for return paths), tracks per layer (segments, length, widths), vias (position, layers, drill), zones (layers, filled area mm², island removal, fill islands), KiCad's Net Inspector lengths, connectivity from KiCad's DRC (unconnected items, copper groups, unrouted positions) and the DRC items touching the net, with what is verified, unverified or missing. Works from the schematic editor too (board file as saved, without connectivity). Example: {\"net\":\"Gate SC\"}. Several: {\"nets\":[\"/USB/D*\"]}. Use it first for any question about a net.",
-    input_schema: obj({ net: S.str("Net name, e.g. \"GND\" or \"/MCU/SDA\", * and ? allowed"), nets: { type: "array", items: { type: "string" }, description: "Several nets (at most 8)" }, drc: { type: "string", enum: ["auto", "run", "skip"], description: "auto (default): the last DRC if the board is unchanged, else run it, run: always, skip: no connectivity" }, schematic: S.bool("Read pin names from the schematic (default true)"), max_pads: S.num("Pads listed, default 60"), max_vias: S.num("Vias listed, default 40") }),
+    input_schema: obj({ net: S.str("Net name, e.g. \"GND\" or \"/MCU/SDA\", * and ? allowed"), nets: { type: "array", items: { type: "string" }, description: "Several nets (at most 8)" }, drc: { type: "string", enum: ["auto", "last", "run", "skip"], description: "auto (default): the last DRC if the board is unchanged, else run it (minutes on a big board), last: only the last one, never a new run, run: always, skip: no connectivity" }, schematic: S.bool("Read pin names from the schematic (default true)"), max_pads: S.num("Pads listed, default 60"), max_vias: S.num("Vias listed, default 40") }),
     run: netReports,
   },
   {
@@ -1361,6 +1426,7 @@ function openDialog(): string | null {
 /** Runs one tool; calls run one after the other. Errors are plain sentences the model can act on.
  *  `files`: what an export hands to the page beside the answer. */
 export function callTool(name: string, input: unknown): Promise<{ result: unknown; files?: WithFiles["files"] }> {
+  if (name === "ecad_drc_run") return drcRunTool((input && typeof input === "object" ? input : {}) as Args).then((result) => ({ result }));
   const run = async () => {
     const given = input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {};
     const routed = resolveGroup(name, given);
@@ -1374,10 +1440,15 @@ export function callTool(name: string, input: unknown): Promise<{ result: unknow
     const a = checkArgs(tool.input_schema, input && typeof input === "object" && !Array.isArray(input) ? (input as Args) : {}, via);
     if (a instanceof Error) throw a;
     await editorSettled(waitsForDocument(tool.name));
-    const value = await tool.run(a);
+    const checking = tool.effect === "change" ? changeDuringCheck(pendingDrc.value, Date.now()) : null;
+    if (checking) throw new Error(checking);
+    // After a change, also one that failed (it may have been made): no check from before it counts.
+    const value = await (async () => { try { return await tool.run(a); } finally { if (tool.effect === "change") designChanged(); } })();
     // The model gets no file contents, whichever tool made them: files go to the page only.
     return value instanceof WithFiles ? { result: withoutFileBytes(value.result), files: value.files } : { result: withoutFileBytes(value) };
   };
+  // The Verify dialog's check in the background: nobody waits for it.
+  if (inBackground() && (name === "ecad_drc" || (name === "ecad_checks" && (input as { action?: unknown } | null)?.action === "drc"))) return run();
   const next = queue.then(run, run);
   queue = next.catch(() => undefined);
   return next;

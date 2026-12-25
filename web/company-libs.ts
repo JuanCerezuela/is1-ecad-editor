@@ -46,6 +46,15 @@ export function saveRefusal(status: number, body: string): string {
   if (status === 413) return "too large for this server, HTTP 413";
   return `the server refused the request, HTTP ${status}`;
 }
+/** The `message` of a refusal, "" without one. */
+function messageOf(body: string): string {
+  try {
+    const m = (JSON.parse(body) as { message?: unknown }).message;
+    return typeof m === "string" ? m.trim() : "";
+  } catch {
+    return "";
+  }
+}
 /** A notice over the editor (lib/host-bridge.ts shows it). */
 function notice(text: string) {
   try {
@@ -91,6 +100,14 @@ export function withCompanyLibs(
         return null;
       }));
 
+  // A derived symbol whose parent is gone (the PDM leaves it out, and says why): told once per session.
+  const told = new Set<string>();
+  const incomplete = (broken: { name: string; message: string }[]) => {
+    const news = [...new Set(broken.map((b) => b.message))].filter((m) => m && !told.has(m));
+    for (const m of news) told.add(m);
+    if (news.length) notice(news.length > 3 ? `${news.slice(0, 3).join(" ")} (+${news.length - 3})` : news.join(" "));
+  };
+
   const itemUrl = (libId: string, kind: string, name: string) => `${base}/${enc(libId)}/items/${enc(kind)}/${enc(name)}`;
   const toInfo = (l: CompanyLibDto): LibInfo => ({
     id: l.id,
@@ -116,6 +133,7 @@ export function withCompanyLibs(
     async getItemBody(libId: string, kind: string, name: string): Promise<string | null> {
       if (!isCompanyLib(libId)) return official ? official.getItemBody(libId, kind, name) : null;
       const r = await get(itemUrl(libId, kind, name));
+      if (r.status === 409) incomplete([{ name, message: messageOf(await r.text().catch(() => "")) }]);
       return r.ok ? await r.text() : null;
     },
     async getAllItems(libId: string) {
@@ -132,7 +150,9 @@ export function withCompanyLibs(
       const r = await get(`${base}/${enc(libId)}/bodies`);
       if (!r.ok) throw new Error(`company library ${libId}: ${r.status}`);
       const te = new TextEncoder();
-      return ((await r.json()) as { items: { kind: string; name: string; body: string }[] }).items.map((i) => ({ kind: i.kind, name: i.name, body: te.encode(i.body) }));
+      const all = (await r.json()) as { items: { kind: string; name: string; body: string }[]; broken?: { name: string; message: string }[] };
+      incomplete(all.broken ?? []);
+      return all.items.map((i) => ({ kind: i.kind, name: i.name, body: te.encode(i.body) }));
     },
     async saveItemBody(libId: string, kind: string, name: string, body: string | Uint8Array): Promise<boolean> {
       if (!isCompanyLib(libId)) return official?.saveItemBody ? official.saveItemBody(libId, kind, name, body) : false;

@@ -512,3 +512,30 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     footprint library carries PCBJam's path variable `IS1_COMPANY_DIR` (`paths`, libs 0020), so the
     3D view and the STEP export fetch a company footprint's model from the PDM when they need it
     (`src/wasm/libs/is1-company-source.ts`).
+63. **The agent beside a long DRC** (2026-12-23; for the next build, web part only). A report that waited 80 s for the DRC looks
+    once more before it says "still running": the DRC holds the page's thread, so the wait used to end just after the DRC and just
+    before its result. `ecad_net_report` takes `drc: "last"`: the last DRC while the board is unchanged, never a new one. A change
+    asked for while a DRC runs is refused at once (`CHECK_RUNNING`) instead of after 30 s (`agent-drc.ts`, new).
+64. **The last DRC and ERC only while the design is the same** (2026-12-23; for the next build, web part only). The fingerprint of
+    the open design is made from a Yjs snapshot, so it has the deletions too (a deleted track, an added one undone), and takes in
+    the project file and the design rules file (`agent-doc-state.ts`, new); it is made once for each change (8 ms on `vme-wren`,
+    27 ms on the Jetson board). After a change of the agent's no earlier DRC or ERC is reused. Routes aren't applied to a board
+    that lost something since they were exported. `CHECK_RUNNING` says to wait and try again; a DRC without an answer for 10
+    minutes is given up; `ecad_net_report` with `drc: "last"` says "Not checked" when there is no result for the board as it is.
+    The page hears of every change of the design (`{type: "revision", revision, at}`), so its "Checked at" goes at once.
+65. **The agent's tools on a big board** (2026-12-23; for the next build, web part only). `ecad_list_nets`, `ecad_net`,
+    `ecad_summary`, `ecad_find_components`, `ecad_component`, selecting and highlighting read the document field by field
+    (`agent-read-doc.ts`): no item is rendered and parsed, nothing is kept, and the nets come from the pads alone. One question for
+    the nets of KiCad's Jetson demo board (376,771 items) had crashed the tab. The net, component and DRC reports take one item
+    after the other and keep none above 50,000 items. `ecad_net` counts pads of footprints without a reference too, and gives
+    the pads in order. `ecad_get_items` and `ecad_read_items` work above 50,000 items (`next_cursor` counts top-level items only;
+    there the answer says that there is no revision). A board file above 10 MB in a read-only view, or asked about from the
+    schematic editor, is never read whole: `BoardFile` finds where its items begin and reads each when it is asked for
+    (Jetson: 0.3 s for the first question more, and no second document; a document of it was more than the tab had left).
+66. **A check without a schematic** (2026-12-23; for the next build, web part). With no schematic file, or an empty or cut one, the
+    DRC runs without the comparison, and its result says why (`parity_code`). KiCad opened a window about it that a check waited for
+    without end. While a check stands still with a window of KiCad's open, the page is told (`{type: "check", dialog: true}`).
+67. **"Saved" is what the server confirmed** (2026-12-23; for the next build, web part). KiCad takes its "*" away once the file is in
+    the editor's memory. The host bridge compares the file as KiCad last wrote it with what was sent (`save-failure.ts` `SaveLedger`):
+    written and not sent, given up, or saved again behind an upload: still unsaved, and after 5 s "save-failed". `save-failed` and
+    `dirty` say why (`why`, `status`), for the page's own words; the refused files are what "Download my version" gives.

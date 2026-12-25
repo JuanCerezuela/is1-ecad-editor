@@ -121,3 +121,36 @@ test('"settle" from the page is answered with "settled" after "ask"; another ori
   await pause(800);
   assert.deepEqual(sent, []);
 });
+
+test('"revision": each change of the open design is told at once, a burst once more at its end, never more often than every 250 ms', async () => {
+  await pause(400);
+  type Rev = { type?: string; revision?: number; at?: number };
+  const told = () => (sent as Rev[]).filter((m) => m.type === "revision");
+  const n = told().length;
+  const from = Date.now();
+  doc.update();
+  assert.equal(told().length, n + 1, "at once: a check that holds the thread may come next");
+  for (let i = 0; i < 20; i++) doc.update();
+  assert.equal(told().length, n + 1);
+  await pause(400);
+  assert.equal(told().length, n + 2);
+  const [first, last] = told().slice(-2);
+  assert.equal(last!.revision! - first!.revision!, 20);
+  assert.ok(first!.at! >= from && last!.at! >= first!.at!);
+  await pause(400);
+  assert.equal(told().length, n + 2, "nothing changed: nothing told");
+});
+
+test("a setting changed in Board Setup is a change of the design, where the engine tells; the first word of it isn't", async () => {
+  type Rev = { type?: string; revision?: number };
+  const told = () => (sent as Rev[]).filter((m) => m.type === "revision").length;
+  await pause(400);
+  const n = told();
+  const w = window as unknown as { Module?: { is1PcbSettingsState: () => string } };
+  let state = "a";
+  w.Module = { is1PcbSettingsState: () => state };
+  await pause(1300);
+  assert.equal(told(), n);
+  state = "b";
+  await until("told", () => told() === n + 1, 3000);
+});

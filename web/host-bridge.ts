@@ -5,12 +5,22 @@
 // To the parent (targetOrigin = location.origin), all with source: "is1-ecad":
 //   { type: "ready", app }                         the editor can be used (load trace ui:ready)
 //   { type: "dirty", dirty, app, file? }           the open document's modified state changed
+//   { type: "revision", revision, at }              the open design changed, by whoever and however (undo too), last at
+//                                                  that time; at most 4 a second, the number only grows
+//   { type: "check", run, state, started, phase?, phase_index?, phase_count?, percent?, cancelling? }
+//                                                  a design rules check in the background: "running", at most 4 a
+//                                                  second, then "ended" once (agent-drc.ts CheckEvent)
 //   { type: "saved", files: [paths], at, dirty }   files were written to the PDM (PUT committed); dirty:
 //                                                  still unsaved (another file's save was refused)
-//   { type: "save-failed", file, message }         a save the PDM did not take (413, 403, no answer, a
+//   { type: "save-failed", file, message, why, status } a save the PDM did not take (413, 403, no answer, a
 //                                                  conflict): "Not saved: …"; the document stays unsaved
 //                                                  (dirty: true, `error` in the dirty message) until
 //                                                  that file is saved again
+//                                                  code: TOO_LARGE, BUSY, UNREADABLE or NO_MEMORY when the
+//                                                  editor itself could not send it (nothing reached the PDM)
+//   { type: "saving", file }                       KiCad wrote a file (the project file too, which has no
+//                                                  mark of its own) and its upload starts; "saved" or
+//                                                  "save-failed" follows, and until then dirty is true
 //   { type: "error", message }                     the wasm instance died (terminal error)
 //   { type: "downloaded", files: [names] }         "download" done (or files: [] and error)
 //   { type: "stalled", seconds, on, dirty }        KiCad has been stuck that long (the watchdog below):
@@ -30,7 +40,8 @@
 //                                                  (KiCad saves into its own memory first), downloaded
 //                                                  by the browser: nothing is lost
 //   { target: "is1-ecad", type: "tools" }          answered { type: "tools", tools: [{ name,
-//                                                  description, input_schema, effect, actions }] }
+//                                                  description, input_schema, effect, actions }],
+//                                                  checks: { background, cancel, progress } }
 //                                                  (group tools: args { action, args }; ecad_help)
 //   { target: "is1-ecad", type: "call", id, tool, args }
 //                                                  answered { type: "result", id, ok, result?, error?,
@@ -55,7 +66,7 @@
 // (failedSaves) until the file is saved again.
 
 import { currentRoute } from "./error-reporting";
-import { notSavedMessage, type SaveOutcomeLike } from "./is1-save-failure";
+import { notSavedMessage, SaveLedger, whyNotSaved, type NotSaved, type SaveOutcomeLike } from "./is1-save-failure";
 import { startProjectFileSync } from "./is1-project-file-sync";
 import { DEMO_NOTICE, demoLocked, demoRefusal, demoToolSpecs } from "./is1-demo-lock";
 import { createSettleWatch, type SettleDump } from "./is1-engine-settled";
@@ -74,7 +85,7 @@ let noticesOn = false;
 let titleDirty = false;
 let dirty = false;
 /** Files whose last save the PDM did not take, with the message for the user. */
-const failedSaves = new Map<string, string>();
+const failedSaves = new Map<string, NotSaved & { message: string }>();
 /** Of those, the ones the editor won't save again this session (a conflict: someone else's version). */
 const blockedSaves = new Set<string>();
 /** Where KiCad keeps a project file in its memory file system (set by ToolPage). */
@@ -83,8 +94,59 @@ export function setHostFileLocator(fn: (relPath: string) => string): void {
   locateFile = fn;
 }
 let savedFiles: string[] = [];
+/** Files KiCad has written that nobody has sent yet, each with the timer that gives up waiting for it. */
+const unsent = new Map<string, ReturnType<typeof setTimeout>>();
+/** The save's own way to the server starts at once, or right after the one before it. */
+const UNSENT_MS = 5_000;
+const ledger = new SaveLedger((path) => {
+  const FS = (window as unknown as { FS?: { stat(p: string): { mtime: Date | number; size: number } } }).FS;
+  if (!FS || !locateFile) return null;
+  try {
+    const s = FS.stat(locateFile(path));
+    return `${new Date(s.mtime).getTime()} ${s.size}`;
+  } catch {
+    return null;
+  }
+});
+/** The files the open editor writes on Ctrl+S: the board, or the schematic's sheets. (The project's and the libraries'
+ *  files have no modified mark: their failed saves are told as they come.) */
+function ownFiles(): string[] {
+  const { app, file } = currentRoute();
+  if (!file) return [];
+  if (app === "pcbnew") return [file];
+  const FS = (window as unknown as { FS?: { readdir(p: string): string[]; stat(p: string): { mode: number }; isDir(m: number): boolean } }).FS;
+  if (!FS || !locateFile || app !== "eeschema") return [file];
+  const out = new Set([file]);
+  const walk = (dir: string, depth: number) => {
+    let names: string[] = [];
+    try { names = FS.readdir(locateFile!(dir)); } catch { return; }
+    for (const n of names) {
+      if (/^[._~]/.test(n)) continue;
+      if (/\.kicad_sch$/i.test(n)) out.add(dir + n);
+      else if (depth > 0 && !n.includes(".") && !/-backups$/.test(n)) walk(`${dir}${n}/`, depth - 1);
+    }
+  };
+  walk(file.slice(0, file.lastIndexOf("/") + 1), 2);
+  return [...out];
+}
+/** KiCad has written it and it isn't on its way: still unsaved, and said when nothing comes of it. */
+function owe(path: string): void {
+  // The editor doesn't send this file any more (a conflict, an unconfirmed save), and has said why.
+  if (blockedSaves.has(path)) return;
+  clearTimeout(unsent.get(path));
+  unsent.set(path, setTimeout(() => {
+    if (unsent.has(path) && !uploading.has(path)) hostSaveFailed(path, { kind: "not-sent" });
+  }, UNSENT_MS));
+}
+function sent(path: string): void {
+  clearTimeout(unsent.get(path));
+  unsent.delete(path);
+}
 /** Uploads of a save under way, by file (one KiCad save can write several: a schematic's sheets). */
 const uploading = new Map<string, number>();
+
+/** Of those, the uploads older than a save of the same file that was refused here: their arrival saves an older state. */
+const outdatedUploads = new Map<string, number>();
 
 /** The agent's tool calls that have not answered yet. */
 let callsRunning = 0;
@@ -100,11 +162,17 @@ function post(message: Record<string, unknown>): void {
   }
 }
 
+/** How a check in the background goes (agent-drc.ts CheckEvent). */
+export function hostCheck(event: object): void {
+  post({ type: "check", ...event });
+}
+
 /** The design's shared document (the editor's Y.Doc; a read-only view has none of its own). */
 type SharedDoc = { on?(event: "update", fn: () => void): void };
 const sharedDoc = () => (window as unknown as { __pcbjamCollabDoc?: SharedDoc | null }).__pcbjamCollabDoc ?? null;
 let docSeen: SharedDoc | null = null;
 let docChanges = 0;
+let settingsSeen: string | null = null;
 /** Counts the shared document's changes: the editor fills it from KiCad after a file opens and after
  *  every change, a moment after KiCad itself is done. A new document counts as a change. */
 function docMark(): number {
@@ -115,12 +183,45 @@ function docMark(): number {
     try {
       d.on?.("update", () => {
         docChanges++;
+        tellRevision();
       });
     } catch {
       /* a document that can't be listened to: its arrival alone counts */
     }
   }
+  // Board Setup's values are in the project, not in the document (engines from is1PcbSettingsState on).
+  const settings = (window as unknown as { Module?: { is1PcbSettingsState?(): string } }).Module?.is1PcbSettingsState?.() ?? null;
+  if (settings !== settingsSeen) {
+    const first = settingsSeen === null;
+    settingsSeen = settings;
+    if (!first) {
+      docChanges++;
+      tellRevision();
+    }
+  }
   return docChanges;
+}
+/** ms, when the open design last changed, its settings too (looked at now). */
+export function designChangedAt(): number {
+  docMark();
+  return revisionAt;
+}
+let revisionAt = 0;
+let revisionTimer: ReturnType<typeof setTimeout> | null = null;
+let revisionTold = 0;
+/** Said at once, before anything else holds the thread (a check); what comes right after it, once, a moment later. */
+function tellRevision(): void {
+  revisionAt = Date.now();
+  if (revisionTimer) return;
+  const say = () => {
+    revisionTold = docChanges;
+    post({ type: "revision", revision: docChanges, at: revisionAt });
+    revisionTimer = setTimeout(() => {
+      revisionTimer = null;
+      if (revisionTold !== docChanges) say();
+    }, 250);
+  };
+  say();
 }
 /** A file is open (or opening) and its shared document is not there yet: at most this long after "ready"
  *  (an editor that never gets one, a tool without a design, is not waited for longer). */
@@ -146,20 +247,24 @@ const settle = createSettleWatch({
 function dirtyMessage(): Record<string, unknown> {
   const failed = [...failedSaves.keys()];
   const file = currentRoute().file ?? failed[0];
-  const error = [...failedSaves.values()].pop();
+  const last = [...failedSaves].pop();
   const blocked = [...blockedSaves];
-  return { type: "dirty", dirty, app: currentRoute().app ?? null, ...(file ? { file } : {}), ...(error ? { error, failed } : {}), ...(blocked.length ? { blocked } : {}) };
+  return { type: "dirty", dirty, app: currentRoute().app ?? null, ...(file ? { file } : {}), ...(last ? { error: last[1].message, failure: { file: last[0], why: last[1].why, status: last[1].status }, failed } : {}), ...(blocked.length ? { blocked } : {}) };
 }
 
 function update(): void {
-  const now = titleDirty || failedSaves.size > 0 || uploading.size > 0;
+  const now = titleDirty || failedSaves.size > 0 || uploading.size > 0 || unsent.size > 0;
   if (now === dirty) return;
   dirty = now;
   post(dirtyMessage());
 }
 
 function readTitle(): void {
+  const was = titleDirty;
   titleDirty = /^\s*\*/.test(document.title);
+  if (titleDirty && !was) ledger.mark(ownFiles());
+  // The mark is gone: by a save, whose file is on its way by now, or it was never sent.
+  if (was && !titleDirty) for (const f of ownFiles()) if (ledger.written(f) && !uploading.has(f)) owe(f);
   update();
 }
 
@@ -186,24 +291,38 @@ export function showNotice(text: string, kind: "error" | "info" = "info", ms = 1
 
 /** The save sink starts uploading a file KiCad saved. */
 export function hostSaveStarted(path: string): void {
+  ledger.sending(path);
+  sent(path);
   uploading.set(path, (uploading.get(path) ?? 0) + 1);
+  post({ type: "saving", file: path });
   update();
 }
-function uploadEnded(path: string): void {
+/** True: it was older than a refused save of this file. */
+function uploadEnded(path: string): boolean {
   const n = (uploading.get(path) ?? 1) - 1;
   if (n > 0) uploading.set(path, n);
   else uploading.delete(path);
+  const old = outdatedUploads.get(path) ?? 0;
+  if (old > 1) outdatedUploads.set(path, old - 1);
+  else outdatedUploads.delete(path);
+  return old > 0;
 }
 
 /** A file reached the PDM (the save sink's PUT was committed). "saved" goes out as soon as the
  *  last upload of the save is confirmed: one save of KiCad can write several files (a schematic's
  *  sheets, the project file), uploaded side by side, and is said once, with all of them. */
 export function hostSaved(path: string): void {
-  uploadEnded(path);
-  failedSaves.delete(path);
-  blockedSaves.delete(path);
-  if (!savedFiles.includes(path)) savedFiles.push(path);
-  if (uploading.size > 0) return;
+  // Saved again meanwhile: the server has the one before. "Saved" is said of the last one.
+  if (uploadEnded(path) || ledger.written(path)) {
+    // Refused here, and said why; or it waits behind this one.
+    if (!failedSaves.has(path)) owe(path);
+  } else {
+    failedSaves.delete(path);
+    blockedSaves.delete(path);
+    if (!savedFiles.includes(path)) savedFiles.push(path);
+  }
+  if (uploading.size > 0 || unsent.size > 0) return;
+  if (!savedFiles.length) return update();
   const files = savedFiles;
   savedFiles = [];
   const was = dirty;
@@ -212,9 +331,10 @@ export function hostSaved(path: string): void {
   if (was !== dirty) post(dirtyMessage());
 }
 
-/** An upload the save sink gave up itself (a newer save of the same file replaced it). */
+/** An upload the save sink gave up itself: a newer save of the same file takes its place, or nothing does and it is unsaved. */
 export function hostSaveAborted(path: string): void {
   uploadEnded(path);
+  if (!uploading.has(path)) owe(path);
   update();
 }
 
@@ -222,18 +342,33 @@ export function hostSaveAborted(path: string): void {
  *  document stays unsaved, and the user is told "Not saved: …" (by the PDM page around the editor,
  *  or over the editor when it is open on its own). */
 export function hostSaveFailed(path: string, outcome: SaveOutcomeLike | unknown): void {
+  uploadEnded(path);
+  refused(path, outcome);
+}
+
+/** A save KiCad made that this editor could not even start to send (save-flow.ts onNotSaved): no upload of it
+ *  runs, and one of an earlier state that still does must not pass for it. */
+export function hostNotSaved(path: string, reason: string, code: string): void {
+  const older = uploading.get(path) ?? 0;
+  if (older) outdatedUploads.set(path, older);
+  refused(path, { kind: "error", message: reason, code });
+}
+
+function refused(path: string, outcome: SaveOutcomeLike | unknown): void {
   const o: SaveOutcomeLike =
     outcome && typeof outcome === "object" && typeof (outcome as SaveOutcomeLike).kind === "string"
       ? (outcome as SaveOutcomeLike)
       : { kind: "error", message: outcome instanceof Error ? outcome.message : String(outcome) };
-  const message = notSavedMessage(path, o);
-  uploadEnded(path);
-  failedSaves.set(path, message);
+  const message = notSavedMessage(path, o), because = whyNotSaved(o);
+  sent(path);
+  // What the editor didn't send never hides that a newer version is on the server, or that a save wasn't confirmed.
+  if (blockedSaves.has(path) && ["not-sent", "still-saving", "too-large-here", "unreadable", "no-memory"].includes(because.why)) return update();
+  failedSaves.set(path, { ...because, message });
   if (o.kind === "conflict" || o.kind === "unknown") blockedSaves.add(path);
   else blockedSaves.delete(path);
   dirty = true;
   if (embedded()) {
-    post({ type: "save-failed", file: path, message, kind: o.kind, ...(blockedSaves.size ? { blocked: [...blockedSaves] } : {}) });
+    post({ type: "save-failed", file: path, message, kind: o.kind, ...because, ...(o.code ? { code: o.code } : {}), ...(blockedSaves.size ? { blocked: [...blockedSaves] } : {}) });
     post(dirtyMessage());
   } else showNotice(message, "error", 30_000);
 }
@@ -271,7 +406,7 @@ function spaceMouse(data: { type?: unknown; d?: unknown; n?: unknown }): void {
   }
 }
 
-/** The blocked files (or, with none, the open one) as the editor holds them now, as browser downloads. */
+/** The files the server doesn't have (or, with none, the open one) as the editor holds them now, as browser downloads. */
 async function download(): Promise<void> {
   if (demoLocked()) {
     showNotice(DEMO_NOTICE);
@@ -279,7 +414,8 @@ async function download(): Promise<void> {
     return;
   }
   const FS = (window as unknown as { FS?: { readFile(p: string): Uint8Array } }).FS;
-  const files = blockedSaves.size ? [...blockedSaves] : [currentRoute().file].filter((f): f is string => !!f);
+  const refused = [...new Set([...blockedSaves, ...failedSaves.keys()])];
+  const files = refused.length ? refused : [currentRoute().file].filter((f): f is string => !!f);
   if (!FS || !locateFile || !files.length) {
     post({ type: "downloaded", files: [], error: "The editor can't hand out its files now." });
     return;
@@ -311,6 +447,8 @@ async function download(): Promise<void> {
   post({ type: "downloaded", files: done, ...(done.length ? {} : { error: "The file isn't in the editor's memory." }) });
 }
 
+/** For the unit tests (host-bridge-save.test.ts): the title changed. */
+export const _hostTitle = readTitle;
 /** For the unit tests (demo-lock.test.ts). */
 export const _hostDownload = download;
 
@@ -511,7 +649,11 @@ export function initHostBridge(): void {
     else if (data.type === "settle") settle.watch("ask", typeof data.id === "string" || typeof data.id === "number" ? data.id : undefined);
     else if (data.type === "tools") {
       void agentTools().then(
-        (tools) => post({ type: "tools", tools: demoLocked() ? demoToolSpecs(tools.toolSpecs()) : tools.toolSpecs() }),
+        async (tools) => {
+          // What its check can do goes along: the page waits, or draws a bar and goes on (agent-drc.ts Abilities).
+          const checks = await tools.checkAbilities();
+          post({ type: "tools", tools: demoLocked() ? demoToolSpecs(tools.toolSpecs()) : tools.toolSpecs(), checks });
+        },
         () => post({ type: "tools", tools: [], error: "The agent tools could not be loaded" }),
       );
     } else if (data.type === "call") {
@@ -538,6 +680,8 @@ export function initHostBridge(): void {
   });
 
   startStallWatchdog();
+  // The shared document comes after "ready", and another one with another file: listened to as soon as it is there.
+  setInterval(docMark, 1000);
   returnFocusOnPress();
 
   // The title: the <title> element's text, or a new <title> element.

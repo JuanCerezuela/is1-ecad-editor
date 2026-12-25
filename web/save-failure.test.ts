@@ -2,7 +2,7 @@
 //   node --test --import tsx scripts/is1-ecad/web/save-failure.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { notSavedMessage, statusOf } from "./save-failure.ts";
+import { notSavedMessage, SaveLedger, statusOf, whyNotSaved } from "./save-failure.ts";
 
 test("a save the PDM did not take: 'Not saved: …', with the reason, never silent", () => {
   assert.equal(statusOf("Save failed (413): pic_programmer.kicad_pcb"), 413);
@@ -23,4 +23,33 @@ test("a company library save the server refused: the reason in words, never its 
   assert.equal(saveRefusal(413, "<!DOCTYPE HTML><html>413</html>"), "too large for this server, HTTP 413");
   assert.equal(saveRefusal(403, "<!DOCTYPE HTML><html>Forbidden</html>"), "the server refused the request, HTTP 403");
   assert.equal(saveRefusal(403, '{"message":"read-only"}'), "read-only, HTTP 403");
+});
+
+test("why, for the page's own words: the server's answer, or the editor's for a save it didn't send", () => {
+  const why = (kind: string, message?: string) => whyNotSaved({ kind, message });
+  assert.deepEqual(why("not-committed", "Save failed (413): a.kicad_pcb"), { why: "too-large", status: 413 });
+  assert.equal(why("error", "the file is too large to save here (300 MB).").why, "too-large-here");
+  assert.equal(why("error", "an earlier save is still under way. Wait a moment and save again.").why, "still-saving");
+  assert.equal(why("error", "too many files are being saved at once. Wait a moment and save again.").why, "still-saving");
+  assert.equal(why("error", "the saved file could not be read. Save again.").why, "unreadable");
+  assert.equal(why("error", "the browser has not enough memory for it. Close other tabs and save again.").why, "no-memory");
+  assert.equal(why("not-sent").why, "not-sent");
+  assert.equal(why("not-committed", "Save failed (503): a").why, "busy");
+  assert.equal(why("unknown").why, "unconfirmed");
+  assert.match(notSavedMessage("d/a.kicad_pcb", { kind: "error", message: "the file is too large to save here (300 MB)." }), /too large for the editor to send.*download the file/);
+});
+
+test("the ledger: written after the document was changed, and not sent", () => {
+  const files: Record<string, string | null> = { a: "1", b: "1" };
+  const l = new SaveLedger((p) => files[p] ?? null);
+  assert.equal(l.written("a"), false, "nothing known of it");
+  l.mark(["a", "b", "new"]);
+  assert.equal(l.written("a"), false);
+  files.a = "2";
+  files.new = "1";
+  assert.deepEqual(["a", "b", "new"].map((p) => l.written(p)), [true, false, true]);
+  l.sending("a");
+  assert.equal(l.written("a"), false);
+  files.a = null;
+  assert.equal(l.written("a"), false, "it can't be told");
 });

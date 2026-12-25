@@ -267,8 +267,8 @@ export function zoneOf(node: SNode[], table: Map<string, string>): Zone {
   };
 }
 
-/** The board from its top-level items (the shared document's, or a .kicad_pcb file's). */
-export function boardOf(top: SNode[][], table: Map<string, string>, copperLayers: string[] = []): Board {
+/** The board from its top-level items (the shared document's, one at a time, or a .kicad_pcb file's). */
+export function boardOf(top: Iterable<SNode[]>, table: Map<string, string>, copperLayers: string[] = []): Board {
   const b: Board = { footprints: [], tracks: [], vias: [], zones: [], nets: [], copperLayers };
   const nets = new Set<string>(table.values());
   for (const n of top) {

@@ -1,0 +1,1196 @@
+--- a/wasm/bindings/is1_agent_common.h
++++ b/wasm/bindings/is1_agent_common.h
+@@ -67,6 +67,7 @@
+ struct STORE
+ {
+     int                        next = 0;
++    int                        keep = 0;     // a running background check: never thrown out
+     std::map<int, std::string> results;
+ };
+ 
+@@ -92,7 +93,7 @@
+     s.results[id] = R"({"status":"queued"})";
+ 
+     while( s.results.size() > 32 )
+-        s.results.erase( s.results.begin() );
++        s.results.erase( s.results.begin()->first == s.keep ? std::next( s.results.begin() ) : s.results.begin() );
+ 
+     return id;
+ }
+--- a/wasm/bindings/is1_agent_pcb.h
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -39,6 +39,9 @@
+ #include <drc/drc_engine.h>
+ #include <drc/drc_item.h>
+ #include <drc/drc_report.h>
++#include <drc/drc_test_provider.h>
++#include <pcb_marker.h>
++#include <project/project_file.h>
+ #include <exporters/place_file_exporter.h>
+ #include <footprint.h>
+ #include <io/io_mgr.h>
+@@ -129,6 +132,73 @@
+ 
+ // ── reads ──────────────────────────────────────────────────────────────────────────────────
+ 
++// What is on the board after a check, as KiCad's own report.
++inline json drcReport( PCB_EDIT_FRAME* fr, int aOperation, bool parity, const json& parityProblem )
++{
++    BOARD* board = fr->GetBoard();
++    const int severities = RPT_SEVERITY_ERROR | RPT_SEVERITY_WARNING | RPT_SEVERITY_EXCLUSION;
++    auto markers = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_DRC,
++                                                         MARKER_BASE::MARKER_DRAWING_SHEET );
++    auto ratsnest = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_RATSNEST );
++    auto parityItems = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_PARITY );
++    markers->SetSeverities( severities );
++    ratsnest->SetSeverities( severities );
++    parityItems->SetSeverities( severities );
++
++    const wxString path = outDir( aOperation ) + wxS( "/drc.json" );
++    DRC_REPORT     writer( board, EDA_UNITS::MM, markers, ratsnest, parityItems );
++
++    if( !writer.WriteJsonReport( path ) )
++        return fail( "FAILED", "KiCad could not write the DRC report" );
++
++    json report = json::parse( readText( path ), nullptr, false );
++
++    if( report.is_discarded() )
++        return fail( "FAILED", "KiCad's DRC report could not be read" );
++
++    int errors = 0, warnings = 0, excluded = 0;
++
++    for( const char* key : { "violations", "unconnected_items", "schematic_parity" } )
++        countViolations( report.value( key, json::array() ), errors, warnings, excluded );
++
++    json out{ { "kind", "drc" },
++              { "summary", summary( errors, warnings, excluded ) },
++              { "counts", { { "violations", report.value( "violations", json::array() ).size() },
++                            { "unconnected_items", report.value( "unconnected_items", json::array() ).size() },
++                            { "schematic_parity", report.value( "schematic_parity", json::array() ).size() } } },
++              { "parity_checked", parity },
++              { "report", report } };
++
++    if( !parityProblem.is_null() )
++        out["parity_problem"] = parityProblem.value( "error", "" );
++
++    return done( out );
++}
++
++// The one test that needs the footprint libraries, which are loaded in the page.
++inline void drcLibraries( DRC_ENGINE* aEngine, std::vector<PCB_MARKER*>& aMarkers )
++{
++    aEngine->SetProgressReporter( nullptr );
++    aEngine->SetViolationHandler(
++            [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
++                 const std::function<void( PCB_MARKER* )>& aPathGenerator )
++            {
++                PCB_MARKER* marker = new PCB_MARKER( aItem, aPos, aLayer );
++                aPathGenerator( marker );
++                aMarkers.push_back( marker );
++            } );
++
++    for( DRC_TEST_PROVIDER* provider : aEngine->GetTestProviders() )
++    {
++        if( provider->GetName() == wxS( "library_parity" ) )
++            provider->RunTests( EDA_UNITS::MM );
++    }
++
++    aEngine->ClearViolationHandler();
++}
++
++constexpr int DRC_PHASES = 45;      // KiCad's phases and ours, counted; the bar's length only
++
+ // DRC as DRC_TOOL::RunTests and PCBNEW_JOBS_HANDLER::JobExportDrc run it.
+ inline json drc( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+ {
+@@ -189,43 +259,7 @@
+     fr->ResolveDRCExclusions( false );
+     fr->GetCanvas()->Refresh();
+ 
+-    const int severities = RPT_SEVERITY_ERROR | RPT_SEVERITY_WARNING | RPT_SEVERITY_EXCLUSION;
+-    auto markers = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_DRC,
+-                                                         MARKER_BASE::MARKER_DRAWING_SHEET );
+-    auto ratsnest = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_RATSNEST );
+-    auto parityItems = std::make_shared<DRC_ITEMS_PROVIDER>( board, MARKER_BASE::MARKER_PARITY );
+-    markers->SetSeverities( severities );
+-    ratsnest->SetSeverities( severities );
+-    parityItems->SetSeverities( severities );
+-
+-    const wxString path = outDir( aOperation ) + wxS( "/drc.json" );
+-    DRC_REPORT     writer( board, EDA_UNITS::MM, markers, ratsnest, parityItems );
+-
+-    if( !writer.WriteJsonReport( path ) )
+-        return fail( "FAILED", "KiCad could not write the DRC report" );
+-
+-    json report = json::parse( readText( path ), nullptr, false );
+-
+-    if( report.is_discarded() )
+-        return fail( "FAILED", "KiCad's DRC report could not be read" );
+-
+-    int errors = 0, warnings = 0, excluded = 0;
+-
+-    for( const char* key : { "violations", "unconnected_items", "schematic_parity" } )
+-        countViolations( report.value( key, json::array() ), errors, warnings, excluded );
+-
+-    json out{ { "kind", "drc" },
+-              { "summary", summary( errors, warnings, excluded ) },
+-              { "counts", { { "violations", report.value( "violations", json::array() ).size() },
+-                            { "unconnected_items", report.value( "unconnected_items", json::array() ).size() },
+-                            { "schematic_parity", report.value( "schematic_parity", json::array() ).size() } } },
+-              { "parity_checked", parity },
+-              { "report", report } };
+-
+-    if( !parityProblem.is_null() )
+-        out["parity_problem"] = parityProblem.value( "error", "" );
+-
+-    return done( out );
++    return drcReport( fr, aOperation, parity, parityProblem );
+ }
+ 
+ inline json boardStats( PCB_EDIT_FRAME* fr, const json& aReq )
+@@ -1158,6 +1192,17 @@
+ namespace pcb
+ {
+ 
++} // namespace pcb
++} // namespace is1_agent
++
++#include "is1_settings_state.h"
++#include "is1_drc_worker.h"
++
++namespace is1_agent
++{
++namespace pcb
++{
++
+ inline std::string call( std::string aJson )
+ {
+     const json req = json::parse( aJson, nullptr, false );
+@@ -1174,6 +1219,22 @@
+         return dump( refuse( "BUSY", "The editor is opening a file: try again in a moment" ) );
+ 
+     const std::string op = req["op"].get<std::string>();
++    const bool        background = is1DrcHasWorker();
++
++    if( op == "capabilities" )
++    {
++        const int asked = begin();
++        finish( asked, done( json{ { "drc", { { "background", background }, { "cancel", background }, { "progress", background } } },
++                                   { "settings", true } } ) );
++        return dump( json{ { "ok", true }, { "operation", asked } } );
++    }
++
++    if( op == "drc_cancel" )
++        return dump( drcCancel( req ) );
++
++    if( op == "drc" && background )
++        return dump( drcBackground( fr, req ) );
++
+     const int         id = begin();
+ 
+     if( op == "drc" )
+@@ -1221,6 +1282,9 @@
+ EMSCRIPTEN_BINDINGS( is1_agent_pcb )
+ {
+     emscripten::function( "is1PcbAgentCall", &is1_agent::pcb::call );
++    emscripten::function( "is1PcbSettingsState", &is1_agent::pcb::settingsState );
++    emscripten::function( "is1PcbDrcEvent", &is1_agent::pcb::drcEvent );
++    emscripten::function( "is1PcbDrcTick", &is1_agent::pcb::drcTick );
+     emscripten::function( "is1PcbAgentStatus", &is1_agent::status );
+     emscripten::function( "is1PcbAgentVersion", &is1_agent::version );
+ }
+--- /dev/null
++++ b/wasm/bindings/is1_drc_worker.h
+@@ -0,0 +1,438 @@
++/*
++ * iS1: the design rules check in a worker, on a copy of the board (wasm/occ-service/is1_occ_drc.h).
++ * Included by is1_agent_pcb.h after drcReport(). The page keeps drawing, and the board may be changed.
++ *
++ *   start()   main stack: hand over what is still queued for the shared document, copy, start the worker
++ *   event()   from the page: progress, or the end; only stores or queues, never works on the page's stack
++ *   apply()   main stack: the markers on the board, the libraries' comparison, the report
++ *
++ * One run at a time. A run ended by drc_cancel leaves the board as it is and is never a result.
++ */
++#pragma once
++
++#include <board.h>
++#include <confirm.h>
++#include <utility>
++#include <widgets/progress_reporter_base.h>
++#include <wx/wasm/private/yieldwait.h>
++
++EM_JS( int, is1DrcStart, ( int aRun, const char* aBoardPath, const char* aRequest ), {
++    const worker = globalThis.is1DrcWorker;
++
++    if( !worker )
++        return 0;
++
++    const board = FS.readFile( UTF8ToString( aBoardPath ) );
++    const request = JSON.parse( UTF8ToString( aRequest ) );
++    worker.start( aRun, board, request, ( event ) => Module.is1PcbDrcEvent( aRun, JSON.stringify( event ) ) );
++    return 1;
++} );
++
++EM_JS( void, is1DrcStop, ( int aRun ), {
++    globalThis.is1DrcWorker?.cancel( aRun );
++} );
++
++EM_JS( int, is1DrcHasWorker, (), {
++    return globalThis.is1DrcWorker ? 1 : 0;
++} );
++
++namespace is1_agent
++{
++namespace pcb
++{
++
++inline double nowMs()
++{
++    return double( std::chrono::duration_cast<std::chrono::milliseconds>(
++                           std::chrono::system_clock::now().time_since_epoch() ).count() );
++}
++
++// Every change of the board's items, other people's too: a commit tells its board's listeners.
++class DRC_CHANGES : public BOARD_LISTENER
++{
++public:
++    int  count = 0;
++    bool own = false;       // while the check itself puts its markers on the board
++
++    void OnBoardItemAdded( BOARD&, BOARD_ITEM* i ) override { one( i ); }
++    void OnBoardItemsAdded( BOARD&, std::vector<BOARD_ITEM*>& v ) override { many( v ); }
++    void OnBoardItemRemoved( BOARD&, BOARD_ITEM* i ) override { one( i ); }
++    void OnBoardItemsRemoved( BOARD&, std::vector<BOARD_ITEM*>& v ) override { many( v ); }
++    void OnBoardItemChanged( BOARD&, BOARD_ITEM* i ) override { one( i ); }
++    void OnBoardItemsChanged( BOARD&, std::vector<BOARD_ITEM*>& v ) override { many( v ); }
++    void OnBoardNetSettingsChanged( BOARD& ) override { ++count; }
++    void OnBoardCompositeUpdate( BOARD&, std::vector<BOARD_ITEM*>& a, std::vector<BOARD_ITEM*>& d,
++                                 std::vector<BOARD_ITEM*>& c ) override { many( a ); many( d ); many( c ); }
++
++private:
++    void one( BOARD_ITEM* aItem )
++    {
++        if( !own && aItem && aItem->Type() != PCB_MARKER_T )
++            ++count;
++    }
++
++    void many( std::vector<BOARD_ITEM*>& aItems )
++    {
++        for( BOARD_ITEM* item : aItems )
++            one( item );
++    }
++};
++
++struct DRC_RUN
++{
++    int         id = 0;             // the operation; 0: none runs
++    BOARD*      board = nullptr;
++    json        request, parityProblem, status;
++    bool        parity = false;
++    double      copiedAt = 0;
++    int         token = 0;          // KiCad's own dialog waits here for news (is1DrcInBackground)
++    std::string phase;              // the news: what runs, its share in percent (-1: not known)
++    int         index = 0;
++    double      percent = -1;
++    std::string settings;           // settingsState() of the copy
++    DRC_CHANGES changes;
++};
++
++inline DRC_RUN& drcRun()
++{
++    static DRC_RUN r;
++    return r;
++}
++
++inline void drcWake()
++{
++    if( const int token = std::exchange( drcRun().token, 0 ) )
++        wxWasmResolveWait( token, 1 );
++}
++
++inline void drcEnd( const json& aResult )
++{
++    DRC_RUN& r = drcRun();
++
++    if( r.board && pcbFrame() && pcbFrame()->GetBoard() == r.board )
++        r.board->RemoveListener( &r.changes );
++
++    json out = aResult;
++    out["run_id"] = r.id;
++
++    if( r.copiedAt )
++        out["copied_at"] = r.copiedAt;
++
++    store().keep = 0;
++    finish( r.id, out );
++    r.id = 0;
++    r.board = nullptr;
++    drcWake();
++}
++
++inline void drcProgress( const json& aEvent )
++{
++    DRC_RUN& r = drcRun();
++    json     s{ { "status", "running" }, { "run_id", r.id }, { "phase", aEvent.value( "phase", std::string() ) },
++                { "phase_index", aEvent.value( "index", 0 ) }, { "phase_count", DRC_PHASES } };
++
++    if( aEvent.contains( "percent" ) && aEvent["percent"].is_number() )
++        s["percent"] = aEvent["percent"];
++
++    if( r.copiedAt )
++        s["copied_at"] = r.copiedAt;
++
++    finish( r.id, s );
++    r.phase = s["phase"];
++    r.index = s["phase_index"];
++    r.percent = s.value( "percent", -1.0 );
++    drcWake();
++}
++
++inline std::string fileText( const wxString& aPath )
++{
++    return wxFileName::FileExists( aPath ) ? readText( aPath ) : std::string();
++}
++
++inline void drcStart( PCB_EDIT_FRAME* fr )
++{
++    DRC_RUN& r = drcRun();
++    BOARD*   board = fr->GetBoard();
++    json     ask{ { "allTrackErrors", r.request.value( "all_track_errors", false ) } };
++
++    drcProgress( { { "phase", "Loading the board" }, { "index", 0 } } );
++
++    if( r.request.value( "refill_zones", false ) )
++    {
++        if( PCBJAM_READ_ONLY::IsReadOnly() )
++            return drcEnd( fail( "READ_ONLY", "Zones cannot be refilled in a read-only session: run without refill_zones" ) );
++
++        if( ZONE_FILLER_TOOL* filler = fr->GetToolManager()->GetTool<ZONE_FILLER_TOOL>() )
++            filler->FillAllZones( fr );
++    }
++
++    if( r.request.value( "parity", true ) )
++    {
++        // The schematic lives in the page: only its netlist goes to the worker.
++        NETLIST     netlist;
++        std::string payload;
++        const auto  id = r.id;
++        const json  problem = fetchNetlist( fr, netlist );
++
++        // Loading the schematic lets other calls in: a Cancel, or a new run after it.
++        if( r.id != id )
++            return;
++
++        r.parityProblem = problem;
++        r.parity = r.parityProblem.is_null();
++
++        if( r.parity )
++        {
++            fr->Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_NETLIST, payload, fr );
++            ask["netlist"] = payload;
++        }
++    }
++
++    ask["parity"] = r.parity;
++
++    if( g_flushScheduled )
++        flushDiff();
++
++    board->RecordDRCExclusions();
++    board->AddListener( &r.changes );
++    r.board = board;
++    r.changes.count = 0;
++    r.settings = settingsState();
++
++    const wxString path = wxS( "/tmp/is1_drc_copy.kicad_pcb" );
++    PCB_IO_KICAD_SEXPR().SaveBoard( path, board );
++    r.copiedAt = nowMs();
++    ask["project"] = fr->Prj().GetProjectFile().SerializeToString();
++    ask["rules"] = fileText( fr->GetDesignRulesPath() );
++
++    drcProgress( { { "phase", "Loading the board" }, { "index", 0 } } );      // with copied_at now
++
++    const bool started = is1DrcStart( r.id, path.utf8_str(), dump( ask ).c_str() );
++    wxRemoveFile( path );
++
++    if( !started )
++        drcEnd( fail( "FAILED", "The background check could not be started" ) );
++}
++
++inline void drcApply( PCB_EDIT_FRAME* fr, const json& aMarkers )
++{
++    DRC_RUN& r = drcRun();
++    BOARD*   board = fr->GetBoard();
++
++    if( board != r.board )
++        return drcEnd( fail( "CLOSED", "Another board was opened during the check" ) );
++
++    std::shared_ptr<DRC_ENGINE> engine = board->GetDesignSettings().m_DRCEngine;
++    BOARD_COMMIT                commit( fr );
++    std::vector<PCB_MARKER*>    markers;
++
++    // The libraries' comparison first: until all is known the board keeps its last markers.
++    drcProgress( { { "phase", "Checking board footprints against library..." }, { "index", DRC_PHASES } } );
++    drcLibraries( engine.get(), markers );
++    r.changes.own = true;
++    board->DeleteMARKERs( true, true );
++
++    for( const json& m : aMarkers )
++    {
++        std::shared_ptr<DRC_ITEM> item = DRC_ITEM::Create( m.value( "code", 0 ) );
++
++        if( !item )
++            continue;
++
++        std::vector<KIID> ids;
++
++        for( const json& id : m["ids"] )
++            ids.push_back( KIID( wx( id.get<std::string>() ) ) );
++
++        item->SetItems( ids );
++        item->SetErrorMessage( wx( m.value( "message", std::string() ) ) );
++        PCB_MARKER* marker = new PCB_MARKER( item, VECTOR2I( m.value( "x", 0 ), m.value( "y", 0 ) ), m.value( "layer", 0 ) );
++        const json  path = m.value( "path", json::array() );
++
++        if( path.size() == 4 )
++            marker->SetPath( {}, VECTOR2I( path[0], path[1] ), VECTOR2I( path[2], path[3] ) );
++
++        markers.push_back( marker );
++    }
++
++    for( PCB_MARKER* marker : markers )
++        commit.Add( marker );
++
++    commit.Push( _( "DRC" ), SKIP_UNDO | SKIP_SET_DIRTY );
++    fr->ResolveDRCExclusions( false );
++    fr->GetCanvas()->Refresh();
++    r.changes.own = false;
++
++    json out = drcReport( fr, r.id, r.parity, r.parityProblem );
++    out["outdated"] = r.changes.count > 0 || settingsState() != r.settings;
++    drcEnd( out );
++}
++
++// The answer to op "drc" in the background; null when this editor has no worker for it.
++inline json drcBackground( PCB_EDIT_FRAME* fr, const json& aReq )
++{
++    DRC_RUN& r = drcRun();
++    DRC_TOOL* tool = fr->GetToolManager()->GetTool<DRC_TOOL>();
++
++    if( r.id )
++    {
++        json busy = refuse( "BUSY", "A design rules check is already running" );
++        busy["run_id"] = r.id;
++        return busy;
++    }
++
++    if( tool && tool->IsDRCRunning() )
++        return refuse( "BUSY", "KiCad's DRC is already running: wait for it" );
++
++    r = DRC_RUN();
++    r.request = aReq;
++    r.id = begin();
++    store().keep = r.id;            // stays in the table however many operations come meanwhile
++
++    const int id = r.id;
++    fr->CallAfter( [fr, id]()
++                   {
++                       if( drcRun().id != id )
++                           return;
++
++                       json failed = run( [fr]() { drcStart( fr ); return json(); } );
++
++                       if( !failed.is_null() && drcRun().id == id )
++                           drcEnd( failed );
++                   } );
++
++    return json{ { "ok", true }, { "operation", id }, { "run_id", id } };
++}
++
++inline json drcCancel( const json& aReq )
++{
++    DRC_RUN&  r = drcRun();
++    const int id = aReq.value( "run_id", r.id );
++
++    if( !id || id != r.id )
++        return json{ { "ok", true }, { "run_id", id }, { "status", json::parse( status( id ) ).value( "status", "" ) } };
++
++    is1DrcStop( id );
++    drcEnd( json{ { "status", "cancelled" } } );
++    return json{ { "ok", true }, { "run_id", id }, { "status", "cancelled" } };
++}
++
++inline void drcEvent( int aRun, std::string aJson )
++{
++    if( drcRun().id != aRun )       // cancelled meanwhile
++        return;
++
++    json event = json::parse( aJson, nullptr, false );
++
++    if( event.is_discarded() || event.contains( "phase" ) )
++        return event.is_discarded() ? void() : drcProgress( event );
++
++    PCB_EDIT_FRAME* fr = pcbFrame();
++
++    if( !event.value( "ok", false ) || !fr )
++        return drcEnd( fail( event.value( "code", std::string( "FAILED" ) ) == "NO_MEMORY" ? "NO_MEMORY" : "FAILED",
++                             event.value( "report", std::string( "The check ended without an answer" ) ) ) );
++
++    // On the event loop's main stack, and not in the middle of someone's change.
++    onMain( fr, 0, [fr, aRun, event]()
++            {
++                if( drcRun().id == aRun )
++                {
++                    json failed = run( [&]() { drcApply( fr, json::parse( event["markers"].get<std::string>() ) ); return json(); } );
++
++                    if( !failed.is_null() && drcRun().id == aRun )
++                        drcEnd( failed );
++                }
++
++                return json();
++            } );
++}
++
++// A look every 200 ms, so Cancel in KiCad's dialog works in a step that tells nothing.
++inline void drcTick( int aRun )
++{
++    if( drcRun().id == aRun )
++        drcWake();
++}
++
++} // namespace pcb
++} // namespace is1_agent
++
++EM_JS( void, is1DrcTickSoon, ( int aRun ), {
++    setTimeout( () => Module.is1PcbDrcTick( aRun ), 200 );
++} );
++
++// KiCad's own dialog (Inspect > Design Rules Checker): the same check in the same worker. Declared weak in
++// pcbnew/tools/drc_tool.cpp, which checks on the page's thread when this says false.
++bool is1DrcInBackground( PCB_EDIT_FRAME* aFrame, PROGRESS_REPORTER* aReporter, bool aAllTrackErrors, bool aParity,
++                         bool* aParityDone )
++{
++    using namespace is1_agent;
++    using namespace is1_agent::pcb;
++
++    if( !is1DrcHasWorker() )
++        return false;
++
++    DRC_RUN& r = drcRun();
++
++    if( r.id )
++        drcCancel( json{ { "run_id", r.id } } );    // the page's check: the user asks for this one now
++
++    r = DRC_RUN();
++    r.request = json{ { "parity", aParity }, { "all_track_errors", aAllTrackErrors } };
++    const int id = r.id = begin();
++    store().keep = id;
++
++    json failed = run( [aFrame]() { drcStart( aFrame ); return json(); } );
++
++    if( !failed.is_null() && drcRun().id == id )
++        drcEnd( failed );
++
++    int shown = -1;
++
++    while( drcRun().id == id )
++    {
++        const int token = r.token = wxWasmBeginWait( "drc" );
++
++        if( token <= 0 )
++        {
++            drcCancel( json{ { "run_id", id } } );
++            return false;
++        }
++
++        is1DrcTickSoon( id );
++        wxWasmYieldUntil( token );
++
++        if( drcRun().id != id )
++            break;
++
++        if( r.index != shown )
++        {
++            shown = r.index;
++            aReporter->AdvancePhase( wx( r.phase ) );
++        }
++
++        if( r.percent >= 0 )
++            aReporter->SetCurrentProgress( r.percent / 100.0 );
++
++        if( !aReporter->KeepRefreshing( false ) )
++        {
++            drcCancel( json{ { "run_id", id } } );
++            return true;
++        }
++    }
++
++    const json end = json::parse( status( id ), nullptr, false );
++
++    if( end.is_discarded() || end.value( "status", std::string() ) != "done" )
++        return false;
++
++    *aParityDone = end.value( "parity_checked", false );
++
++    // The rest is checked; why the schematic wasn't compared, said once, as KiCad's own run does.
++    if( aParity && !*aParityDone )
++        DisplayErrorMessage( aFrame, _( "The board was not compared with the schematic." ),
++                             wx( end.value( "parity_problem", std::string() ) ) );
++
++    return true;
++}
+--- /dev/null
++++ b/wasm/bindings/is1_settings_state.h
+@@ -0,0 +1,161 @@
++/*
++ * iS1: Module.is1PcbSettingsState(): a short string that changes whenever a setting that the design rules
++ * check reads from the project changes, saved or not. Only reads: KiCad's own writers (FormatAsString,
++ * Store) would mark the project as changed. Not drc_exclusions: a check rewrites them itself.
++ */
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++
++#include <project/component_class_settings.h>
++#include <project/tuning_profiles.h>
++
++namespace is1_agent
++{
++namespace pcb
++{
++
++class SETTINGS_HASH
++{
++public:
++    void bytes( const void* aData, size_t aLen )
++    {
++        const auto* p = static_cast<const unsigned char*>( aData );
++
++        for( size_t i = 0; i < aLen; ++i )
++            m_hash = ( m_hash ^ p[i] ) * 1099511628211ull;
++    }
++
++    void n( double aValue ) { bytes( &aValue, sizeof( aValue ) ); }
++
++    void s( const wxString& aText )
++    {
++        n( double( aText.length() ) );      // "ab","c" isn't "a","bc"
++        const auto text = aText.utf8_str();
++        bytes( text.data(), text.length() );
++    }
++
++    std::string text() const { return std::to_string( m_hash ); }
++
++private:
++    uint64_t m_hash = 14695981039346656037ull;
++};
++
++inline void hashClass( SETTINGS_HASH& h, const NETCLASS& c )
++{
++    h.s( c.GetName() );
++
++    for( const std::optional<int>& v : { c.GetClearanceOpt(), c.GetTrackWidthOpt(), c.GetViaDiameterOpt(), c.GetViaDrillOpt(),
++                                         c.GetuViaDiameterOpt(), c.GetuViaDrillOpt(), c.GetDiffPairWidthOpt(),
++                                         c.GetDiffPairGapOpt(), c.GetDiffPairViaGapOpt() } )
++    {
++        h.n( v ? 1 : 0 );
++        h.n( v.value_or( 0 ) );
++    }
++
++    h.n( c.GetPriority() );
++    h.s( c.GetTuningProfile() );
++}
++
++inline std::string settingsState()
++{
++    PCB_EDIT_FRAME* fr = pcbFrame();
++
++    if( !fr || !fr->GetBoard() )
++        return "";
++
++    const BOARD_DESIGN_SETTINGS& b = fr->GetBoard()->GetDesignSettings();
++    PROJECT_FILE&                p = fr->Prj().GetProjectFile();
++    SETTINGS_HASH                h;
++
++    for( double v : { double( b.m_MinClearance ), double( b.m_MinGrooveWidth ), double( b.m_MinConn ), double( b.m_TrackMinWidth ),
++                      double( b.m_ViasMinAnnularWidth ), double( b.m_ViasMinSize ), double( b.m_MinThroughDrill ),
++                      double( b.m_MicroViasMinSize ), double( b.m_MicroViasMinDrill ), double( b.m_CopperEdgeClearance ),
++                      double( b.m_HoleClearance ), double( b.m_HoleToHoleMin ), double( b.m_SilkClearance ),
++                      double( b.m_MinResolvedSpokes ), double( b.m_MinSilkTextHeight ), double( b.m_MinSilkTextThickness ),
++                      double( b.m_ZoneKeepExternalFillets ), double( b.m_MaxError ), double( b.m_SolderMaskExpansion ),
++                      double( b.m_SolderMaskMinWidth ), double( b.m_SolderMaskToCopperClearance ), double( b.m_SolderPasteMargin ),
++                      b.m_SolderPasteMarginRatio, double( b.m_AllowSoldermaskBridgesInFPs ), double( b.m_UseHeightForLengthCalcs ) } )
++        h.n( v );
++
++    for( const auto& [code, severity] : b.m_DRCSeverities )
++    {
++        h.n( code );
++        h.n( severity );
++    }
++
++    if( const std::shared_ptr<NET_SETTINGS> nets = b.m_NetSettings )
++    {
++        if( nets->GetDefaultNetclass() )
++            hashClass( h, *nets->GetDefaultNetclass() );
++
++        for( const auto& [name, netclass] : nets->GetNetclasses() )
++            hashClass( h, *netclass );
++
++        for( const auto& [net, classes] : nets->GetNetclassLabelAssignments() )
++        {
++            h.s( net );
++
++            for( const wxString& name : classes )
++                h.s( name );
++        }
++
++        for( const auto& [matcher, name] : nets->GetNetclassPatternAssignments() )
++        {
++            h.s( matcher->GetPattern() );
++            h.s( name );
++        }
++    }
++
++    if( const std::shared_ptr<COMPONENT_CLASS_SETTINGS> classes = p.ComponentClassSettings() )
++    {
++        h.n( classes->GetEnableSheetComponentClasses() );
++
++        for( const COMPONENT_CLASS_ASSIGNMENT_DATA& a : classes->GetComponentClassAssignments() )
++        {
++            h.s( a.GetComponentClass() );
++            h.n( double( a.GetConditionsOperator() ) );
++
++            for( const auto& [type, one, two] : a.GetConditions() )
++            {
++                h.n( double( type ) );
++                h.s( one );
++                h.s( two );
++            }
++        }
++    }
++
++    if( const std::shared_ptr<TUNING_PROFILES> profiles = p.TuningProfileParameters() )
++    {
++        for( const TUNING_PROFILE& t : profiles->GetTuningProfiles() )
++        {
++            h.s( t.m_ProfileName );
++            h.n( double( t.m_Type ) );
++            h.n( t.m_TargetImpedance );
++            h.n( t.m_EnableTimeDomainTuning );
++            h.n( t.m_ViaPropagationDelay );
++
++            for( const DELAY_PROFILE_TRACK_PROPAGATION_ENTRY& e : t.m_TrackPropagationEntries )
++                for( int v : { int( e.GetSignalLayer() ), int( e.GetTopReferenceLayer() ), int( e.GetBottomReferenceLayer() ),
++                               e.GetWidth(), e.GetDiffPairGap(), e.GetDelay( true ) } )
++                    h.n( v );
++
++            for( const DELAY_PROFILE_VIA_OVERRIDE_ENTRY& e : t.m_ViaOverrides )
++                for( int v : { int( e.m_SignalLayerFrom ), int( e.m_SignalLayerTo ), int( e.m_ViaLayerFrom ),
++                               int( e.m_ViaLayerTo ), e.m_Delay } )
++                    h.n( v );
++        }
++    }
++
++    for( const auto& [name, value] : p.m_TextVars )
++    {
++        h.s( name );
++        h.s( value );
++    }
++
++    return h.text();
++}
++
++} // namespace pcb
++} // namespace is1_agent
+--- a/wasm/bindings/pcbnew_embind.cpp
++++ b/wasm/bindings/pcbnew_embind.cpp
+@@ -12,6 +12,7 @@
+ #ifdef __EMSCRIPTEN__
+ #include <emscripten.h>
+ #include <emscripten/bind.h>
++#include <confirm.h>
+ #include <board.h>
+ #include <board_commit.h>
+ #include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
+@@ -4389,8 +4390,31 @@
+ // unannotated symbols are refused here instead. Null on success, else the failure.
+ static json fetchNetlist( PCB_EDIT_FRAME* fr, NETLIST& aNetlist )
+ {
+-    if( fr->TestStandalone() <= 0 )
+-        return updateFailure( "NO_SCHEMATIC", "The project's schematic could not be loaded" );
++    // iS1: a project with only the board. TestStandalone would say so in a message box, which nobody
++    // sees behind a call of the page's or the agent's, and wait for its OK for ever.
++    wxFileName sch( fr->Prj().GetProjectPath(), fr->Prj().GetProjectName(), FILEEXT::KiCadSchematicFileExtension );
++
++    if( !sch.FileExists() )
++    {
++        sch.SetExt( FILEEXT::LegacySchematicFileExtension );
++
++        if( !sch.FileExists() )
++            return updateFailure( "NO_SCHEMATIC", "The project has no schematic for this board" );
++    }
++
++    // A schematic KiCad can't read says so in a box of the hidden schematic window: into the answer instead.
++    // (After it KiCad would go on with an empty schematic, and everything on the board would be a finding.)
++    std::vector<wxString> errors;
++
++    {
++        COLLECT_ERROR_MESSAGES collect( fr->Kiway().Player( FRAME_SCH, true ), errors );
++
++        if( fr->TestStandalone() <= 0 && errors.empty() )
++            return updateFailure( "NO_SCHEMATIC", "The project's schematic could not be loaded" );
++    }
++
++    if( !errors.empty() )
++        return updateFailure( "SCHEMATIC_UNREADABLE", toUtf8( errors.front() ) );
+ 
+     std::string payload;
+     fr->Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_NETLIST, payload, fr );
+--- /dev/null
++++ b/wasm/occ-service/is1_occ_drc.h
+@@ -0,0 +1,207 @@
++/*
++ * iS1: KiCad's design rules check in the 3D service's worker, so the page never stands still for it.
++ * Included by occ_service_main.cpp (its helpers writeFile/readFile and the headless PGM).
++ *
++ *   occDrc({ board, project, rules, netlist, units, allTrackErrors, parity, phases })
++ *       -> { ok, report, markers }   markers: JSON text, see below
++ *
++ * The board is a copy: nothing here can change the page's. The page puts the markers on its own board
++ * (is1_drc_worker.h) and compares the footprints with their libraries itself: the libraries live there.
++ * Progress: postMessage({ drc: { phase, index, percent } }) from inside the running check, at most 10
++ * a second. Cancel: the page ends this worker; no flag to look at, so it works at any moment.
++ */
++#pragma once
++
++#include <emscripten.h>
++
++#include <chrono>
++#include <mutex>
++
++#include <widgets/progress_reporter_base.h>
++#include <drc/drc_engine.h>
++#include <drc/drc_item.h>
++#include <board_design_settings.h>
++#include <layer_ids.h>
++#include <lset.h>
++#include <pcb_marker.h>
++#include <properties/property_mgr.h>
++#include <project/project_file.h>
++#include <netlist_reader/netlist_reader.h>
++#include <netlist_reader/pcb_netlist.h>
++#include <richio.h>
++
++EM_JS( void, is1DrcPost, ( const char* aPhase, int aIndex, int aPercent ), {
++    postMessage( { drc: { phase: UTF8ToString( aPhase ), index: aIndex, percent: aPercent < 0 ? undefined : aPercent } } );
++} );
++
++namespace
++{
++
++class IS1_DRC_PROGRESS : public PROGRESS_REPORTER_BASE
++{
++public:
++    IS1_DRC_PROGRESS() : PROGRESS_REPORTER_BASE( 1 ) {}
++
++    void AdvancePhase( const wxString& aMessage ) override
++    {
++        PROGRESS_REPORTER_BASE::AdvancePhase( aMessage );
++        m_phaseName = aMessage;
++        ++m_index;
++        send( -1 );
++    }
++
++private:
++    // Called by KeepRefreshing() on the checking thread only (never from the pool's threads).
++    bool updateUI() override
++    {
++        const auto now = std::chrono::steady_clock::now();
++
++        if( now - m_last >= std::chrono::milliseconds( 100 ) )
++        {
++            const int max = m_maxProgress.load();
++            send( max > 0 ? std::clamp( int( 100.0 * m_progress.load() / max ), 0, 100 ) : -1 );
++        }
++
++        return true;
++    }
++
++    void send( int aPercent )
++    {
++        m_last = std::chrono::steady_clock::now();
++        is1DrcPost( m_phaseName.utf8_str(), m_index, aPercent );
++    }
++
++    wxString                              m_phaseName;
++    int                                   m_index = 0;
++    std::chrono::steady_clock::time_point m_last;
++};
++
++
++emscripten::val occDrc( emscripten::val aReq )
++{
++    emscripten::val ret = emscripten::val::object();
++    ret.set( "ok", false );
++
++    auto text = [&]( const char* aKey )
++    {
++        emscripten::val v = aReq[aKey];
++        return v.isString() ? v.as<std::string>() : std::string();
++    };
++    auto flag = [&]( const char* aKey )
++    {
++        emscripten::val v = aReq[aKey];
++        return v.isTrue();
++    };
++
++    // A name of its own for every check: KiCad keeps a loaded project, so a second check under the
++    // same name would run with the first one's settings.
++    static int        s_run = 0;
++    const wxString    base = wxString::Format( wxT( "/tmp/is1_drc_%d" ), ++s_run );
++    const std::string board = text( "board" ), project = text( "project" ), rules = text( "rules" );
++    const wxString    dru = base + wxT( ".kicad_dru" );
++
++    if( !writeFile( base + wxT( ".kicad_pcb" ), board.data(), board.size() )
++        || !writeFile( base + wxT( ".kicad_pro" ), project.data(), project.size() )
++        || ( !rules.empty() && !writeFile( dru, rules.data(), rules.size() ) ) )
++    {
++        ret.set( "report", std::string( "the board could not be handed to the check" ) );
++        return ret;
++    }
++
++    SETTINGS_MANAGER&      mgr = Pgm().GetSettingsManager();
++    std::unique_ptr<BOARD> brd;
++
++    try
++    {
++        mgr.LoadProject( base + wxT( ".kicad_pro" ), false );
++        PROJECT* prj = mgr.GetProject( base + wxT( ".kicad_pro" ) );
++
++        brd.reset( PCB_IO_MGR::Load( PCB_IO_MGR::KICAD_SEXP, base + wxT( ".kicad_pcb" ) ) );
++
++        if( !brd || !prj )
++            throw std::runtime_error( "board or project not loaded" );
++
++        // Conditions such as A.Layer == 'F.Cu' read the layers' names here.
++        ENUM_MAP<PCB_LAYER_ID>& layers = ENUM_MAP<PCB_LAYER_ID>::Instance();
++        layers.Choices().Clear();
++        layers.Undefined( UNDEFINED_LAYER );
++
++        for( PCB_LAYER_ID layer : LSET::AllLayersMask() )
++        {
++            layers.Map( layer, LSET::Name( layer ) );
++            layers.Map( layer, brd->GetLayerName( layer ) );
++        }
++
++        brd->SetProject( prj );
++
++        BOARD_DESIGN_SETTINGS& bds = brd->GetDesignSettings();
++        bds.m_DRCEngine = std::make_shared<DRC_ENGINE>( brd.get(), &bds );
++        // Rules that can't be read end the check: a result without them would be a wrong "no errors".
++        bds.m_DRCEngine->InitEngine( rules.empty() ? wxFileName() : wxFileName( dru ) );
++
++        // The page compares with the libraries itself.
++        bds.m_DRCSeverities[DRCE_LIB_FOOTPRINT_ISSUES] = RPT_SEVERITY_IGNORE;
++        bds.m_DRCSeverities[DRCE_LIB_FOOTPRINT_MISMATCH] = RPT_SEVERITY_IGNORE;
++
++        brd->BuildConnectivity();
++        brd->BuildListOfNets();
++        brd->SynchronizeNetsAndNetClasses( true );
++        brd->SynchronizeComponentClasses( std::unordered_set<wxString>() );
++
++        NETLIST    netlist;
++        const bool parity = flag( "parity" );
++
++        if( parity )
++        {
++            KICAD_NETLIST_READER reader( new STRING_LINE_READER( text( "netlist" ), wxT( "netlist" ) ), &netlist );
++            reader.LoadNetlist();
++            bds.m_DRCEngine->SetSchematicNetlist( &netlist );
++        }
++
++        nlohmann::json   markers = nlohmann::json::array();
++        std::mutex       lock;      // providers report from the pool's threads too
++        IS1_DRC_PROGRESS progress;
++
++        bds.m_DRCEngine->SetProgressReporter( &progress );
++        bds.m_DRCEngine->SetViolationHandler(
++                [&]( const std::shared_ptr<DRC_ITEM>& aItem, const VECTOR2I& aPos, int aLayer,
++                     const std::function<void( PCB_MARKER* )>& aPathGenerator )
++                {
++                    PCB_MARKER marker( aItem, aPos, aLayer );
++                    aPathGenerator( &marker );
++                    nlohmann::json ids = nlohmann::json::array();
++
++                    for( const KIID& id : aItem->GetIDs() )
++                        ids.push_back( id.AsString().ToStdString() );
++
++                    std::lock_guard<std::mutex> guard( lock );
++                    markers.push_back( { { "code", aItem->GetErrorCode() },
++                                         { "message", std::string( aItem->GetErrorMessage( false ).utf8_str() ) },
++                                         { "x", aPos.x }, { "y", aPos.y }, { "layer", aLayer },
++                                         { "ids", ids },
++                                         { "rule", aItem->GetViolatingRule()
++                                                           ? std::string( aItem->GetViolatingRule()->m_Name.utf8_str() )
++                                                           : std::string() } } );
++                } );
++
++        bds.m_DRCEngine->RunTests( flag( "mils" ) ? EDA_UNITS::MILS : flag( "inch" ) ? EDA_UNITS::INCH : EDA_UNITS::MM,
++                                   flag( "allTrackErrors" ), parity );
++        bds.m_DRCEngine->ClearViolationHandler();
++        bds.m_DRCEngine->SetProgressReporter( nullptr );
++
++        ret.set( "markers", markers.dump() );
++        ret.set( "ok", true );
++    }
++    catch( const IO_ERROR& e )
++    {
++        ret.set( "report", std::string( e.Problem().utf8_str() ) );
++    }
++    catch( const std::exception& e )
++    {
++        ret.set( "report", std::string( e.what() ) );
++    }
++
++    return ret;
++}
++
++} // namespace
+--- a/wasm/occ-service/occ_service_main.cpp
++++ b/wasm/occ-service/occ_service_main.cpp
+@@ -421,11 +421,13 @@
+ 
+ } // namespace
+ 
++#include "is1_occ_drc.h"
+ 
+ EMSCRIPTEN_BINDINGS( occ_service )
+ {
+     emscripten::function( "occExport", &occExport );
+     emscripten::function( "occLoadModel", &occLoadModel );
++    emscripten::function( "occDrc", &occDrc );
+ }
+ 
+ 
+--- a/web/standalone/src/wasm/boot.ts
++++ b/web/standalone/src/wasm/boot.ts
+@@ -33,6 +33,7 @@
+ import { installLocalFonts } from "./local-fonts";
+ import { createLibFontsProvider, idbLibFontsCache } from "./lib-fonts";
+ import { installOccService } from "./occ-service";
++import { installDrcWorker } from "./is1-drc-worker";
+ import {
+   buildFpLibTable,
+   buildSymLibTable,
+@@ -500,6 +501,7 @@
+   // set; the worker itself is only fetched lazily on first use.
+   if (bundle === "kicad_editor") {
+     installOccService(log);
++    installDrcWorker(log);
+     // ngspice service (eeschema simulator): same lazy pattern — synchronous
+     // provider install here, worker fetched on first Inspect → Simulator.
+     installNgspiceService(log);
+--- /dev/null
++++ b/web/standalone/src/wasm/is1-drc-worker.ts
+@@ -0,0 +1,76 @@
++import { warmEditorFiles } from "@/lib/is1-fetch-retry";
++import { occWorkerBlobParts } from "./occ-service";
++import { resolveWasmBase } from "./wasm-assets";
++
++/**
++ * iS1: KiCad's design rules check in a worker of its own (the 3D service's module, is1_occ_drc.h),
++ * never the one that exports: Cancel ends it at once, whatever it is doing. One run at a time; the
++ * worker goes after each run and gives its memory back.
++ */
++export type DrcEvent =
++  | { phase: string; index: number; percent?: number }
++  | { ok: true; markers: string }
++  | { ok: false; code: "NO_MEMORY" | "FAILED"; report: string };
++
++declare global {
++  // eslint-disable-next-line no-var
++  var is1DrcWorker:
++    | {
++        start(run: number, board: Uint8Array, options: object, onEvent: (event: DrcEvent) => void): void;
++        cancel(run: number): void;
++      }
++    | undefined;
++}
++
++const outOfMemory = (text: string) => /memory|allocation|OOM/i.test(text);
++
++export function installDrcWorker(log: (msg: string) => void): void {
++  if (globalThis.is1DrcWorker) return;
++  let current: { run: number; end(): void } | undefined;
++
++  globalThis.is1DrcWorker = {
++    start(run, board, options, onEvent) {
++      current?.end();
++      let worker: Worker | undefined;
++      let url: string | undefined;
++      let over = false;
++      const end = () => {
++        over = true;
++        worker?.terminate();
++        if (url) URL.revokeObjectURL(url);
++        if (current?.run === run) current = undefined;
++      };
++      const finish = (event: DrcEvent) => {
++        if (over) return;
++        end();
++        onEvent(event);
++      };
++      const failed = (text: string) => finish({ ok: false, code: outOfMemory(text) ? "NO_MEMORY" : "FAILED", report: text });
++      current = { run, end };
++
++      void (async () => {
++        const glue = new URL(`${await resolveWasmBase("occ_service")}/occ_service.js`, window.location.href).href;
++        await warmEditorFiles([glue, glue.replace(/\.js$/, ".wasm")]);
++        if (over) return;
++        url = URL.createObjectURL(new Blob(occWorkerBlobParts(glue), { type: "text/javascript" }));
++        worker = new Worker(url);
++        worker.onerror = (e) => failed(e.message || "The check's worker stopped");
++        worker.onmessageerror = () => failed("The check's answer could not be read");
++        worker.onmessage = (e) => {
++          if (over) return;
++          const data = e.data ?? {};
++          if (data.ready) worker!.postMessage({ id: run, req: { kind: "drc", board, options } }, [board.buffer]);
++          else if (data.bootError) failed(String(data.bootError));
++          else if (data.drc) onEvent(data.drc);
++          else if (data.drcDone) finish(data.drcDone.ok ? { ok: true, markers: data.drcDone.markers } : { ok: false, code: data.drcDone.code ?? "FAILED", report: data.drcDone.report ?? "" });
++        };
++      })().catch((e) => failed(String(e)));
++    },
++    cancel(run) {
++      if (current?.run === run) {
++        log("[drc] cancelled");
++        current.end();
++      }
++    },
++  };
++}
+--- a/web/standalone/src/wasm/occ-worker.js
++++ b/web/standalone/src/wasm/occ-worker.js
+@@ -64,10 +64,20 @@
+       res = mod.occExport(board, req.jobJson, req.models ?? []);
+     } else if (req.kind === "loadModel") {
+       res = mod.occLoadModel(req.bytes, req.ext);
++    } else if (req.kind === "drc") {
++      // iS1: KiCad's design rules check on a copy of the board; its progress is posted from inside.
++      const r = mod.occDrc({ ...req.options, board: new TextDecoder().decode(req.board) });
++      postMessage({ id, drcDone: { ok: !!r.ok, report: r.report, markers: r.markers } });
++      return;
+     } else {
+       res = { ok: false, report: "occ_service: unknown request kind " + req.kind };
+     }
+   } catch (err) {
++    const text = String((err && err.message) || err);
++    if (e.data.req.kind === "drc") {
++      postMessage({ id, drcDone: { ok: false, code: /memory|OOM|allocation/i.test(text) ? "NO_MEMORY" : "FAILED", report: text } });
++      return;
++    }
+     res = { ok: false, report: "occ_service worker: " + err };
+   }
+   const out = {

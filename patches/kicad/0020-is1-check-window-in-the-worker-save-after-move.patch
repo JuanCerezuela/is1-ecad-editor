@@ -1,0 +1,195 @@
+--- a/common/confirm.cpp
++++ b/common/confirm.cpp
+@@ -192,9 +192,40 @@
+ }
+ 
+ 
++// iS1: the error messages of one window go into a list instead of a box (see confirm.h)
++static wxWindow*              g_collectFrom = nullptr;
++static std::vector<wxString>* g_collectInto = nullptr;
++
++COLLECT_ERROR_MESSAGES::COLLECT_ERROR_MESSAGES( wxWindow* aParent, std::vector<wxString>& aInto ) :
++        m_from( g_collectFrom ),
++        m_into( g_collectInto )
++{
++    g_collectFrom = aParent;
++    g_collectInto = &aInto;
++}
++
++COLLECT_ERROR_MESSAGES::~COLLECT_ERROR_MESSAGES()
++{
++    g_collectFrom = m_from;
++    g_collectInto = m_into;
++}
++
++static bool collected( wxWindow* aParent, const wxString& aText, const wxString& aExtraInfo )
++{
++    if( !g_collectInto || !aParent || aParent != g_collectFrom )
++        return false;
++
++    g_collectInto->push_back( aExtraInfo.IsEmpty() ? aText : aText + wxS( " " ) + aExtraInfo );
++    return true;
++}
++
++
+ // DisplayError should be deprecated, use DisplayErrorMessage instead
+ void DisplayError( wxWindow* aParent, const wxString& aText )
+ {
++    if( collected( aParent, aText, wxEmptyString ) )
++        return;
++
+     if( !wxTheApp || !wxTheApp->IsMainLoopRunning() )
+     {
+         wxLogError( "%s", aText );
+@@ -220,6 +251,9 @@
+ 
+ void DisplayErrorMessage( wxWindow* aParent, const wxString& aText, const wxString& aExtraInfo )
+ {
++    if( collected( aParent, aText, aExtraInfo ) )
++        return;
++
+     if( !wxTheApp || !wxTheApp->IsMainLoopRunning() )
+     {
+         wxLogError( "%s %s", aText, aExtraInfo );
+--- a/include/confirm.h
++++ b/include/confirm.h
+@@ -35,6 +35,7 @@
+ #include <kicommon.h>
+ #include <wx/string.h>
+ #include <wx/arrstr.h>
++#include <vector>
+ 
+ class wxWindow;
+ 
+@@ -105,6 +106,24 @@
+ KICOMMON_API void DisplayError( wxWindow* aParent, const wxString& aText );
+ 
+ /**
++ * iS1: while it lives, the error messages (DisplayError, DisplayErrorMessage) of the window \a aParent
++ * go into \a aInto and no box opens. For work the page asks for in a window nobody sees.
++ */
++class KICOMMON_API COLLECT_ERROR_MESSAGES
++{
++public:
++    COLLECT_ERROR_MESSAGES( wxWindow* aParent, std::vector<wxString>& aInto );
++    ~COLLECT_ERROR_MESSAGES();
++
++    COLLECT_ERROR_MESSAGES( const COLLECT_ERROR_MESSAGES& ) = delete;
++    COLLECT_ERROR_MESSAGES& operator=( const COLLECT_ERROR_MESSAGES& ) = delete;
++
++private:
++    wxWindow*              m_from;
++    std::vector<wxString>* m_into;
++};
++
++/**
+  * Display an error message with \a aMessage
+  *
+  * @param aParent is the parent window
+--- a/pcbnew/tools/board_editor_control.cpp
++++ b/pcbnew/tools/board_editor_control.cpp
+@@ -493,6 +493,13 @@
+         }
+     }
+ 
++    // iS1: Ctrl+S with a part on the cursor wrote the place it was passing, and Esc then left the file wrong.
++    if( EDIT_TOOL* edit = m_toolMgr->GetTool<EDIT_TOOL>(); edit && edit->IsDragging() )
++    {
++        edit->SaveAfterMove();
++        return 0;
++    }
++
+     m_frame->SaveBoard();
+     return 0;
+ }
+--- a/pcbnew/tools/drc_tool.cpp
++++ b/pcbnew/tools/drc_tool.cpp
+@@ -134,6 +134,15 @@
+ }
+ 
+ 
++#ifdef __EMSCRIPTEN__
++// iS1: the check in a worker (wasm/bindings/is1_drc_worker.h), so the page and this dialog's Cancel stay
++// usable while it runs. Waits for its end, tells aReporter, puts the markers on the board. False: not done
++// there (no worker, no memory, ...), check here as KiCad does. Weak: absent in builds without the page.
++bool is1DrcInBackground( PCB_EDIT_FRAME* aFrame, PROGRESS_REPORTER* aReporter, bool aAllTrackErrors, bool aParity,
++                         bool* aParityDone ) __attribute__( ( weak ) );
++#endif
++
++
+ void DRC_TOOL::RunTests( PROGRESS_REPORTER* aProgressReporter, bool aRefillZones,
+                          bool aReportAllTrackErrors, bool aTestFootprints )
+ {
+@@ -162,6 +171,28 @@
+             zoneFiller->FillAllZones( m_drcDialog, aProgressReporter );
+         }
+ 
++#ifdef __EMSCRIPTEN__
++        bool parityDone = false;
++
++        if( is1DrcInBackground
++            && is1DrcInBackground( m_editFrame, aProgressReporter, aReportAllTrackErrors, aTestFootprints, &parityDone ) )
++        {
++            m_drcRunning = false;
++
++            if( m_drcDialog )
++            {
++                m_drcDialog->SetDrcRun();
++
++                if( parityDone )
++                    m_drcDialog->SetFootprintTestsRun();
++            }
++
++            m_editFrame->ShowSolderMask();
++            updatePointers( aProgressReporter->IsCancelled() );
++            return;
++        }
++#endif
++
+         m_drcEngine->SetDrawingSheet( m_editFrame->GetCanvas()->GetDrawingSheet() );
+ 
+         if( aTestFootprints && !Kiface().IsSingle() )
+--- a/pcbnew/tools/edit_tool.h
++++ b/pcbnew/tools/edit_tool.h
+@@ -60,6 +60,12 @@
+     /// @copydoc TOOL_INTERACTIVE::Reset()
+     void Reset( RESET_REASON aReason ) override;
+ 
++    ///< iS1: items follow the cursor right now (a file written now would hold where they are on the way)
++    bool IsDragging() const { return m_dragging; }
++
++    ///< iS1: save the board as soon as the running move is placed or cancelled
++    void SaveAfterMove() { m_saveAfterMove = true; }
++
+     /// @copydoc TOOL_INTERACTIVE::Init()
+     bool Init() override;
+ 
+@@ -237,6 +243,7 @@
+ private:
+     PCB_SELECTION_TOOL*   m_selectionTool;
+     bool                  m_dragging;         // Indicates objects are currently being dragged
++    bool                  m_saveAfterMove = false;
+     bool                  m_inMoveWithReference; // True while doMoveSelection runs a Move with Reference
+     VECTOR2I              m_cursor;           // Last cursor position (so getModificationPoint()
+                                               // can avoid changes of edit reference point).
+--- a/pcbnew/tools/edit_tool_move_fct.cpp
++++ b/pcbnew/tools/edit_tool_move_fct.cpp
+@@ -1499,6 +1499,18 @@
+ 
+     m_dragging = false;
+ 
++    if( m_saveAfterMove )
++    {
++        // After the commit that follows this move, or its revert.
++        m_saveAfterMove = false;
++        PCB_BASE_FRAME* frame = editFrame;
++        frame->CallAfter( [frame]()
++                          {
++                              if( PCB_EDIT_FRAME* pcb = dynamic_cast<PCB_EDIT_FRAME*>( frame ) )
++                                  pcb->SaveBoard();
++                          } );
++    }
++
+     // Discard reference point when selection is "dropped" onto the board
+     selection.ClearReferencePoint();
+ 

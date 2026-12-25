@@ -1,0 +1,863 @@
+diff --git a/3d-viewer/3d_navlib/nl_3d_viewer_plugin_web.cpp b/3d-viewer/3d_navlib/nl_3d_viewer_plugin_web.cpp
+new file mode 100644
+index 0000000..a014d28
+--- /dev/null
++++ b/3d-viewer/3d_navlib/nl_3d_viewer_plugin_web.cpp
+@@ -0,0 +1,154 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * iS1 ECAD Editor: the 3D mouse read by the page over WebHID (common/spacenav/web_spacemouse.h).
++ *
++ * This program is free software: you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++// The browser build's NL_3D_VIEWER_PLUGIN (the 3D viewer): the page's 3D mouse instead of the
++// 3DxWare navlib, moving the camera the way the mouse does on this canvas (TRACK_BALL::Drag turns
++// about the screen's axes, TRACK_BALL::Pan moves by the view's height at the look-at point).
++
++#include "nl_3d_viewer_plugin.h"
++
++#include <cmath>
++
++#include <glm/gtc/matrix_transform.hpp>
++#include <nlohmann/json.hpp>
++#include <wx/toplevel.h>
++
++#include <3d-viewer/3d_canvas/eda_3d_canvas.h>
++#include <tools/eda_3d_actions.h>
++#include <gal/3d/camera.h>
++#include <pgm_base.h>
++#include <settings/common_settings.h>
++#include <spacenav/web_spacemouse.h>
++#include <tool/actions.h>
++#include <tool/tool_manager.h>
++#include <tool/tools_holder.h>
++
++class NL_3D_VIEWER_PLUGIN_IMPL : public WEB_SPACEMOUSE_TARGET
++{
++public:
++    explicit NL_3D_VIEWER_PLUGIN_IMPL( EDA_3D_CANVAS* aCanvas ) : m_canvas( aCanvas ) {}
++
++    wxWindow*   WebWindow() const override { return m_canvas; }
++    const char* WebKind() const override { return "3d"; }
++
++    void WebMove( const WEB_SPACEMOUSE_MOTION& aMotion ) override
++    {
++        CAMERA* cam = m_canvas ? m_canvas->GetCamera() : nullptr;
++
++        if( !cam )
++            return;
++
++        // KiCad's SpaceMouse preferences, as SPNAV_VIEWER_PLUGIN reads them: rotate and pan
++        // speed 1..10 (5 = as sent), reversed rotation, pan axes and zoom.
++        const COMMON_SETTINGS* cfg = Pgm().GetCommonSettings();
++        float rot = cfg ? cfg->m_SpaceMouse.rotate_speed / 5.0f : 1.0f;
++        float pan = cfg ? cfg->m_SpaceMouse.pan_speed / 5.0f : 1.0f;
++        float right = float( aMotion.pan3d[0] ) * pan;
++        float up = float( aMotion.pan3d[1] ) * pan;
++        float zoomLog = float( std::log( aMotion.zoom3d ) ) * pan;
++
++        if( cfg && cfg->m_SpaceMouse.reverse_rotate )
++            rot = -rot;
++
++        if( cfg && cfg->m_SpaceMouse.reverse_pan_x )
++            right = -right;
++
++        if( cfg && cfg->m_SpaceMouse.reverse_pan_y )
++            up = -up;
++
++        if( cfg && cfg->m_SpaceMouse.reverse_zoom )
++            zoomLog = -zoomLog;
++
++        const float tx = float( aMotion.turn[0] ) * rot;
++        const float ty = float( aMotion.turn[1] ) * rot;
++        const float tz = float( aMotion.turn[2] ) * rot;
++        bool        moved = false;
++
++        if( tx != 0 || ty != 0 || tz != 0 )
++        {
++            // About the screen's axes, as the mouse's drag turns the model.
++            glm::mat4 spin( 1.0f );
++            spin = glm::rotate( spin, tx, SFVEC3F( 1.0f, 0.0f, 0.0f ) );
++            spin = glm::rotate( spin, ty, SFVEC3F( 0.0f, 1.0f, 0.0f ) );
++            spin = glm::rotate( spin, tz, SFVEC3F( 0.0f, 0.0f, 1.0f ) );
++            cam->SetRotationMatrix( spin * cam->GetRotationMatrix() );
++            cam->RotateX( 0.0f ); // rebuilds the view matrix
++            moved = true;
++        }
++
++        if( zoomLog != 0 )
++            moved = cam->Zoom( std::exp( zoomLog ) ) || moved;
++
++        if( right != 0 || up != 0 )
++        {
++            // The view's height at the look-at point (perspective; the orthographic projection
++            // keeps that plane's size).
++            const float height = 2.0f * std::fabs( cam->GetCameraPos().z ) * std::tan( glm::radians( 22.5f ) );
++            cam->Pan( SFVEC3F( right * height, up * height, 0.0f ) );
++            moved = true;
++        }
++
++        if( moved )
++            m_canvas->Request_refresh();
++    }
++
++    void WebButton( int aButton ) override
++    {
++        TOOLS_HOLDER* holder = dynamic_cast<TOOLS_HOLDER*>( wxGetTopLevelParent( m_canvas ) );
++
++        if( !holder || !holder->GetToolManager() )
++            return;
++
++        // Left: the view's reset (Home); right: Zoom to Fit.
++        if( aButton == 1 )
++            holder->GetToolManager()->RunAction( EDA_3D_ACTIONS::homeView );
++        else if( aButton == 2 )
++            holder->GetToolManager()->RunAction( ACTIONS::zoomFitScreen );
++    }
++
++    std::string WebState() const override
++    {
++        CAMERA* cam = m_canvas ? m_canvas->GetCamera() : nullptr;
++
++        if( !cam )
++            return "{}";
++
++        const glm::mat4 r = cam->GetRotationMatrix();
++        const SFVEC3F   p = cam->GetCameraPos();
++        nlohmann::json  rot = nlohmann::json::array();
++
++        for( int c = 0; c < 3; c++ )
++            for( int k = 0; k < 3; k++ )
++                rot.push_back( r[c][k] );
++
++        return nlohmann::json{ { "zoom", cam->GetZoom() }, { "pos", { p.x, p.y, p.z } }, { "rot", rot } }.dump();
++    }
++
++private:
++    EDA_3D_CANVAS* m_canvas;
++};
++
++
++NL_3D_VIEWER_PLUGIN::NL_3D_VIEWER_PLUGIN( EDA_3D_CANVAS* aViewport ) :
++        m_impl( std::make_unique<NL_3D_VIEWER_PLUGIN_IMPL>( aViewport ) )
++{
++}
++
++
++NL_3D_VIEWER_PLUGIN::~NL_3D_VIEWER_PLUGIN()
++{
++}
++
++
++void NL_3D_VIEWER_PLUGIN::SetFocus( bool aFocus )
++{
++    if( m_impl )
++        m_impl->WebSetFocus( aFocus );
++}
+diff --git a/3d-viewer/3d_viewer/eda_3d_viewer_frame.cpp b/3d-viewer/3d_viewer/eda_3d_viewer_frame.cpp
+index 495a778..31099f7 100644
+--- a/3d-viewer/3d_viewer/eda_3d_viewer_frame.cpp
++++ b/3d-viewer/3d_viewer/eda_3d_viewer_frame.cpp
+@@ -62,7 +62,7 @@
+ #include <project_pcb.h>
+ #include <toolbars_3d.h>
+ 
+-#if defined(__linux__) || defined(__FreeBSD__)
++#if ( defined(__linux__) || defined(__FreeBSD__) ) && !defined( __EMSCRIPTEN__ )
+ #include <spacenav/libspnav_driver.h>
+ #include <3d_spacenav/spnav_viewer_plugin.h>
+ #else
+@@ -198,9 +198,7 @@ EDA_3D_VIEWER_FRAME::EDA_3D_VIEWER_FRAME( KIWAY* aKiway, PCB_BASE_FRAME* aParent
+ 
+     try
+     {
+-#ifdef __EMSCRIPTEN__
+-        // SpaceMouse not supported in WASM
+-#elif defined( __linux__ ) || defined( __FreeBSD__ )
++#if ( defined( __linux__ ) || defined( __FreeBSD__ ) ) && !defined( __EMSCRIPTEN__ )
+         m_spaceMouse = std::make_unique<SPNAV_VIEWER_PLUGIN>( m_canvas );
+ #else
+         m_spaceMouse = std::make_unique<NL_3D_VIEWER_PLUGIN>( m_canvas );
+@@ -414,10 +412,8 @@ void EDA_3D_VIEWER_FRAME::handleIconizeEvent( wxIconizeEvent& aEvent )
+ {
+     KIWAY_PLAYER::handleIconizeEvent( aEvent );
+ 
+-#ifndef __EMSCRIPTEN__
+     if( m_spaceMouse && aEvent.IsIconized() )
+         m_spaceMouse->SetFocus( false );
+-#endif
+ }
+ 
+ 
+@@ -540,10 +536,8 @@ void EDA_3D_VIEWER_FRAME::OnActivate( wxActivateEvent &aEvent )
+         m_canvas->SetFocus();
+     }
+ 
+-#ifndef __EMSCRIPTEN__
+     if( m_spaceMouse )
+         m_spaceMouse->SetFocus( aEvent.GetActive() );
+-#endif
+ 
+     aEvent.Skip(); // required under wxMAC
+ }
+diff --git a/3d-viewer/3d_viewer/eda_3d_viewer_frame.h b/3d-viewer/3d_viewer/eda_3d_viewer_frame.h
+index 1182850..d51571e 100644
+--- a/3d-viewer/3d_viewer/eda_3d_viewer_frame.h
++++ b/3d-viewer/3d_viewer/eda_3d_viewer_frame.h
+@@ -44,7 +44,7 @@
+ #define KICAD_DEFAULT_3D_DRAWFRAME_STYLE    (wxDEFAULT_FRAME_STYLE | wxWANTS_CHARS)
+ 
+ // Forward declarations
+-#if defined(__linux__) || defined(__FreeBSD__)
++#if ( defined(__linux__) || defined(__FreeBSD__) ) && !defined( __EMSCRIPTEN__ )
+ class SPNAV_VIEWER_PLUGIN;
+ #else
+ class NL_3D_VIEWER_PLUGIN;
+@@ -282,9 +282,7 @@ private:
+ 
+     bool                           m_disable_ray_tracing;
+ 
+-#ifdef __EMSCRIPTEN__
+-    // SpaceMouse not supported in WASM
+-#elif defined( __linux__ ) || defined( __FreeBSD__ )
++#if ( defined( __linux__ ) || defined( __FreeBSD__ ) ) && !defined( __EMSCRIPTEN__ )
+     std::unique_ptr<SPNAV_VIEWER_PLUGIN> m_spaceMouse;
+ #else
+     std::unique_ptr<NL_3D_VIEWER_PLUGIN> m_spaceMouse;
+diff --git a/3d-viewer/CMakeLists.txt b/3d-viewer/CMakeLists.txt
+index a94b93a..d2804ea 100644
+--- a/3d-viewer/CMakeLists.txt
++++ b/3d-viewer/CMakeLists.txt
+@@ -111,6 +111,11 @@ set(3D-VIEWER_SRCS
+     dialogs/panel_3D_raytracing_options_base.cpp
+     )
+ 
++if( EMSCRIPTEN )
++    # iS1 ECAD Editor: the 3D mouse comes from the page (WebHID), common/spacenav/web_spacemouse.cpp
++    list( APPEND 3D-VIEWER_SRCS 3d_navlib/nl_3d_viewer_plugin_web.cpp )
++endif()
++
+ add_library(3d-viewer STATIC ${3D-VIEWER_SRCS})
+ add_dependencies( 3d-viewer pcbcommon )
+ 
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index 3121433..2c186cc 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -946,6 +946,13 @@ if( UNIX AND NOT APPLE )
+     )
+ endif()
+ 
++# iS1 ECAD Editor: the 3D mouse read by the page over WebHID (the navlib plugins' browser builds)
++if( EMSCRIPTEN )
++    list( APPEND COMMON_SRCS
++        spacenav/web_spacemouse.cpp
++    )
++endif()
++
+     if( KICAD_IPC_API )
+     set( COMMON_SRCS
+         ${COMMON_SRCS}
+diff --git a/common/eda_base_frame.cpp b/common/eda_base_frame.cpp
+index 27e8f05..7dd0bea 100644
+--- a/common/eda_base_frame.cpp
++++ b/common/eda_base_frame.cpp
+@@ -1647,7 +1647,8 @@ void EDA_BASE_FRAME::ShowPreferences( wxString aStartPage, wxString aStartParent
+                     return new PANEL_MOUSE_SETTINGS( aParent );
+                 }, _( "Mouse and Touchpad" ) );
+ 
+-#if defined(__linux__) || defined(__FreeBSD__)
++#if defined(__linux__) || defined(__FreeBSD__) || defined(__EMSCRIPTEN__)
++        // iS1 ECAD Editor: the 3D mouse from the page (common/spacenav/web_spacemouse.cpp) reads them
+         book->AddLazyPage(
+                 [] ( wxWindow* aParent ) -> wxWindow*
+                 {
+diff --git a/common/spacenav/web_spacemouse.cpp b/common/spacenav/web_spacemouse.cpp
+new file mode 100644
+index 0000000..4c6c1c6
+--- /dev/null
++++ b/common/spacenav/web_spacemouse.cpp
+@@ -0,0 +1,342 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * iS1 ECAD Editor: the 3D mouse read by the page over WebHID (web_spacemouse.h).
++ *
++ * This program is free software: you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++#ifdef __EMSCRIPTEN__
++
++#include "web_spacemouse.h"
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++#include <emscripten/bind.h>
++#include <nlohmann/json.hpp>
++#include <wx/app.h>
++#include <wx/toplevel.h>
++#include <wx/window.h>
++
++#include <class_draw_panel_gal.h>
++#include <pgm_base.h>
++#include <settings/common_settings.h>
++#include <tool/actions.h>
++#include <tool/tool_manager.h>
++#include <tool/tools_holder.h>
++#include <view/view.h>
++#include <view/view_controls.h>
++#include <view/wx_view_controls.h>
++
++namespace
++{
++struct REGISTRY
++{
++    std::vector<WEB_SPACEMOUSE_TARGET*> targets;
++    WEB_SPACEMOUSE_TARGET*              lastActive = nullptr;
++    WEB_SPACEMOUSE_MOTION               pending;
++    bool                                hasPending = false;
++    bool                                scheduled = false;
++    std::vector<int>                    buttons;
++    long                                applied = 0;   // motions applied, for the tests
++};
++
++REGISTRY& reg()
++{
++    static REGISTRY r;
++    return r;
++}
++
++bool shown( WEB_SPACEMOUSE_TARGET* aTarget )
++{
++    wxWindow* w = aTarget->WebWindow();
++    return w && w->IsShownOnScreen();
++}
++
++/**
++ * The target in the focused top-level window; else the frame activated last; else the app's top
++ * window's; else none. The page sends nothing unless its own window has the focus.
++ */
++WEB_SPACEMOUSE_TARGET* pick()
++{
++    REGISTRY& r = reg();
++    wxWindow* focus = wxWindow::FindFocus();
++    wxWindow* focusTop = focus ? wxGetTopLevelParent( focus ) : nullptr;
++
++    if( focusTop )
++    {
++        for( auto it = r.targets.rbegin(); it != r.targets.rend(); ++it )
++        {
++            if( shown( *it ) && wxGetTopLevelParent( ( *it )->WebWindow() ) == focusTop )
++                return *it;
++        }
++    }
++
++    if( r.lastActive && shown( r.lastActive ) )
++        return r.lastActive;
++
++    wxWindow* appTop = wxTheApp ? wxTheApp->GetTopWindow() : nullptr;
++
++    for( WEB_SPACEMOUSE_TARGET* t : r.targets )
++    {
++        if( shown( t ) && wxGetTopLevelParent( t->WebWindow() ) == appTop )
++            return t;
++    }
++
++    return nullptr;
++}
++
++void flush()
++{
++    REGISTRY& r = reg();
++    r.scheduled = false;
++
++    WEB_SPACEMOUSE_TARGET* target = pick();
++
++    if( r.hasPending )
++    {
++        WEB_SPACEMOUSE_MOTION m = r.pending;
++        r.pending = WEB_SPACEMOUSE_MOTION();
++        r.hasPending = false;
++
++        if( target )
++        {
++            target->WebMove( m );
++            r.applied++;
++        }
++    }
++
++    std::vector<int> buttons;
++    buttons.swap( r.buttons );
++
++    if( target )
++    {
++        for( int b : buttons )
++            target->WebButton( b );
++    }
++}
++
++void schedule()
++{
++    REGISTRY& r = reg();
++
++    if( r.scheduled || !wxTheApp )
++        return;
++
++    r.scheduled = true;
++    wxTheApp->CallAfter( []() { flush(); } );
++}
++
++bool finite( double v )
++{
++    return std::isfinite( v );
++}
++
++// ── JS entry points ──────────────────────────────────────────────────────────────────────────
++
++/** One display frame of the cap (see WEB_SPACEMOUSE_MOTION); frames not yet applied are summed. */
++void is1SpaceMouseMove( double aPanX, double aPanY, double aZoom2d, double aPan3dX, double aPan3dY,
++                        double aZoom3d, double aTurnX, double aTurnY, double aTurnZ )
++{
++    for( double v : { aPanX, aPanY, aZoom2d, aPan3dX, aPan3dY, aZoom3d, aTurnX, aTurnY, aTurnZ } )
++    {
++        if( !finite( v ) )
++            return;
++    }
++
++    if( aZoom2d <= 0 || aZoom3d <= 0 )
++        return;
++
++    WEB_SPACEMOUSE_MOTION& p = reg().pending;
++    p.pan2d[0] += aPanX;
++    p.pan2d[1] += aPanY;
++    p.zoom2d *= aZoom2d;
++    p.pan3d[0] += aPan3dX;
++    p.pan3d[1] += aPan3dY;
++    p.zoom3d *= aZoom3d;
++    p.turn[0] += aTurnX;
++    p.turn[1] += aTurnY;
++    p.turn[2] += aTurnZ;
++    reg().hasPending = true;
++    schedule();
++}
++
++/** A button of the device went down (1 = left, 2 = right). */
++void is1SpaceMouseButton( int aButton )
++{
++    if( aButton < 1 || aButton > 32 || reg().buttons.size() > 16 )
++        return;
++
++    reg().buttons.push_back( aButton );
++    schedule();
++}
++
++/** Where motion would go now and the state of every target (for the page's tests). */
++std::string is1SpaceMouseState()
++{
++    REGISTRY&              r = reg();
++    WEB_SPACEMOUSE_TARGET* target = pick();
++    nlohmann::json         all = nlohmann::json::array();
++
++    for( WEB_SPACEMOUSE_TARGET* t : r.targets )
++    {
++        nlohmann::json s = nlohmann::json::parse( t->WebState(), nullptr, false );
++
++        if( !s.is_object() )
++            s = nlohmann::json::object();
++
++        s["kind"] = t->WebKind();
++        s["shown"] = shown( t );
++        s["target"] = t == target;
++        all.push_back( s );
++    }
++
++    nlohmann::json out = { { "version", 1 },
++                           { "target", target ? nlohmann::json( target->WebKind() ) : nlohmann::json() },
++                           { "applied", r.applied },
++                           { "targets", all } };
++    return out.dump();
++}
++
++int is1SpaceMouseVersion()
++{
++    return 1;
++}
++
++} // namespace
++
++
++EMSCRIPTEN_BINDINGS( is1_spacemouse )
++{
++    emscripten::function( "is1SpaceMouseMove", &is1SpaceMouseMove );
++    emscripten::function( "is1SpaceMouseButton", &is1SpaceMouseButton );
++    emscripten::function( "is1SpaceMouseState", &is1SpaceMouseState );
++    emscripten::function( "is1SpaceMouseVersion", &is1SpaceMouseVersion );
++}
++
++
++// ── Targets ──────────────────────────────────────────────────────────────────────────────────
++
++WEB_SPACEMOUSE_TARGET::WEB_SPACEMOUSE_TARGET()
++{
++    reg().targets.push_back( this );
++}
++
++
++WEB_SPACEMOUSE_TARGET::~WEB_SPACEMOUSE_TARGET()
++{
++    REGISTRY& r = reg();
++    r.targets.erase( std::remove( r.targets.begin(), r.targets.end(), this ), r.targets.end() );
++
++    if( r.lastActive == this )
++        r.lastActive = nullptr;
++}
++
++
++void WEB_SPACEMOUSE_TARGET::WebSetFocus( bool aFocus )
++{
++    REGISTRY& r = reg();
++
++    if( aFocus )
++        r.lastActive = this;
++    else if( r.lastActive == this )
++        r.lastActive = nullptr;
++}
++
++
++WEB_SPACEMOUSE_2D::WEB_SPACEMOUSE_2D( EDA_DRAW_PANEL_GAL* aCanvas, const char* aKind ) :
++        m_canvas( aCanvas ),
++        m_kind( aKind )
++{
++}
++
++
++wxWindow* WEB_SPACEMOUSE_2D::WebWindow() const
++{
++    return m_canvas;
++}
++
++
++void WEB_SPACEMOUSE_2D::WebMove( const WEB_SPACEMOUSE_MOTION& aMotion )
++{
++    KIGFX::VIEW* view = m_canvas ? m_canvas->GetView() : nullptr;
++
++    if( !view )
++        return;
++
++    // KiCad's SpaceMouse preferences (Preferences > Mouse and Touchpad > SpaceMouse), as
++    // SPNAV_2D_PLUGIN reads them: pan speed 1..10 (5 = as sent), reversed axes.
++    const COMMON_SETTINGS* cfg = Pgm().GetCommonSettings();
++    double                 speed = cfg ? cfg->m_SpaceMouse.pan_speed / 5.0 : 1.0;
++    double                 right = aMotion.pan2d[0] * speed;
++    double                 up = aMotion.pan2d[1] * speed;
++    double                 zoomLog = std::log( aMotion.zoom2d ) * speed;
++
++    if( cfg && cfg->m_SpaceMouse.reverse_pan_x )
++        right = -right;
++
++    if( cfg && cfg->m_SpaceMouse.reverse_pan_y )
++        up = -up;
++
++    if( cfg && cfg->m_SpaceMouse.reverse_zoom )
++        zoomLog = -zoomLog;
++
++    if( right == 0 && up == 0 && zoomLog == 0 )
++        return;
++
++    // The content follows the cap: it moves right, so the view's centre moves left (in pixels of
++    // the view's height, through the view's own transform: flipped boards included).
++    const double height = std::max( 1, view->GetScreenPixelSize().y );
++    VECTOR2D     center = view->GetCenter() + view->ToWorld( VECTOR2D( -right * height, up * height ), false );
++    view->SetCenter( center );
++
++    // Zoom about the view's centre, as KiCad's SpaceMouse plugins do (VIEW::SetScale clamps).
++    if( zoomLog != 0 )
++        view->SetScale( view->GetScale() * std::exp( zoomLog ), view->GetCenter() );
++
++    // The cursor's world position changed under it: tools that follow the cursor redraw.
++    wxMouseEvent moveEvent( KIGFX::WX_VIEW_CONTROLS::EVT_REFRESH_MOUSE );
++    VECTOR2D     msp = m_canvas->GetViewControls()->GetMousePosition( false );
++    moveEvent.SetX( msp.x );
++    moveEvent.SetY( msp.y );
++    m_canvas->RequestRefresh();
++    wxPostEvent( m_canvas, moveEvent );
++}
++
++
++void WEB_SPACEMOUSE_2D::WebButton( int aButton )
++{
++    TOOLS_HOLDER* holder = dynamic_cast<TOOLS_HOLDER*>( wxGetTopLevelParent( m_canvas ) );
++
++    if( !holder || !holder->GetToolManager() )
++        return;
++
++    // Both buttons fit the drawing into the view (KiCad's Zoom to Fit, Home).
++    if( aButton == 1 || aButton == 2 )
++        holder->GetToolManager()->RunAction( ACTIONS::zoomFitScreen );
++}
++
++
++std::string WEB_SPACEMOUSE_2D::WebState() const
++{
++    KIGFX::VIEW* view = m_canvas ? m_canvas->GetView() : nullptr;
++
++    if( !view )
++        return "{}";
++
++    VECTOR2D        c = view->GetCenter();
++    const VECTOR2I& sz = view->GetScreenPixelSize();
++    return nlohmann::json{ { "cx", c.x },
++                           { "cy", c.y },
++                           { "scale", view->GetScale() },
++                           { "pxPerIu", view->ToScreen( 1.0 ) },
++                           { "w", sz.x },
++                           { "h", sz.y } }
++            .dump();
++}
++
++#endif // __EMSCRIPTEN__
+diff --git a/common/spacenav/web_spacemouse.h b/common/spacenav/web_spacemouse.h
+new file mode 100644
+index 0000000..48f0417
+--- /dev/null
++++ b/common/spacenav/web_spacemouse.h
+@@ -0,0 +1,85 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * iS1 ECAD Editor (KiCad in the browser): the 3D mouse (3Dconnexion SpaceMouse) read by the page
++ * over WebHID instead of the 3DxWare navlib or spacenavd, which a browser cannot reach.
++ *
++ * The page (iS1 PDM Web, ecadSpaceMouse.ts) turns each display frame of the cap into view deltas
++ * and calls is1SpaceMouseMove / is1SpaceMouseButton (embind, web_spacemouse.cpp). They are queued
++ * and applied on wx's event loop (CallAfter), like KiCad's spacenav plugins apply theirs from a
++ * timer, to the one target in the focused top-level window: a 2D canvas (PCB, footprint,
++ * schematic and symbol editors, through NL_PCBNEW_PLUGIN / NL_SCHEMATIC_PLUGIN) or the 3D viewer's
++ * canvas (NL_3D_VIEWER_PLUGIN). Only the view moves: no tool event is sent.
++ *
++ * This program is free software: you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++#ifndef KICAD_WEB_SPACEMOUSE_H
++#define KICAD_WEB_SPACEMOUSE_H
++
++#ifdef __EMSCRIPTEN__
++
++#include <string>
++
++class wxWindow;
++class EDA_DRAW_PANEL_GAL;
++
++/**
++ * One frame (or several, summed) of the cap, as view deltas the page computed.
++ * 2D: the content moves right/up by fractions of the view's height, zoom2d > 1 comes closer.
++ * 3D: the same for the model, zoom3d > 1 comes closer, turn: radians the model turns about the
++ * screen's right, up and out-of-screen axes (right-handed), about the look-at point.
++ */
++struct WEB_SPACEMOUSE_MOTION
++{
++    double pan2d[2] = { 0, 0 };
++    double zoom2d = 1;
++    double pan3d[2] = { 0, 0 };
++    double zoom3d = 1;
++    double turn[3] = { 0, 0, 0 };
++};
++
++/** Something the 3D mouse can move: registered while it exists. */
++class WEB_SPACEMOUSE_TARGET
++{
++public:
++    WEB_SPACEMOUSE_TARGET();
++    virtual ~WEB_SPACEMOUSE_TARGET();
++
++    /** The window whose top-level window must be the focused one. */
++    virtual wxWindow* WebWindow() const = 0;
++    virtual void      WebMove( const WEB_SPACEMOUSE_MOTION& aMotion ) = 0;
++    /** Button 1 (left), 2 (right) went down. */
++    virtual void        WebButton( int aButton ) = 0;
++    virtual const char* WebKind() const = 0;
++    /** The view's state as JSON (for the page's tests). */
++    virtual std::string WebState() const = 0;
++
++    /** The frame's activation (as KiCad's plugins get it): the last activated one wins ties. */
++    void WebSetFocus( bool aFocus );
++};
++
++/** A 2D canvas (GAL view): pan and zoom about the view's centre, as SPNAV_2D_PLUGIN does. */
++class WEB_SPACEMOUSE_2D : public WEB_SPACEMOUSE_TARGET
++{
++public:
++    WEB_SPACEMOUSE_2D( EDA_DRAW_PANEL_GAL* aCanvas, const char* aKind );
++
++    void SetCanvas( EDA_DRAW_PANEL_GAL* aCanvas ) { m_canvas = aCanvas; }
++
++    wxWindow*   WebWindow() const override;
++    void        WebMove( const WEB_SPACEMOUSE_MOTION& aMotion ) override;
++    void        WebButton( int aButton ) override;
++    const char* WebKind() const override { return m_kind; }
++    std::string WebState() const override;
++
++private:
++    EDA_DRAW_PANEL_GAL* m_canvas;
++    const char*         m_kind;
++};
++
++#endif // __EMSCRIPTEN__
++
++#endif // KICAD_WEB_SPACEMOUSE_H
+diff --git a/eeschema/navlib/CMakeLists.txt b/eeschema/navlib/CMakeLists.txt
+index fc3d940..dd50142 100644
+--- a/eeschema/navlib/CMakeLists.txt
++++ b/eeschema/navlib/CMakeLists.txt
+@@ -1,4 +1,17 @@
+ 
++# WASM (iS1 ECAD Editor): the 3D mouse comes from the page (WebHID), common/spacenav/web_spacemouse.cpp
++if( EMSCRIPTEN )
++    add_library(eeschema_navlib STATIC
++        "nl_schematic_plugin_web.cpp"
++    )
++    add_dependencies( eeschema_navlib common )
++    target_include_directories(eeschema_navlib PRIVATE
++        $<TARGET_PROPERTY:eeschema_kiface_objects,INCLUDE_DIRECTORIES>
++    )
++    target_link_libraries(eeschema_navlib kiplatform)
++    return()
++endif()
++
+ add_library(eeschema_navlib STATIC
+     "nl_schematic_plugin.cpp"
+     "nl_schematic_plugin_impl.cpp"
+diff --git a/eeschema/navlib/nl_schematic_plugin_web.cpp b/eeschema/navlib/nl_schematic_plugin_web.cpp
+new file mode 100644
+index 0000000..669cc5c
+--- /dev/null
++++ b/eeschema/navlib/nl_schematic_plugin_web.cpp
+@@ -0,0 +1,47 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * iS1 ECAD Editor: the 3D mouse read by the page over WebHID (common/spacenav/web_spacemouse.h).
++ *
++ * This program is free software: you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++// The browser build's NL_SCHEMATIC_PLUGIN (schematic and symbol editors): the page's 3D mouse
++// instead of the 3DxWare navlib. Built instead of nl_schematic_plugin{,_impl}.cpp under Emscripten.
++
++#include "nl_schematic_plugin.h"
++
++#include <spacenav/web_spacemouse.h>
++
++class NL_SCHEMATIC_PLUGIN_IMPL : public WEB_SPACEMOUSE_2D
++{
++public:
++    NL_SCHEMATIC_PLUGIN_IMPL() : WEB_SPACEMOUSE_2D( nullptr, "sch" ) {}
++};
++
++
++NL_SCHEMATIC_PLUGIN::NL_SCHEMATIC_PLUGIN() :
++        m_impl( std::make_unique<NL_SCHEMATIC_PLUGIN_IMPL>() )
++{
++}
++
++
++NL_SCHEMATIC_PLUGIN::~NL_SCHEMATIC_PLUGIN()
++{
++}
++
++
++void NL_SCHEMATIC_PLUGIN::SetCanvas( EDA_DRAW_PANEL_GAL* aViewport )
++{
++    if( m_impl )
++        m_impl->SetCanvas( aViewport );
++}
++
++
++void NL_SCHEMATIC_PLUGIN::SetFocus( bool aFocus )
++{
++    if( m_impl )
++        m_impl->WebSetFocus( aFocus );
++}
+diff --git a/pcbnew/navlib/CMakeLists.txt b/pcbnew/navlib/CMakeLists.txt
+index b6fceeb..ec3d2ad 100644
+--- a/pcbnew/navlib/CMakeLists.txt
++++ b/pcbnew/navlib/CMakeLists.txt
+@@ -1,12 +1,12 @@
+ 
+-# WASM: 3D mouse support not available, use stubs
++# WASM (iS1 ECAD Editor): the 3D mouse comes from the page (WebHID), common/spacenav/web_spacemouse.cpp
+ if( EMSCRIPTEN )
+     add_library(pcbnew_navlib STATIC
+-        "${KICAD_WASM_LAYER}/stubs/nl_pcbnew_plugin_stub.cpp"
++        "nl_pcbnew_plugin_web.cpp"
+     )
++    add_dependencies( pcbnew_navlib pcbcommon )
+     target_include_directories(pcbnew_navlib PRIVATE
+-        ${CMAKE_SOURCE_DIR}/pcbnew
+-        ${CMAKE_SOURCE_DIR}/include
++        $<TARGET_PROPERTY:pcbnew_kiface_objects,INCLUDE_DIRECTORIES>
+     )
+     return()
+ endif()
+diff --git a/pcbnew/navlib/nl_pcbnew_plugin_web.cpp b/pcbnew/navlib/nl_pcbnew_plugin_web.cpp
+new file mode 100644
+index 0000000..95fbf5c
+--- /dev/null
++++ b/pcbnew/navlib/nl_pcbnew_plugin_web.cpp
+@@ -0,0 +1,44 @@
++/*
++ * This program source code file is part of KiCad, a free EDA CAD application.
++ *
++ * iS1 ECAD Editor: the 3D mouse read by the page over WebHID (common/spacenav/web_spacemouse.h).
++ *
++ * This program is free software: you can redistribute it and/or modify it under the terms of the
++ * GNU General Public License as published by the Free Software Foundation, either version 3 of the
++ * License, or (at your option) any later version.
++ */
++
++// The browser build's NL_PCBNEW_PLUGIN (PCB and footprint editors): the page's 3D mouse instead
++// of the 3DxWare navlib. Built instead of nl_pcbnew_plugin{,_impl}.cpp under Emscripten.
++
++#include "nl_pcbnew_plugin.h"
++
++#include <pcb_draw_panel_gal.h>
++#include <spacenav/web_spacemouse.h>
++
++class NL_PCBNEW_PLUGIN_IMPL : public WEB_SPACEMOUSE_2D
++{
++public:
++    explicit NL_PCBNEW_PLUGIN_IMPL( PCB_DRAW_PANEL_GAL* aViewport ) :
++            WEB_SPACEMOUSE_2D( aViewport, "pcb" )
++    {
++    }
++};
++
++
++NL_PCBNEW_PLUGIN::NL_PCBNEW_PLUGIN( PCB_DRAW_PANEL_GAL* aViewport ) :
++        m_impl( std::make_unique<NL_PCBNEW_PLUGIN_IMPL>( aViewport ) )
++{
++}
++
++
++NL_PCBNEW_PLUGIN::~NL_PCBNEW_PLUGIN()
++{
++}
++
++
++void NL_PCBNEW_PLUGIN::SetFocus( bool aFocus )
++{
++    if( m_impl )
++        m_impl->WebSetFocus( aFocus );
++}

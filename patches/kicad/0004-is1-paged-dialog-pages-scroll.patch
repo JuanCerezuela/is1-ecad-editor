@@ -1,0 +1,76 @@
+diff --git a/common/widgets/wx_treebook.cpp b/common/widgets/wx_treebook.cpp
+--- a/common/widgets/wx_treebook.cpp
++++ b/common/widgets/wx_treebook.cpp
+@@ -23,23 +23,50 @@
+ 
+ #include <widgets/wx_treebook.h>
+ #include <wx/panel.h>
++#include <wx/scrolwin.h>
+ #include <wx/sizer.h>
+ #include <dialog_shim.h>
+ 
+ 
+-class LAZY_PAGE : public wxPanel
++#ifdef __WXWASM__
++// iS1 ECAD Editor: in the browser the "display" is the editor's area, often shorter than a page
++// of Preferences or Board Setup, and PAGED_DIALOG clamps the dialog to it. A wxPanel page shorter
++// than its sizer's minimum squeezes its stretchable rows to nothing and draws the rows after them
++// over them (Preferences > Common: the antialiasing row over "Accelerated Graphics"). The page
++// scrolls instead: laid out at its minimum height, with a vertical scroll bar.
++typedef wxScrolledWindow LAZY_PAGE_BASE;
++#else
++typedef wxPanel LAZY_PAGE_BASE;
++#endif
++
++class LAZY_PAGE : public LAZY_PAGE_BASE
+ {
+ public:
+     LAZY_PAGE( wxWindow* aParent, std::function<wxWindow*( wxWindow* aParent )> aLazyCtor ) :
+-            wxPanel( aParent, wxID_ANY ),
++#ifdef __WXWASM__
++            LAZY_PAGE_BASE( aParent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
++                            wxVSCROLL | wxTAB_TRAVERSAL ),
++#else
++            LAZY_PAGE_BASE( aParent, wxID_ANY ),
++#endif
+             m_lazyCtor( std::move( aLazyCtor ) ),
+             m_mainSizer( nullptr ),
+             m_contents( nullptr )
+     {
+         m_mainSizer = new wxBoxSizer( wxVERTICAL );
+         SetSizer( m_mainSizer );
++#ifdef __WXWASM__
++        SetScrollRate( 0, FromDIP( 10 ) );
++#endif
+     }
+ 
++#ifdef __WXWASM__
++    // wxScrolledWindow reports a small best size (it can scroll): report the content's minimum,
++    // so PAGED_DIALOG still sizes the dialog for the whole page and the page scrolls only when
++    // the dialog is clamped to the editor's area.
++    wxSize DoGetBestSize() const override { return m_mainSizer->GetMinSize(); }
++#endif
++
+     wxWindow* Resolve()
+     {
+         if( !m_contents )
+@@ -47,6 +74,10 @@
+             m_contents = m_lazyCtor( this );
+             m_mainSizer->Add( m_contents, 1, wxEXPAND, 5 );
+             m_mainSizer->Layout();
++#ifdef __WXWASM__
++            InvalidateBestSize();
++            FitInside();
++#endif
+ 
+             m_contents->TransferDataToWindow();
+ 
+@@ -70,7 +101,7 @@
+         if( show && m_contents )
+             m_contents->Show( true );
+ 
+-        return wxPanel::Show( show );
++        return LAZY_PAGE_BASE::Show( show );
+     }
+ 
+ private:

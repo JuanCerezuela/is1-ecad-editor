@@ -1,0 +1,86 @@
+diff --git a/eeschema/CMakeLists.txt b/eeschema/CMakeLists.txt
+index b86bbe0..7cc681e 100644
+--- a/eeschema/CMakeLists.txt
++++ b/eeschema/CMakeLists.txt
+@@ -114,17 +114,9 @@ if( EMSCRIPTEN )
+     list( REMOVE_ITEM EESCHEMA_SCH_IO
+         sch_io/database/sch_io_database.cpp
+         sch_io/geda/sch_io_geda.cpp
+-        sch_io/eagle/sch_io_eagle.cpp
+-        sch_io/cadstar/cadstar_sch_archive_loader.cpp
+-        sch_io/cadstar/cadstar_sch_archive_parser.cpp
+-        sch_io/cadstar/sch_io_cadstar_archive.cpp
+         sch_io/ltspice/ltspice_schematic.cpp
+         sch_io/ltspice/sch_io_ltspice.cpp
+         sch_io/ltspice/sch_io_ltspice_parser.cpp
+-        sch_io/easyeda/sch_easyeda_parser.cpp
+-        sch_io/easyeda/sch_io_easyeda.cpp
+-        sch_io/easyedapro/sch_easyedapro_parser.cpp
+-        sch_io/easyedapro/sch_io_easyedapro.cpp
+ 
+         # PADS Logic IO plugin
+         sch_io/pads/sch_io_pads.cpp
+@@ -134,6 +126,22 @@ if( EMSCRIPTEN )
+     )
+ endif()
+ 
++# iS1 ECAD: the EAGLE, CADSTAR and EasyEDA (Std, Pro) schematic importers are built for the
++# editor (Import non-KiCad project); the symbol converter's tree leaves them out (its diet drops
++# the graphics importers EasyEDA uses, and sch_io_mgr.cpp does not register them there).
++if( EMSCRIPTEN AND KICAD_SYM_CONVERTER_WASM )
++    list( REMOVE_ITEM EESCHEMA_SCH_IO
++        sch_io/eagle/sch_io_eagle.cpp
++        sch_io/cadstar/cadstar_sch_archive_loader.cpp
++        sch_io/cadstar/cadstar_sch_archive_parser.cpp
++        sch_io/cadstar/sch_io_cadstar_archive.cpp
++        sch_io/easyeda/sch_easyeda_parser.cpp
++        sch_io/easyeda/sch_io_easyeda.cpp
++        sch_io/easyedapro/sch_easyedapro_parser.cpp
++        sch_io/easyedapro/sch_io_easyedapro.cpp
++    )
++endif()
++
+ set( EESCHEMA_DLGS
+     dialogs/dialog_annotate.cpp
+     dialogs/dialog_annotate_base.cpp
+diff --git a/eeschema/sch_io/sch_io_mgr.cpp b/eeschema/sch_io/sch_io_mgr.cpp
+index 9dd9d76..b8bfbf9 100644
+--- a/eeschema/sch_io/sch_io_mgr.cpp
++++ b/eeschema/sch_io/sch_io_mgr.cpp
+@@ -32,15 +32,16 @@
+ // Third-party importers and the database plugin are excluded from the WASM
+ // build (see kicad/eeschema/CMakeLists.txt). Their FindPlugin cases below
+ // return nullptr on WASM.
+-// iS1 ECAD: the Altium importer is built for WASM too (Import Altium project).
++// iS1 ECAD: the Altium, EAGLE, CADSTAR and EasyEDA (Std, Pro) importers are built for WASM
++// too (Import non-KiCad project), except in the symbol converter's tree.
+ #if !defined( KICAD_SYM_CONVERTER_WASM )
+ #include <sch_io/altium/sch_io_altium.h>
+-#endif
+-#ifndef __EMSCRIPTEN__
+ #include <sch_io/eagle/sch_io_eagle.h>
+ #include <sch_io/cadstar/sch_io_cadstar_archive.h>
+ #include <sch_io/easyeda/sch_io_easyeda.h>
+ #include <sch_io/easyedapro/sch_io_easyedapro.h>
++#endif
++#ifndef __EMSCRIPTEN__
+ #include <sch_io/geda/sch_io_geda.h>
+ #include <sch_io/database/sch_io_database.h>
+ #include <sch_io/ltspice/sch_io_ltspice.h>
+@@ -86,13 +87,13 @@ SCH_IO* SCH_IO_MGR::FindPlugin( SCH_FILE_T aFileType )
+     case SCH_HTTP:            return new SCH_IO_HTTP_LIB();
+     case SCH_PCBJAM:          return new SCH_IO_PCBJAM_LIB();
+     case SCH_ALTIUM:          return new SCH_IO_ALTIUM();
+-#endif
+-#ifndef __EMSCRIPTEN__
+     case SCH_CADSTAR_ARCHIVE: return new SCH_IO_CADSTAR_ARCHIVE();
+-    case SCH_DATABASE:        return new SCH_IO_DATABASE();
+     case SCH_EAGLE:           return new SCH_IO_EAGLE();
+     case SCH_EASYEDA:         return new SCH_IO_EASYEDA();
+     case SCH_EASYEDAPRO:      return new SCH_IO_EASYEDAPRO();
++#endif
++#ifndef __EMSCRIPTEN__
++    case SCH_DATABASE:        return new SCH_IO_DATABASE();
+     case SCH_GEDA:            return new SCH_IO_GEDA();
+     case SCH_LTSPICE:         return new SCH_IO_LTSPICE();
+     case SCH_PADS:            return new SCH_IO_PADS();

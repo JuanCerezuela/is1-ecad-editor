@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="robots" content="noindex" />
+    <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+    <title>About iS1 ECAD Editor</title>
+    <style>
+      body { font: 15px/1.55 system-ui, sans-serif; max-width: 46rem; margin: 2.5rem auto; padding: 0 1.25rem; color: #18181b; background: #fafafa; }
+      h1 { font-size: 1.4rem; margin-bottom: .25rem; } h2 { font-size: 1.05rem; margin-top: 2rem; }
+      code { font-size: .9em; } a { color: #1f7a80; } .muted { color: #63636b; }
+      @media (prefers-color-scheme: dark) { body { color: #f4f4f5; background: #0b0b0d; } a { color: #5cc2c8; } .muted { color: #a1a1aa; } }
+    </style>
+  </head>
+  <body>
+    <h1>iS1 ECAD Editor</h1>
+    <p class="muted" id="build"></p>
+
+    <p>iS1 ECAD Editor is based on KiCad (<a href="https://www.kicad.org/" rel="noreferrer">kicad.org</a>)
+    and PCBJam, free software under the GNU GPL v3 or later, with NO WARRANTY.
+    Source code: <a href="source.tar.gz">/is1-ecad/source.tar.gz</a></p>
+    <!--IS1-ECAD-LIBRARIES-->
+
+    <h2>What this is</h2>
+    <p>iS1 ECAD Editor is a modified version of PCBJam (KiCad compiled to WebAssembly, with a web
+    editor around it), renamed and adapted to run inside iS1 PDM. It is not PCBJam and not KiCad,
+    and is not affiliated with or endorsed by their authors. It is a separate program: iS1 PDM
+    shows it in a frame and exchanges files and messages with it over HTTP and
+    <code>postMessage</code>.</p>
+
+    <h2>Error reports, usage and problem reports</h2>
+    <p>When the editor fails, it sends an error report (the error message and stack, what was
+    clicked just before, the page address without its query, the editor version), and when it
+    opens and closes, a usage record (which editor, how long it took to load, the browser,
+    memory, cores and graphics card, how long it stayed open). "Report a problem" sends what
+    you write with logs and a screenshot. All of it goes only to the iS1 PDM server that serves
+    this editor, where its administrators see it; nothing goes to any third party.</p>
+
+    <h2>Source code and changes</h2>
+    <ul>
+      <li><a href="source.tar.gz">source.tar.gz</a>: the complete corresponding source of exactly
+        what is served here (PCBJam at its commit with KiCad, wxWidgets and the shared packages,
+        the source archives of the libraries compiled in, ngspice among them, the iS1 changes and
+        the build script that produced this build), under the licences it carries.</li>
+      <li><a href="CHANGES-IS1-ECAD.md">CHANGES-IS1-ECAD.md</a>: what was changed, and when.</li>
+    </ul>
+
+    <h2>Licences</h2>
+    <ul>
+      <li><a href="licenses/LICENSE-pcbjam.txt">PCBJam</a>: GNU General Public License v3 or later.</li>
+      <li>The circuit simulator runs ngspice (<a href="https://ngspice.sourceforge.io/" rel="noreferrer">ngspice.sourceforge.io</a>),
+        under the modified (3-clause) BSD licence and the other licences its source lists:
+        <a href="licenses/">licenses/dependencies/ngspice-*/COPYING</a>.</li>
+      <li><a href="licenses/">KiCad, wxWidgets, the PCBJam shared packages (MIT), the libraries
+        compiled into the WebAssembly (OpenCASCADE, Cairo, FreeType, HarfBuzz, Boost and others)
+        and the other components</a>: their licence files, as they come in their sources.</li>
+    </ul>
+    <p>This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+    without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See
+    the GNU General Public License for more details. KiCad's own About dialog (Help &rsaquo; About
+    KiCad, inside the editor) lists KiCad's authors, contributors and licence.</p>
+    <script>
+      fetch("BUILD-INFO.txt").then((r) => (r.ok ? r.text() : "")).then((t) => {
+        const tag = /^version=(.*)$/m.exec(t), sha = /^pcbjam=(.*)$/m.exec(t);
+        if (tag) document.getElementById("build").textContent =
+          "Version " + tag[1] + (sha ? " (PCBJam " + sha[1].slice(0, 12) + ")" : "");
+      }).catch(() => {});
+    </script>
+  </body>
+</html>

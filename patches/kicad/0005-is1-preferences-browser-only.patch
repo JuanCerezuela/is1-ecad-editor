@@ -1,0 +1,108 @@
+diff --git a/common/dialogs/panel_common_settings.cpp b/common/dialogs/panel_common_settings.cpp
+--- a/common/dialogs/panel_common_settings.cpp
++++ b/common/dialogs/panel_common_settings.cpp
+@@ -136,6 +136,39 @@
+     int    minWidth = m_highContrastCtrl->GetTextExtent( wxT( "XXX.XXX" ) ).GetWidth();
+ 
+     m_highContrastCtrl->SetMinSize( wxSize( minWidth, minSize.GetHeight() ) );
++
++#ifdef __EMSCRIPTEN__
++    // iS1 ECAD Editor: settings with no meaning in the browser are not shown (there are no helper
++    // applications to start, the project is reopened by iS1 PDM and its backups stay where the
++    // editor keeps the project). The controls stay, hidden, so loading, saving and Reset to
++    // Defaults work as on the desktop and keep the stored values.
++    auto hideRow = [this]( wxWindow* aCtrl )
++    {
++        // the item of bLeftSizer (or of the session/backup sizers) that holds aCtrl
++        for( wxSizerItem* item : bLeftSizer->GetChildren() )
++        {
++            if( item->IsSizer() && item->GetSizer()->GetItem( aCtrl, true ) )
++            {
++                item->Show( false );
++                return;
++            }
++        }
++
++        aCtrl->Show( false );
++    };
++
++    m_staticText21->Show( false );  // "Helper Applications"
++    m_staticline2->Show( false );
++    hideRow( m_textEditorPath );    // text editor, file manager, PDF viewer
++
++    m_cbRememberOpenFiles->Show( false );
++    m_focusFollowSchPcb->Show( false );  // one editor per page: there is no other window to raise
++    m_staticTextBackupFormat->Show( false );
++    m_choiceBackupFormat->Show( false );
++    m_staticTextBackupLocation->Show( false );
++    m_choiceBackupLocation->Show( false );
++    Layout();
++#endif
+ }
+ 
+ 
+diff --git a/common/eda_base_frame.cpp b/common/eda_base_frame.cpp
+--- a/common/eda_base_frame.cpp
++++ b/common/eda_base_frame.cpp
+@@ -1658,11 +1658,14 @@
+ 
+         book->AddPage( hotkeysPanel, _( "Hotkeys" ) );
+ 
++#ifndef __EMSCRIPTEN__
++        // iS1 ECAD Editor: versions are kept by iS1 PDM; there is no Git in the browser
+         book->AddLazyPage(
+                 []( wxWindow* aParent ) -> wxWindow*
+                 {
+                     return new PANEL_GIT_REPOS( aParent );
+                 }, _( "Version Control" ) );
++#endif
+ 
+ #ifdef KICAD_USE_SENTRY
+         book->AddLazyPage(
+@@ -1706,7 +1709,10 @@
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_COLORS ), _( "Colors" ) );
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_TOOLBARS ), _( "Toolbars" ) );
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_FIELD_NAME_TEMPLATES ), _( "Field Name Templates" ) );
++#ifndef __EMSCRIPTEN__
++                // iS1 ECAD Editor: no ODBC database libraries in the browser
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_DATA_SOURCES ), _( "Data Sources" ) );
++#endif
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_SCH_SIMULATOR ), _( "Simulator" ) );
+             }
+         }
+@@ -1744,7 +1750,10 @@
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_EDIT_OPTIONS ), _( "Editing Options" ) );
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_COLORS ), _( "Colors" ) );
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_TOOLBARS ), _( "Toolbars" ) );
++#ifndef __EMSCRIPTEN__
++                // iS1 ECAD Editor: no Python action plugins in the browser
+                 book->AddLazySubPage( LAZY_CTOR( PANEL_PCB_ACTION_PLUGINS ), _( "Plugins" ) );
++#endif
+ 
+                 if( GetFrameType() == FRAME_PCB_DISPLAY3D )
+                     expand.push_back( (int) book->GetPageCount() );
+@@ -1807,7 +1816,8 @@
+         {
+         }
+ 
+-#ifdef KICAD_IPC_API
++#if defined( KICAD_IPC_API ) && !defined( __EMSCRIPTEN__ )
++        // iS1 ECAD Editor: no Python interpreter or KiCad API server in the browser
+         book->AddPage( new PANEL_PLUGIN_SETTINGS( book ), _( "Plugins" ) );
+ #endif
+ 
+diff --git a/common/widgets/paged_dialog.cpp b/common/widgets/paged_dialog.cpp
+--- a/common/widgets/paged_dialog.cpp
++++ b/common/widgets/paged_dialog.cpp
+@@ -87,6 +87,11 @@
+         m_buttonsSizer->Add( m_resetButton, 0, wxALIGN_CENTER_VERTICAL|wxRIGHT|wxLEFT, 5 );
+     }
+ 
++#ifdef __EMSCRIPTEN__
++    // iS1 ECAD Editor: the preferences live in the browser's storage, there is no folder to open
++    aShowOpenFolder = false;
++#endif
++
+     if( aShowOpenFolder )
+     {
+ #ifdef __WXMAC__

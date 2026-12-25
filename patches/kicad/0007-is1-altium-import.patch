@@ -1,0 +1,172 @@
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index 3121433d..587ffd2e 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -764,8 +764,8 @@ set( COMMON_IO_SRCS
+     io/csv.cpp
+     )
+ 
+-# Altium import not supported on WASM (compoundfilereader uses non-standard std::basic_string<unsigned short>)
+-if( NOT EMSCRIPTEN )
++# Altium import (iS1 ECAD: on WASM too; compoundfilereader's utf16string is std::u16string)
++if( TRUE )
+     list( APPEND COMMON_IO_SRCS
+         io/altium/altium_binary_parser.cpp
+         io/altium/altium_ascii_parser.cpp
+@@ -983,9 +983,7 @@ add_dependencies( common version_header )
+ if( TARGET remote_provider_schema_build_copy )
+     add_dependencies( common remote_provider_schema_build_copy )
+ endif()
+-if( NOT EMSCRIPTEN )
+-    add_dependencies( common compoundfilereader )  # used by altium_parser.cpp
+-endif()
++add_dependencies( common compoundfilereader )  # used by altium_parser.cpp
+ 
+ target_link_libraries( common
+     libcontext
+diff --git a/eeschema/CMakeLists.txt b/eeschema/CMakeLists.txt
+index dbaf4b2d..b86bbe0f 100644
+--- a/eeschema/CMakeLists.txt
++++ b/eeschema/CMakeLists.txt
+@@ -115,8 +115,6 @@ if( EMSCRIPTEN )
+         sch_io/database/sch_io_database.cpp
+         sch_io/geda/sch_io_geda.cpp
+         sch_io/eagle/sch_io_eagle.cpp
+-        sch_io/altium/altium_parser_sch.cpp
+-        sch_io/altium/sch_io_altium.cpp
+         sch_io/cadstar/cadstar_sch_archive_loader.cpp
+         sch_io/cadstar/cadstar_sch_archive_parser.cpp
+         sch_io/cadstar/sch_io_cadstar_archive.cpp
+diff --git a/eeschema/sch_io/sch_io_mgr.cpp b/eeschema/sch_io/sch_io_mgr.cpp
+index fd362050..9dd9d764 100644
+--- a/eeschema/sch_io/sch_io_mgr.cpp
++++ b/eeschema/sch_io/sch_io_mgr.cpp
+@@ -32,9 +32,12 @@
+ // Third-party importers and the database plugin are excluded from the WASM
+ // build (see kicad/eeschema/CMakeLists.txt). Their FindPlugin cases below
+ // return nullptr on WASM.
++// iS1 ECAD: the Altium importer is built for WASM too (Import Altium project).
++#if !defined( KICAD_SYM_CONVERTER_WASM )
++#include <sch_io/altium/sch_io_altium.h>
++#endif
+ #ifndef __EMSCRIPTEN__
+ #include <sch_io/eagle/sch_io_eagle.h>
+-#include <sch_io/altium/sch_io_altium.h>
+ #include <sch_io/cadstar/sch_io_cadstar_archive.h>
+ #include <sch_io/easyeda/sch_io_easyeda.h>
+ #include <sch_io/easyedapro/sch_io_easyedapro.h>
+@@ -82,9 +85,9 @@ SCH_IO* SCH_IO_MGR::FindPlugin( SCH_FILE_T aFileType )
+     // keeps it free of any JS host / network dependency.
+     case SCH_HTTP:            return new SCH_IO_HTTP_LIB();
+     case SCH_PCBJAM:          return new SCH_IO_PCBJAM_LIB();
++    case SCH_ALTIUM:          return new SCH_IO_ALTIUM();
+ #endif
+ #ifndef __EMSCRIPTEN__
+-    case SCH_ALTIUM:          return new SCH_IO_ALTIUM();
+     case SCH_CADSTAR_ARCHIVE: return new SCH_IO_CADSTAR_ARCHIVE();
+     case SCH_DATABASE:        return new SCH_IO_DATABASE();
+     case SCH_EAGLE:           return new SCH_IO_EAGLE();
+diff --git a/pcbnew/CMakeLists.txt b/pcbnew/CMakeLists.txt
+index 6ae9d446..368de656 100644
+--- a/pcbnew/CMakeLists.txt
++++ b/pcbnew/CMakeLists.txt
+@@ -797,11 +797,12 @@ endif()
+ 
+ 
+ add_subdirectory( pcb_io/pcad )
++# iS1 ECAD: Altium on WASM too (compoundfilereader's utf16string is std::u16string). Allegro stays
++# out: it reads through KIPLATFORM::IO::MAPPED_FILE, which the WASM platform layer doesn't have.
+ if( NOT EMSCRIPTEN )
+-    # Altium/Allegro use std::basic_string<unsigned short> which Emscripten libc++ doesn't support
+     add_subdirectory( pcb_io/allegro )
+-    add_subdirectory( pcb_io/altium )
+ endif()
++add_subdirectory( pcb_io/altium )
+ add_subdirectory( pcb_io/cadstar )
+ add_subdirectory( pcb_io/easyeda )
+ add_subdirectory( pcb_io/easyedapro )
+@@ -812,9 +813,8 @@ add_subdirectory( pcb_io/pads )
+ 
+ set( PCBNEW_IO_LIBRARIES pcad2kicadpcb allegro2pcbnew altium2pcbnew cadstar2pcbnew easyeda easyedapro fabmaster ipc2581 odbpp pads2pcbnew CACHE INTERNAL "")
+ if( EMSCRIPTEN )
+-    # Altium/Allegro use std::basic_string<unsigned short>, which Emscripten's libc++ doesn't
+-    # support; drop them from the (cross-directory) cache so cvpcb/qa consumers stay correct.
+-    list( REMOVE_ITEM PCBNEW_IO_LIBRARIES altium2pcbnew allegro2pcbnew )
++    # Allegro needs KIPLATFORM::IO::MAPPED_FILE (not in the WASM platform layer): not built there.
++    list( REMOVE_ITEM PCBNEW_IO_LIBRARIES allegro2pcbnew )
+     set( PCBNEW_IO_LIBRARIES "${PCBNEW_IO_LIBRARIES}" CACHE INTERNAL "" FORCE )
+ endif()
+ 
+diff --git a/pcbnew/pcb_io/pcb_io_mgr.cpp b/pcbnew/pcb_io/pcb_io_mgr.cpp
+index 724663eb..3322e4c8 100644
+--- a/pcbnew/pcb_io/pcb_io_mgr.cpp
++++ b/pcbnew/pcb_io/pcb_io_mgr.cpp
+@@ -37,13 +37,14 @@
+ #include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
+ #include <pcb_io/kicad_legacy/pcb_io_kicad_legacy.h>
+ #include <pcb_io/pcad/pcb_io_pcad.h>
++// iS1 ECAD: Altium is built for WASM too (Import Altium project); Allegro is not (MAPPED_FILE).
+ #ifndef __EMSCRIPTEN__
+ #include <pcb_io/allegro/pcb_io_allegro.h>
++#endif
+ #include <pcb_io/altium/pcb_io_altium_circuit_maker.h>
+ #include <pcb_io/altium/pcb_io_altium_circuit_studio.h>
+ #include <pcb_io/altium/pcb_io_altium_designer.h>
+ #include <pcb_io/altium/pcb_io_solidworks.h>
+-#endif
+ #include <pcb_io/cadstar/pcb_io_cadstar_archive.h>
+ #include <pcb_io/fabmaster/pcb_io_fabmaster.h>
+ #include <pcb_io/easyeda/pcb_io_easyeda_plugin.h>
+@@ -305,6 +306,7 @@ static PCB_IO_MGR::REGISTER_PLUGIN registerAllegroPlugin(
+     PCB_IO_MGR::ALLEGRO,
+     wxT( "Allegro" ),
+     []() -> PCB_IO* { return new PCB_IO_ALLEGRO; } );
++#endif
+ 
+ static PCB_IO_MGR::REGISTER_PLUGIN registerAltiumCircuitMakerPlugin(
+         PCB_IO_MGR::ALTIUM_CIRCUIT_MAKER,
+@@ -320,7 +322,6 @@ static PCB_IO_MGR::REGISTER_PLUGIN registerAltiumDesignerPlugin(
+         PCB_IO_MGR::ALTIUM_DESIGNER,
+         wxT( "Altium Designer" ),
+         []() -> PCB_IO* { return new PCB_IO_ALTIUM_DESIGNER; } );
+-#endif
+ 
+ static PCB_IO_MGR::REGISTER_PLUGIN registerCadstarArchivePlugin(
+         PCB_IO_MGR::CADSTAR_PCB_ARCHIVE,
+@@ -357,12 +358,10 @@ static PCB_IO_MGR::REGISTER_PLUGIN registerPcadPlugin(
+         wxT( "P-Cad" ),
+         []() -> PCB_IO* { return new PCB_IO_PCAD; } );
+ 
+-#ifndef __EMSCRIPTEN__
+ static PCB_IO_MGR::REGISTER_PLUGIN registerSolidworksPCBPlugin(
+         PCB_IO_MGR::SOLIDWORKS_PCB,
+         wxT( "Solidworks PCB" ),
+         []() -> PCB_IO* { return new PCB_IO_SOLIDWORKS; } );
+-#endif
+ 
+ static PCB_IO_MGR::REGISTER_PLUGIN registerIPC2581Plugin(
+         PCB_IO_MGR::IPC2581,
+diff --git a/thirdparty/compoundfilereader/compoundfilereader.h b/thirdparty/compoundfilereader/compoundfilereader.h
+index 8c840d24..d60e23e7 100644
+--- a/thirdparty/compoundfilereader/compoundfilereader.h
++++ b/thirdparty/compoundfilereader/compoundfilereader.h
+@@ -262,7 +262,9 @@ struct helper
+     }
+ };
+ 
+-typedef std::basic_string<uint16_t> utf16string;
++// iS1 ECAD: std::u16string (char16_t has standard char_traits) instead of
++// std::basic_string<uint16_t>, which libc++ (Emscripten's, and LLVM 19+) no longer accepts.
++typedef std::u16string utf16string;
+ typedef std::function<int(const COMPOUND_FILE_ENTRY*, const utf16string& dir, int level)>
+     EnumFilesCallback;
+ 
+@@ -402,7 +404,7 @@ private:
+             utf16string newDir = dir;
+             if (dir.length() != 0)
+                 newDir.append(1, '\n');
+-            newDir.append(entry->name, entry->nameLen / 2 - 1);
++            newDir.append(reinterpret_cast<const char16_t*>(entry->name), entry->nameLen / 2 - 1);
+             EnumNodes(child, currentLevel + 1, maxLevel, newDir, callback, visited);
+         }
+ 

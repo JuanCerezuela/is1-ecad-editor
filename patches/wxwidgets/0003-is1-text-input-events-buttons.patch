@@ -1,0 +1,368 @@
+iS1: typed values reach every app, dialog keys and push buttons as on the desktop.
+
+- The DOM bridge's runtime helpers (stringToNewUTF8 and the UTF-8 helpers its
+  EM_ASM blocks call) are declared by the port itself (EM_JS_DEPS in
+  src/wasm/window.cpp). An app whose own code didn't happen to pull in
+  stringToNewUTF8 (the PCB Calculator) threw on every read of a typed value:
+  wxEVT_TEXT never fired, GetValue() kept the old text, no result updated.
+- Single-line wxTextCtrl and labelled wxButton get a font-derived minimum
+  height (as wxChoice already had): measured before layout, they came out a
+  sliver tall and rows of flex grids crowded or overlapped.
+- Esc typed into a text field reaches the dialog (wxEVT_CHAR_HOOK: Cancel;
+  a grid cell editor takes it first); Enter in a single-line field that
+  doesn't take Enter presses the dialog's default button (wxGTK/wxMSW).
+- Push buttons look like iS1 PDM Web's .btn: border, radius, hover, pressed,
+  focus ring, disabled; the default button (SetDefault, else a dialog's
+  wxID_OK) is primary (filled #2860c6). Labelled buttons are at least 80 px.
+
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index 12da3e1..474def5 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -64,7 +64,44 @@
+         'color-scheme:dark;}' +
+       // checkbox/radio inputs are CHILDREN of a label.wx-dom-control, so the
+       // rule above never reaches them; flip their color-scheme too.
+-      'html.dark label.wx-dom-control{color-scheme:dark;}';
++      'html.dark label.wx-dom-control{color-scheme:dark;}' +
++      // Push buttons (wxButton, its stock OK/Cancel/Apply/Help, bitmap
++      // buttons with a label, toggle buttons) look like iS1 PDM Web's .btn /
++      // .btn.primary: the page's CSS reset otherwise leaves bare text (iS1).
++      // !important where the factory sets inline styles (padding, opacity).
++      'button.wx-dom-control{border:1px solid #b0bac2;border-radius:5px;' +
++        'background:#ffffff;color:#15232b;padding:0 14px !important;' +
++        'cursor:default;font-weight:500;' +
++        'box-shadow:0 1px 0 rgba(16,35,45,.04);' +
++        'transition:background-color .08s,border-color .08s;}' +
++      'button.wx-dom-control[data-wx-icon-only]{padding:0 4px !important;}' +
++      'button.wx-dom-control:hover:not(:disabled){background:#eef1f4;' +
++        'border-color:#8f9ba5;}' +
++      'button.wx-dom-control:active:not(:disabled),' +
++      'button.wx-dom-control[aria-pressed="true"]{background:#e1e7eb;' +
++        'box-shadow:inset 0 1px 2px rgba(16,35,45,.15);}' +
++      'button.wx-dom-control:focus-visible{outline:2px solid #2860c6;' +
++        'outline-offset:1px;}' +
++      'button.wx-dom-control:disabled{opacity:1 !important;color:#6e767c;' +
++        'border-color:#d5dbe0;background:#f4f6f8;box-shadow:none;}' +
++      'button.wx-dom-control[data-wx-default]{background:#2860c6;' +
++        'border-color:#2860c6;color:#ffffff;' +
++        'box-shadow:inset 0 -1px 0 rgba(0,0,0,.12);}' +
++      'button.wx-dom-control[data-wx-default]:hover:not(:disabled)' +
++        '{background:#1f4fa8;border-color:#1f4fa8;}' +
++      'button.wx-dom-control[data-wx-default]:active:not(:disabled)' +
++        '{background:#1a438f;border-color:#1a438f;}' +
++      'button.wx-dom-control[data-wx-default]:disabled{background:#9db5e3;' +
++        'border-color:#9db5e3;color:#ffffff;}' +
++      'html.dark button.wx-dom-control{background:#2d2d3e;color:#e4e4ee;' +
++        'border-color:#5a5a72;}' +
++      'html.dark button.wx-dom-control:hover:not(:disabled){background:#3a3a54;}' +
++      'html.dark button.wx-dom-control:disabled{background:#23233a;' +
++        'color:#8a8aa0;border-color:#3a3a54;}' +
++      'html.dark button.wx-dom-control[data-wx-default]{background:#3d6ae0;' +
++        'border-color:#3d6ae0;color:#ffffff;}' +
++      'html.dark button.wx-dom-control[data-wx-default]:hover:not(:disabled)' +
++        '{background:#335bc4;}';
+     var style = document.createElement('style');
+     style.id = 'wx-dom-dark-theme';
+     style.textContent = css;
+@@ -80,7 +117,7 @@
+               ENTER: 6, SPIN_UP: 7, SPIN_DOWN: 8, MENU: 9, TOOL: 10,
+               TAB: 11, SCROLL: 12,
+               KEY_UP: 13, KEY_DOWN: 14, KEY_PAGEUP: 15, KEY_PAGEDOWN: 16,
+-              DBLCLICK: 17 };
++              DBLCLICK: 17, KEY_ESCAPE: 18 };
+   // Navigation keys an <input> does not need for editing, forwarded to wx as
+   // wxEVT_CHAR_HOOK (findings O-2: filter-box Enter/arrows were dead).
+   var NAV_KEY_EVT = { ArrowUp: EVT.KEY_UP, ArrowDown: EVT.KEY_DOWN,
+@@ -478,6 +515,10 @@
+           if (ev.key === 'Enter' && valueEl.tagName === 'INPUT') {
+             swallowEnterKeypress();
+             dispatch(domId, EVT.ENTER);
++          } else if (ev.key === 'Escape' && !ev.isComposing) {
++            // Esc belongs to the dialog (Cancel) as on the desktop; the
++            // stopPropagation below kept it from wx altogether (iS1).
++            dispatch(domId, EVT.KEY_ESCAPE);
+           } else if (valueEl.tagName === 'INPUT' && NAV_KEY_EVT[ev.key] &&
+                      !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+             // Fire-and-forget: wx_dom_event is a promising export, so the
+@@ -559,8 +600,17 @@
+   window.wxDomSetText = function (domId, text) {
+     var target = labels.get(domId) || controls.get(domId);
+     if (target) target.textContent = text;
++    markIconOnly(controls.get(domId));
+   };
+ 
++  // A push button showing only a bitmap keeps a narrow padding (iS1).
++  function markIconOnly(el) {
++    if (!el || el.tagName !== 'BUTTON') return;
++    var iconOnly = !!el.querySelector('img') && !el.textContent.trim();
++    if (iconOnly) el.dataset.wxIconOnly = '1';
++    else delete el.dataset.wxIconOnly;
++  }
++
+   window.wxDomSetValue = function (domId, value) {
+     var el = inputs.get(domId) || controls.get(domId);
+     // Skip no-op assignments: setting .value always collapses the caret to
+@@ -1021,6 +1071,7 @@
+     if (w > 0) { img.width = w; img.style.width = w + 'px'; }
+     if (h > 0) { img.height = h; img.style.height = h + 'px'; }
+     img.src = dataUrl;
++    markIconOnly(el);
+   };
+ 
+   window.wxDomSetEnabled = function (domId, enabled) {
+@@ -1031,6 +1082,23 @@
+     if (root) root.style.opacity = enabled ? '' : '0.5';
+   };
+ 
++  // The default (primary) push button of a top-level window (iS1,
++  // wxButton::SetDefault): one per window container. weak: only if none is
++  // marked yet (a dialog's wxID_OK at creation); a later SetDefault wins.
++  window.wxDomSetDefaultButton = function (domId, weak) {
++    var el = controls.get(domId);
++    if (!el || el.tagName !== 'BUTTON') return;
++    var scope = el.parentElement;
++    if (scope) {
++      var marked = scope.querySelectorAll(':scope > button[data-wx-default]');
++      if (weak && marked.length) return;
++      for (var i = 0; i < marked.length; i++) {
++        if (marked[i] !== el) delete marked[i].dataset.wxDefault;
++      }
++    }
++    el.dataset.wxDefault = weak ? 'ok' : '1';
++  };
++
+   window.wxDomSetReadOnly = function (domId, readOnly) {
+     var el = inputs.get(domId) || controls.get(domId);
+     if (el) el.readOnly = !!readOnly;
+diff --git a/include/wx/wasm/private/dom.h b/include/wx/wasm/private/dom.h
+index e92c2d9..c56793e 100644
+--- a/include/wx/wasm/private/dom.h
++++ b/include/wx/wasm/private/dom.h
+@@ -51,6 +51,22 @@ inline void wxDomSetText(int domId, const wxString& text)
+     EM_ASM({ wxDomSetText($0, UTF8ToString($1)); }, domId, (const char *)text.utf8_str());
+ }
+ 
++// Esc typed into a DOM editable (wx-dom.js EVT.KEY_ESCAPE) -> wxEVT_CHAR_HOOK
++// (WXK_ESCAPE): a dialog's Esc = Cancel, as on the desktop (iS1). Kept out of
++// the public wxDomEventKind (wx/wasm/window.h), whose change would rebuild
++// every app that includes wx.
++#define wxDOM_EVENT_KEY_ESCAPE static_cast<wxDomEventKind>(18)
++
++// Marks a <button> as its window's default (primary) button, clearing the
++// mark from the other buttons of the same top-level window (iS1). weak: only
++// when no button of that window is marked yet (a dialog's wxID_OK before any
++// SetDefault), and a later SetDefault replaces it.
++inline void wxDomSetDefaultButton(int domId, bool weak)
++{
++    EM_ASM({ if (window.wxDomSetDefaultButton) wxDomSetDefaultButton($0, !!$1); },
++           domId, weak);
++}
++
+ // value property — for <input>/<textarea>.
+ inline void wxDomSetValue(int domId, const wxString& value)
+ {
+diff --git a/src/wasm/button.cpp b/src/wasm/button.cpp
+index afdda50..31d8dd7 100644
+--- a/src/wasm/button.cpp
++++ b/src/wasm/button.cpp
+@@ -52,6 +52,12 @@ bool wxButton::Create(wxWindow *parent, wxWindowID id,
+ 
+     SetLabel(lbl);
+ 
++    // A dialog's OK is its primary button until something else is made the
++    // default (KiCad's SetupStandardButtons calls SetDefault on the
++    // affirmative button; plain wx dialogs often don't) (iS1).
++    if (id == wxID_OK && WasmGetDomId())
++        wxDomSetDefaultButton(WasmGetDomId(), true);
++
+     return true;
+ }
+ 
+@@ -84,7 +90,9 @@ wxWindow *wxButton::SetDefault()
+ {
+     wxWindow *oldDefault = wxButtonBase::SetDefault();
+ 
+-    // TODO(dom-phase-3): reflect default-button styling on the DOM element.
++    // The primary look (filled, build/wasm/wx-dom.js) follows the default.
++    if (WasmGetDomId())
++        wxDomSetDefaultButton(WasmGetDomId(), false);
+ 
+     return oldDefault;
+ }
+diff --git a/src/wasm/control.cpp b/src/wasm/control.cpp
+index cdc29fb..f978995 100644
+--- a/src/wasm/control.cpp
++++ b/src/wasm/control.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "wx/control.h"
+ 
++#include "wx/button.h"
++#include "wx/textctrl.h"
+ #include "wx/wasm/private/dom.h"
+ 
+ wxIMPLEMENT_DYNAMIC_CLASS(wxControl, wxWindow);
+@@ -43,6 +45,33 @@ bool wxControl::Create(wxWindow *parent, wxWindowID id,
+     return isCreated;
+ }
+ 
++// The DOM measure is taken before layout and comes out a sliver tall for a
++// single-line <input> (15 px for a 14 px line) or a labelled <button>
++// (16 px): rows of flex grids crowd or overlap (PCB Calculator, Track Width).
++// Floor them to a line plus padding and border, as wxChoice::DoGetBestSize
++// does; a labelled button is at least 80 px wide unless wxBU_EXACTFIT (iS1).
++// Here rather than in overrides so that wx's public headers stay unchanged.
++static wxSize WasmFloorBestSize(const wxControl *self, wxSize best)
++{
++#if wxUSE_TEXTCTRL
++    if (const wxTextCtrl *text = wxDynamicCast(self, wxTextCtrl))
++    {
++        if (!text->IsMultiLine())
++            best.y = wxMax(best.y, self->GetCharHeight() + 10);
++        return best;
++    }
++#endif
++#if wxUSE_BUTTON
++    if (wxDynamicCast(self, wxButton) && !self->GetLabelText().empty())
++    {
++        best.y = wxMax(best.y, self->GetCharHeight() + 12);
++        if (!self->HasFlag(wxBU_EXACTFIT))
++            best.x = wxMax(best.x, 80);
++    }
++#endif
++    return best;
++}
++
+ wxSize wxControl::DoGetBestSize() const
+ {
+     // DOM-backed controls report their intrinsic (content-driven) size,
+@@ -53,7 +82,7 @@ wxSize wxControl::DoGetBestSize() const
+         int h = 0;
+         wxDomGetIntrinsicSize(WasmGetDomId(), &w, &h);
+         if (w > 0 && h > 0)
+-            return wxSize(w, h);
++            return WasmFloorBestSize(this, wxSize(w, h));
+     }
+ 
+     // Stub controls (no DOM node yet): size to the label text so sizer
+diff --git a/src/wasm/textctrl.cpp b/src/wasm/textctrl.cpp
+index 0c35708..70e4811 100644
+--- a/src/wasm/textctrl.cpp
++++ b/src/wasm/textctrl.cpp
+@@ -11,8 +11,47 @@
+ 
+ #include "wx/textctrl.h"
+ 
++#include "wx/button.h"
++#include "wx/dialog.h"
++#include "wx/toplevel.h"
+ #include "wx/wasm/private/dom.h"
+ 
++namespace
++{
++
++// Enter in a single-line text control that doesn't take Enter itself presses
++// the default button of its dialog, as wxGTK (GtkEntry activates-default) and
++// wxMSW (IsDialogMessage) do: the window's default item, else the dialog's
++// affirmative (wxID_OK) button. Returns true when a button was pressed (iS1).
++bool wxWasmPressDefaultButton(wxWindow *from)
++{
++    wxTopLevelWindow *tlw =
++        wxDynamicCast(wxGetTopLevelParent(from), wxTopLevelWindow);
++    if (!tlw)
++        return false;
++
++    wxButton *button = wxDynamicCast(tlw->GetDefaultItem(), wxButton);
++    if (!button)
++    {
++        wxDialog *dialog = wxDynamicCast(tlw, wxDialog);
++        if (!dialog)
++            return false;
++        int id = dialog->GetAffirmativeId();
++        button = wxDynamicCast(dialog->FindWindow(id == wxID_NONE ? wxID_OK : id),
++                               wxButton);
++    }
++
++    if (!button || !button->IsShownOnScreen() || !button->IsEnabled())
++        return false;
++
++    wxCommandEvent event(wxEVT_BUTTON, button->GetId());
++    event.SetEventObject(button);
++    button->HandleWindowEvent(event);
++    return true;
++}
++
++} // anonymous namespace
++
+ wxTextCtrl::wxTextCtrl()
+ {
+     m_modified = false;
+@@ -141,8 +180,30 @@ void wxTextCtrl::OnDomEvent(wxDomEventKind kind)
+                 wxCommandEvent event(wxEVT_TEXT_ENTER, GetId());
+                 event.SetEventObject(this);
+                 event.SetString(GetValue());
+-                HandleWindowEvent(event);
++                if (HandleWindowEvent(event))
++                    return;
++            }
++
++            // Nobody took the Enter: the dialog's default button (iS1).
++            if (!IsMultiLine())
++                wxWasmPressDefaultButton(this);
++            return;
++
++        case wxDOM_EVENT_KEY_ESCAPE:
++            // An in-place editor pushed on the control (a wxGrid cell editor:
++            // Esc resets the cell and closes the editor) takes the Esc first,
++            // so a grid edit in a dialog cancels the edit, not the dialog;
++            // otherwise wxEVT_CHAR_HOOK reaches the dialog: Esc = Cancel (iS1).
++            {
++                wxKeyEvent down(wxEVT_KEY_DOWN);
++                down.m_keyCode = WXK_ESCAPE;
++                down.m_uniChar = WXK_ESCAPE;
++                down.SetEventObject(this);
++                down.SetId(GetId());
++                if (GetEventHandler() != this && HandleWindowEvent(down))
++                    return;
+             }
++            WasmSendDomCharHook(WXK_ESCAPE);
+             return;
+ 
+         default:
+diff --git a/src/wasm/window.cpp b/src/wasm/window.cpp
+index 076f0d0..a354a27 100644
+--- a/src/wasm/window.cpp
++++ b/src/wasm/window.cpp
+@@ -28,8 +28,18 @@
+ #include "wx/wasm/private/dom.h"
+ 
+ #include <emscripten.h>
++#include <emscripten/em_js.h>
+ #include <map>
+ 
++// The JS runtime helpers the DOM bridge's EM_ASM blocks call
++// (wx/wasm/private/dom.h: wxDomGetValue and wxDomGetSelectedIndices return
++// their string through stringToNewUTF8). Declared here, in the object every
++// DOM-port app links, so each app's link pulls them in: an app whose own code
++// happened not to use stringToNewUTF8 (the PCB Calculator) had no such
++// function, every read of a typed value threw inside wx_dom_event, and no
++// wxEVT_TEXT ever reached the app (iS1).
++EM_JS_DEPS(wx_dom_bridge, "$stringToNewUTF8,$UTF8ToString,$stringToUTF8,$lengthBytesUTF8");
++
+ #if wxUSE_COMBOBOX || wxUSE_COMBOCTRL
+ #include "wx/combo.h"
+ #endif
+@@ -696,6 +706,12 @@ void wxWindowWasm::OnDomEvent(wxDomEventKind kind)
+         case wxDOM_EVENT_KEY_PAGEDOWN:
+             WasmSendDomCharHook(WXK_PAGEDOWN);
+             break;
++        case wxDOM_EVENT_KEY_ESCAPE:
++            // Esc typed into a DOM editable: the dialog's wxEVT_CHAR_HOOK
++            // (wxDialogBase: Esc = Cancel; KiCad DIALOG_SHIM: the first Esc
++            // reverts the edit) sees it as on the desktop (iS1).
++            WasmSendDomCharHook(WXK_ESCAPE);
++            break;
+ 
+         case wxDOM_EVENT_FOCUSIN:
+             // Keep the wx focus model truthful when the browser moves focus.

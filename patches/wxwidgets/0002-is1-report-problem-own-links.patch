@@ -1,0 +1,28 @@
+iS1: KiCad's Report Bug opens the web editor's "Report a problem" (is1:report-problem ->
+the pcbjam:report-problem event), and the About dialog's links to the editor's own files
+(is1:/is1-ecad/source.tar.gz, .../licenses/, .../legal.html) open on its origin.
+
+diff --git a/build/wasm/wx.js b/build/wasm/wx.js
+index 931abc7..4d6117c 100644
+--- a/build/wasm/wx.js
++++ b/build/wasm/wx.js
+@@ -433,6 +433,19 @@ if (typeof navigator !== 'undefined') {
+       return;
+     }
+     var s = String(url).trim();
++    // iS1 ECAD Editor: KiCad's Report Bug (Help menu, About) opens the web editor's
++    // "Report a problem", which sends to the iS1 PDM server serving the editor.
++    if (s === 'is1:report-problem') {
++      window.dispatchEvent(new CustomEvent('pcbjam:report-problem'));
++      return;
++    }
++    // iS1 ECAD Editor: the About dialog's links to the editor's own files (the source
++    // archive, the licences, legal.html): "is1:/is1-ecad/<path>", opened on the editor's origin.
++    var own = /^is1:(\/is1-ecad\/[A-Za-z0-9._\/-]*)$/.exec(s);
++    if (own && own[1].indexOf('..') < 0) {
++      window.open(window.location.origin + own[1], '_blank', 'noopener');
++      return;
++    }
+     if (/^blob:/i.test(s) && s.slice(5, 5 + window.location.origin.length) === window.location.origin) {
+       fetch(s).then(function(res) {
+         return res.blob();

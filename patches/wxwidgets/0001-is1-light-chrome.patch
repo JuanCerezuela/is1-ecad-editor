@@ -1,0 +1,243 @@
+iS1: a light, neutral chrome (the light theme of iS1 PDM Web) instead of the classic
+#d4d0c8 button face: the light system-colour table of the wasm port (src/wasm/settings.cpp:
+face #f4f6f8, edges #b0bac2, disabled text #6e767c, selection #2860c6) and the DOM widgets
+(build/wasm/wx-dom.js: menu bar, tool bar, menus, tabs, scroll bars, tooltips). The dark
+scheme and the canvas colours are unchanged.
+
+diff --git a/build/wasm/wx-dom.js b/build/wasm/wx-dom.js
+index 5f56088..12da3e1 100644
+--- a/build/wasm/wx-dom.js
++++ b/build/wasm/wx-dom.js
+@@ -27,8 +27,12 @@
+   // theme class — no per-element re-styling, and light mode is untouched.
+   // Keep the palette aligned with the wx wasm system-colour table
+   // (src/wasm/settings.cpp): face #2d2d3e, window #1e1e2c, text #e4e4ee.
++  // The light inline styles follow its light table (iS1: the chrome of iS1
++  // PDM Web): face #f4f6f8, lines #c3ccd3, selection #2860c6.
+   (function injectDarkThemeStyles() {
+     var css =
++      '.wx-menu-title:hover{background:#e3e8ec !important;}' +
++      'html.dark .wx-menu-title:hover{background:#3a3a54 !important;}' +
+       'html.dark [data-wx-menu-bar="1"],' +
+       'html.dark [data-wx-tool-bar="1"]{background:#2d2d3e !important;}' +
+       'html.dark [data-wx-menu-bar="1"] .wx-menu-title{color:#e4e4ee !important;}' +
+@@ -188,7 +192,7 @@
+         // Visual chrome only: the wx children of a wxStaticBox are SIBLING
+         // DOM controls, so the fieldset must never intercept their input.
+         root = document.createElement('fieldset');
+-        root.style.border = '1px solid #b5b2aa';
++        root.style.border = '1px solid #c3ccd3';
+         root.style.borderRadius = '2px';
+         label = document.createElement('legend');
+         label.className = 'wx-label';
+@@ -199,7 +203,7 @@
+       }
+       case 'statline': {
+         root = document.createElement('div');
+-        root.style.background = '#909090';
++        root.style.background = '#c3ccd3';
+         root.dataset.wxChrome = '1';
+         break;
+       }
+@@ -222,7 +226,7 @@
+         root = document.createElement('div');
+         root.dataset.wxScrollbar = '1';
+         var sbVertical = (typeAttr === 'v');
+-        root.style.background = '#e8e8e8';
++        root.style.background = '#eceff2';
+         root.style.userSelect = 'none';
+         var sbTrack = document.createElement('div');
+         sbTrack.className = 'wx-sb-track';
+@@ -230,7 +234,7 @@
+         var sbThumb = document.createElement('div');
+         sbThumb.className = 'wx-sb-thumb';
+         sbThumb.style.cssText =
+-          'position:absolute;background:#a0a0a0;border:1px solid #808080;' +
++          'position:absolute;background:#c3ccd3;border:1px solid #aab4bc;' +
+           'border-radius:2px;box-sizing:border-box;touch-action:none;' +
+           'display:none;' +
+           (sbVertical ? 'left:0;right:0;top:0;height:0;'
+@@ -292,7 +296,7 @@
+         // one <label><input type=radio><span></span></label> per item,
+         // filled by wxDomSetItems.
+         root = document.createElement('fieldset');
+-        root.style.border = '1px solid #b5b2aa';
++        root.style.border = '1px solid #c3ccd3';
+         root.style.borderRadius = '2px';
+         label = document.createElement('legend');
+         label.className = 'wx-label';
+@@ -329,7 +333,7 @@
+         root.dataset.wxCheckList = '1';
+         root.style.overflowY = 'auto';
+         root.style.background = '#ffffff';
+-        root.style.border = '1px solid #b5b2aa';
++        root.style.border = '1px solid #c3ccd3';
+         break;
+       }
+       case 'menubar': {
+@@ -337,7 +341,7 @@
+         // (built by wxDomMenuSetStructure).
+         root = document.createElement('div');
+         root.dataset.wxMenuBar = '1';
+-        root.style.background = '#d4d0c8';
++        root.style.background = '#f4f6f8';
+         flexCenter(root);
+         break;
+       }
+@@ -345,7 +349,7 @@
+         // Horizontal strip of tool buttons (built by wxDomToolbarSetTools).
+         root = document.createElement('div');
+         root.dataset.wxToolBar = '1';
+-        root.style.background = '#d4d0c8';
++        root.style.background = '#f4f6f8';
+         flexCenter(root);
+         break;
+       }
+@@ -362,8 +366,8 @@
+         strip.setAttribute('role', 'tablist');
+         strip.style.cssText =
+           'position:absolute;left:0;top:0;right:0;display:flex;' +
+-          'align-items:flex-end;background:#d4d0c8;' +
+-          'border-bottom:1px solid #808080;pointer-events:auto;' +
++          'align-items:flex-end;background:#f4f6f8;' +
++          'border-bottom:1px solid #c3ccd3;pointer-events:auto;' +
+           'overflow:hidden;';
+         root.appendChild(strip);
+         break;
+@@ -619,7 +623,7 @@
+       el.checked = !!on;
+     } else {
+       el.setAttribute('aria-pressed', on ? 'true' : 'false');
+-      el.style.background = on ? '#b0c4de' : '';
++      el.style.background = on ? '#becfee' : '';
+     }
+   };
+ 
+@@ -1150,8 +1154,8 @@
+     pop.className = 'wx-menu-popup';
+     pop.dataset.wxRegistryParent = registryParent;
+     pop.style.cssText =
+-      'position:fixed;z-index:10000;background:#d4d0c8;' +
+-      'border:1px solid #808080;box-shadow:2px 2px 4px rgba(0,0,0,.3);' +
++      'position:fixed;z-index:10000;background:#ffffff;' +
++      'border:1px solid #c3ccd3;box-shadow:0 4px 12px rgba(16,35,45,.16);' +
+       'padding:2px;white-space:pre;min-width:120px;left:0;top:0;';
+     if (font) pop.style.font = font;
+     buildMenuItemRows(pop, items, registryParent, level, font, onChoose);
+@@ -1185,7 +1189,7 @@
+     items.forEach(function (it, idx) {
+       if (it.kind === 'separator') {
+         var sep = document.createElement('div');
+-        sep.style.cssText = 'border-top:1px solid #808080;margin:2px 4px;';
++        sep.style.cssText = 'border-top:1px solid #dde3e8;margin:2px 4px;';
+         pop.appendChild(sep);
+         return;
+       }
+@@ -1193,7 +1197,7 @@
+       row.textContent = (it.checked ? '✓ ' : '   ') + it.label +
+                         (it.kind === 'submenu' ? '  ▸' : '');
+       row.style.cssText = 'padding:2px 14px 2px 6px;cursor:default;' +
+-                          (it.enabled ? '' : 'color:#808080;');
++                          (it.enabled ? '' : 'color:#6e767c;');
+       var subParent = registryParent + ':sub:' + idx;
+       function openSub() {
+         var child = menuChain[level + 1];
+@@ -1211,7 +1215,7 @@
+           closeMenuFrom(level + 1);
+           return;
+         }
+-        row.style.background = '#000080';
++        row.style.background = '#2860c6';
+         row.style.color = '#ffffff';
+         if (it.kind === 'submenu') openSub();
+         else closeMenuFrom(level + 1);
+@@ -1384,7 +1388,7 @@
+       if (t.kind === 'separator') {
+         var sep = document.createElement('div');
+         sep.style.cssText =
+-          'border-left:1px solid #808080;align-self:stretch;margin:1px 3px;';
++          'border-left:1px solid #c3ccd3;align-self:stretch;margin:1px 3px;';
+         el.appendChild(sep);
+         return;
+       }
+@@ -1405,7 +1409,7 @@
+         btn.textContent = t.label || '';
+       }
+       btn.disabled = !t.enabled;
+-      if (t.toggled) btn.style.background = '#b0c4de';
++      if (t.toggled) btn.style.background = '#becfee';
+       // Styling hook only (dark theme CSS keys off it) — the light look
+       // stays inline above.
+       if (t.toggled) btn.dataset.wxToggled = '1';
+@@ -1535,13 +1539,13 @@
+       btn.textContent = tab.label;
+       btn.style.cssText =
+         'font:inherit;margin:1px 0 0 1px;padding:2px 8px;' +
+-        'border:1px solid #808080;border-bottom:none;' +
++        'border:1px solid #c3ccd3;border-bottom:none;' +
+         'border-radius:3px 3px 0 0;white-space:pre;' +
+         'overflow:hidden;text-overflow:ellipsis;' +
+         'flex:0 1 auto;min-width:0;cursor:default;' +
+         (tab.selected
+-          ? 'background:#f5f4f2;font-weight:bold;position:relative;top:1px;'
+-          : 'background:#c8c4bc;');
++          ? 'background:#ffffff;font-weight:bold;position:relative;top:1px;'
++          : 'background:#e6eaee;');
+       btn.addEventListener('click', function (ev) {
+         ev.stopPropagation();
+         el.dataset.wxLastCommand = String(idx);
+@@ -1625,7 +1629,7 @@
+       tooltipEl.id = 'wx-tooltip';
+       tooltipEl.style.cssText =
+         'position:fixed;z-index:20000;display:none;' +
+-        'background:#ffffe1;color:#000;border:1px solid #000;' +
++        'background:#ffffff;color:#15232b;border:1px solid #aab4bc;' +
+         'padding:2px 4px;font:12px sans-serif;white-space:pre;' +
+         'pointer-events:none;max-width:400px;';
+       document.body.appendChild(tooltipEl);
+diff --git a/src/wasm/settings.cpp b/src/wasm/settings.cpp
+index abeecc2..95f1a1f 100644
+--- a/src/wasm/settings.cpp
++++ b/src/wasm/settings.cpp
+@@ -109,7 +109,9 @@ wxColour wxSystemSettingsNative::GetColour(wxSystemColour index)
+         }
+     }
+ 
+-    // Classic light scheme.
++    // Light scheme (iS1: the light, neutral chrome of iS1 PDM Web instead of
++    // the classic #d4d0c8 button face; build/wasm/wx-dom.js uses the same
++    // values for the DOM widgets).
+     switch (index)
+     {
+         case wxSYS_COLOUR_WINDOW:
+@@ -124,16 +126,26 @@ wxColour wxSystemSettingsNative::GetColour(wxSystemColour index)
+         case wxSYS_COLOUR_SCROLLBAR:
+         case wxSYS_COLOUR_ACTIVEBORDER:
+         case wxSYS_COLOUR_INACTIVEBORDER:
+-            return wxColour(212, 208, 200);
++            return wxColour(244, 246, 248);   // #f4f6f8
+ 
++        case wxSYS_COLOUR_3DLIGHT:
++        case wxSYS_COLOUR_INACTIVECAPTION:
++            return wxColour(225, 231, 235);   // #e1e7eb
++
++        // Edges and separators: still visible on the lighter face.
+         case wxSYS_COLOUR_BTNSHADOW:      // == wxSYS_COLOUR_3DSHADOW
++            return wxColour(176, 186, 194);   // #b0bac2
++
++        case wxSYS_COLOUR_3DDKSHADOW:
++            return wxColour(120, 130, 138);   // #78828a
++
++        // Disabled text: ~4.3:1 on the face, still lighter than the text.
+         case wxSYS_COLOUR_GRAYTEXT:
+-        case wxSYS_COLOUR_INACTIVECAPTION:
+-            return wxColour(128, 128, 128);
++            return wxColour(110, 118, 124);   // #6e767c
+ 
+         case wxSYS_COLOUR_HIGHLIGHT:
+         case wxSYS_COLOUR_ACTIVECAPTION:
+-            return wxColour(0, 0, 128);
++            return wxColour(40, 96, 198);     // #2860c6, white text 5.9:1
+ 
+         case wxSYS_COLOUR_HIGHLIGHTTEXT:
+         case wxSYS_COLOUR_CAPTIONTEXT:

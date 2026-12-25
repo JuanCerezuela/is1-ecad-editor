@@ -539,7 +539,7 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     the editor's memory. The host bridge compares the file as KiCad last wrote it with what was sent (`save-failure.ts` `SaveLedger`):
     written and not sent, given up, or saved again behind an upload: still unsaved, and after 5 s "save-failed". `save-failed` and
     `dirty` say why (`why`, `status`), for the page's own words; the refused files are what "Download my version" gives.
-68. **Two versions of a file in two windows never merge** (2026-12-23; for the next build, web part; `room-files.ts`, `room-windows.ts`,
+68. **Two versions of a file in two windows never merge** (2026-12-23; is1.38, web part; `room-files.ts`, `room-windows.ts`,
     patch 0015). The windows of one browser share a file's document over a `BroadcastChannel`. A window that still showed version 1
     gave its document to one that opened a colleague's version 2, and Save to PDM checked version 1 in over it, without a conflict.
     Boards, schematics, project, rules and drawing sheet files: a window says which contents it opened or saved last (SHA-256 of the
@@ -550,3 +550,20 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     twice; a save counts for every window that shares the document. The channel has a new name: a window
     with an older editor, left open over an update, neither hears these windows nor is heard; the new one loads from iS1 PDM.
     Presence and comments keep their channels. Tests: `is1-room-windows.test.ts` in the patch.
+69. **Board Setup, net classes and rules are saved** (2026-12-23; is1.38, web part; `settings-save.ts`, patch 0017). PCBJam
+    keeps `.kicad_pro` and `.kicad_dru` in a room that its server stores, and doesn't send them; in iS1 PDM that room is only in the
+    browser's windows. Every change of the project's settings and rules was gone with the last window, with "Saved … (collab room)" shown
+    (up to is1.37, confirmed with is1.36 in a browser). Both files now go to iS1 PDM whenever KiCad has changed them, with the revision
+    check; the room only shows a change in another window at once. Sent is this window's change since it last agreed with the server, put
+    into the server's file: the board's and the schematic's editor both write the whole project file. After a 409 the newer file is read
+    and the change put into it. The same setting changed in both: the one saved last stands, and that window says so. Rules changed in the
+    same lines: nothing is written over, and it is said. Without a change nothing is sent. What the server didn't take, and what KiCad
+    wrote without saying so, goes with the next save of any file. What comes through the room from a window with is1.37 is sent by this
+    one after 5 s; windows with is1.36 or older are never heard (68). A sub-sheet opened on its own is a project of its own for KiCad:
+    what Schematic Setup changes there isn't the project's, and no second project file is made of it. iS1 PDM Server keeps `.kicad_dru`
+    like the project's other files: "Save to PDM" makes a version of it (seen in a browser). KiCad's schematic editor
+    writes the project file several times in one save: with nothing new in it, it counts as saved (`hostUpToDate`; without it the editor
+    said "Not saved" after 5 s, and kept back the "saved" of the sheets beside it). Tests: `is1-settings-save.test.ts`,
+    `is1-settings-said.test.ts` (with the real host bridge), `save-flow-settings.test.ts`.
+70. **The log button** (2026-12-23; is1.39, web part). "console (N)" at the lower left covered the X and Z coordinates of
+    KiCad's status line. It is there while the editor loads and after a failure, not over an open drawing.

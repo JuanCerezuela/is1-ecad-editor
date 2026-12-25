@@ -321,6 +321,22 @@ export function hostSaved(path: string): void {
     blockedSaves.delete(path);
     if (!savedFiles.includes(path)) savedFiles.push(path);
   }
+  tellSaved();
+}
+/**
+ * The server has what is in this file now, whenever KiCad wrote it. For the project's settings (settings-save.ts), which are compared by what is
+ * in them: KiCad writes them several times in one save, with nothing new in them, and nothing is sent then. By its time alone such a file
+ * counted as never sent: "Not saved" after 5 s, and no "saved" of the files beside it.
+ */
+export function hostUpToDate(path: string): void {
+  ledger.sending(path);
+  sent(path);
+  failedSaves.delete(path);
+  blockedSaves.delete(path);
+  if (!uploading.has(path)) tellSaved();
+}
+/** "Saved", once nothing is on its way any more. */
+function tellSaved(): void {
   if (uploading.size > 0 || unsent.size > 0) return;
   if (!savedFiles.length) return update();
   const files = savedFiles;

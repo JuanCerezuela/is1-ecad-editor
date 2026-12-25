@@ -48,13 +48,15 @@ export function roomFileSaved(path: string, bytes: Uint8Array): void {
   for (const tell of watching.get(path) ?? []) tell(now);
 }
 
-type Saved = { kind: string };
+/** `took`: what iS1 PDM has now, where that isn't the file as KiCad wrote it (settings-save.ts); null: nothing was sent. */
+type Saved = { kind: string; took?: Uint8Array | null };
 /** The way a file goes to iS1 PDM, with a note of what it took. */
 export function notingSaves<S extends ((path: string, bytes: Uint8Array, signal: AbortSignal) => Promise<Saved>) | undefined>(save: S): S {
   if (!save) return save;
   return (async (path: string, bytes: Uint8Array, signal: AbortSignal) => {
     const outcome = await save(path, bytes, signal);
-    if (outcome.kind === "committed") roomFileSaved(path, bytes);
+    const took = outcome.took === undefined ? bytes : outcome.took;
+    if (outcome.kind === "committed" && took) roomFileSaved(path, took);
     return outcome;
   }) as S;
 }

@@ -144,6 +144,11 @@ sub(f'{SA}/src/components/WasmTool.tsx',
     '  // iS1: the session is read-only (Open read-only, a reader): the agent tools read the file on screen.\n'
     '  React.useEffect(() => {\n    (window as { __is1EcadReadOnly?: boolean }).__is1EcadReadOnly = readOnly === true;\n  }, [readOnly]);\n',
     'the session\'s read-only state for the agent tools (window.__is1EcadReadOnly)')
+# The log's "console (N)" button lies over the coordinates in KiCad's status line: once the editor is open it is there only
+# after a failure (which opens the log by itself). While loading it stays: the log says what a load that hangs is doing.
+sub(f'{SA}/src/components/WasmTool.tsx', '      {(!effectiveChromeHidden || fatal) && (\n        <ConsolePanel',
+    '      {((!effectiveChromeHidden && !ready) || fatal || showLog) && (\n        <ConsolePanel',
+    'the log button only while loading and after a failure')
 # A read-only view's open that stops on a KiCad message box: the box is answerable above the boot
 # overlay, and the read-only lock waits for it (readonly_open_dialog.py).
 sys.path.insert(0, HERE)
@@ -398,6 +403,8 @@ write(f'{SA}/src/lib/is1-engine-settled.ts', ours('engine-settled.ts'), '"settle
 # (then the next Ctrl+S / "Save again" works, against the same base), or blocked as before when
 # someone else's version is there.
 write(f'{SA}/src/lib/is1-save-retry.ts', ours('save-retry.ts'), 'a save without a clear answer settled by what the server has (new)')
+# The project's settings and rules reach the server too, not only the other windows (patches/pcbjam/0017 has the calls).
+write(f'{SA}/src/lib/is1-settings-save.ts', ours('settings-save.ts'), "the project's settings and rules saved to the server, two changes put together (new)")
 PS = f'{SA}/src/lib/project-source.ts'
 sub(PS, '''  observedRevision?(slug: string, relPath: string): number | undefined;
   /** Record an observed revision''', '''  observedRevision?(slug: string, relPath: string): number | undefined;

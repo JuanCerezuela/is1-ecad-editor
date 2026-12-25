@@ -9881,12 +9881,13 @@ index 4ab8b95..d357a28 100644
        </Tip>
      </div>
 diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
-index 44e07f6..5bcf94a 100644
+index 44e07f6..9355dfe 100644
 --- a/web/standalone/src/components/WasmTool.tsx
 +++ b/web/standalone/src/components/WasmTool.tsx
-@@ -1,10 +1,13 @@
+@@ -1,14 +1,17 @@
 +import { withBase } from "@/lib/base-path";
 +import { hostNotSaved } from "@/lib/host-bridge";
++import { settingsHeard } from "@/lib/is1-settings-save";
 +import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
  import * as React from "react";
  import {
@@ -9899,6 +9900,10 @@ index 44e07f6..5bcf94a 100644
    liftLegacyComments,
    listThreads,
    projectPath,
+-  sidecarKind,
+   type Tool,
+ } from "@pcbjam/shared";
+ import { Download } from "lucide-react";
 @@ -31,7 +34,7 @@ import { redirectTargetFor } from "@/lib/redirect";
  import { loadSessionIdentity, seedSessionIdentity, sessionIdentity } from "@/lib/session-identity";
  import { useThemeValue } from "@/lib/theme";
@@ -9982,7 +9987,27 @@ index 44e07f6..5bcf94a 100644
  
      // OOM recovery (feature 0002): watch for soft aborts + a stale hard-kill
      // sentinel, respawning a fresh tab (capped). If the chain is already
-@@ -1721,6 +1732,7 @@ export function WasmTool({
+@@ -1703,16 +1714,9 @@ export function WasmTool({
+         const saveHookHandle = registerSaveHook(win, {
+           slug,
+           saveBytes: readOnly ? undefined : saveBytes,
+-          // Sidecars go through their room only while it is connected (WP5);
+-          // before that — or if it failed — they keep the plain upload.
+-          uploadPolicy: (relPath) =>
+-            sidecarKind(relPath)
+-              ? sidecarRoomsRef.current?.isRoomPath(relPath)
+-                ? "room"
+-                : "upload"
+-              : roomBacked.has(relPath)
+-                ? "room"
+-                : "upload",
++          // iS1: the project's settings and rules always go to the server too (is1-settings-save.ts); their
++          // room only shows them in another window at once.
++          uploadPolicy: (relPath) => (roomBacked.has(relPath) ? "room" : "upload"),
+           log: append,
+           onStatus: setStatus,
+           ...(readOnly
+@@ -1721,6 +1725,7 @@ export function WasmTool({
                  // Durable per-path block (409 conflict / unknown commit
                  // state): surface it as the persistent save-blocked banner.
                  onBlocked: (block: SaveBlock) => setSaveBlocked(block),
@@ -9990,7 +10015,7 @@ index 44e07f6..5bcf94a 100644
                  // A sheet created mid-session ("Add Sheet") saves to a new .kicad_sch path the
                  // page-load file list can't contain — warm its collab room so it stays in sync.
                  onSaved: (relPath: string) => {
-@@ -1745,7 +1757,7 @@ export function WasmTool({
+@@ -1745,7 +1750,7 @@ export function WasmTool({
                      try {
                        // The handle owns the layout baseline — shared with the
                        // live header sync (proposal 21 WP4), merged per field (WP1).
@@ -9999,7 +10024,7 @@ index 44e07f6..5bcf94a 100644
                      } catch (err) {
                        append(`[save] layout sync failed: ${String(err)}`);
                      }
-@@ -1771,7 +1783,8 @@ export function WasmTool({
+@@ -1771,7 +1776,8 @@ export function WasmTool({
            files,
            targetPath,
            // Viewers fetch 3D bodies only if they open the viewer (session menu).
@@ -10009,7 +10034,15 @@ index 44e07f6..5bcf94a 100644
            viewerLocalSettings: readOnly,
            // ydoc source with a populated room: the target file's bytes come
            // from the doc; everything else (sibling files) still fetches.
-@@ -1897,15 +1910,27 @@ export function WasmTool({
+@@ -1861,6 +1867,7 @@ export function WasmTool({
+               log: append,
+               onRestaged: (p, text) => {
+                 sidecarSweepRef.current?.noteRestaged(p, new TextEncoder().encode(text));
++                settingsHeard(slug, p); // iS1: sees to it that the server has it, too
+                 const m = win.Module as ReloadModule | undefined;
+                 if (p.endsWith(".kicad_dru")) m?.kicadReloadDesignRules?.();
+                 else if (tool === "pcbnew") m?.kicadPcbReloadProjectSettings?.();
+@@ -1897,15 +1904,27 @@ export function WasmTool({
              // it queued behind a live open — await covers both. (The old
              // poll-until-literal-true loop could spin forever under JSPI: a
              // queued call re-enqueues on every retry and never compares true.)
@@ -10046,7 +10079,7 @@ index 44e07f6..5bcf94a 100644
              if (applied !== true) {
                throw new Error("read-only lock did not apply");
              }
-@@ -2871,7 +2896,7 @@ export function WasmTool({
+@@ -2871,7 +2890,7 @@ export function WasmTool({
          />
        )}
  
@@ -10055,6 +10088,15 @@ index 44e07f6..5bcf94a 100644
          <BootOverlay
            status={status}
            consent={consent}
+@@ -3122,7 +3141,7 @@ export function WasmTool({
+       {/* The log console (z-40, above boot + fatal overlays) — forced visible
+           on a fatal even with chrome hidden: the log is the only account of
+           WHY a load failed. */}
+-      {(!effectiveChromeHidden || fatal) && (
++      {((!effectiveChromeHidden && !ready) || fatal || showLog) && (
+         <ConsolePanel ref={consolePanelRef} logs={logs} open={showLog} setOpen={setShowLog} append={append} />
+       )}
+     </div>
 diff --git a/web/standalone/src/components/wasm-tool/DownloadConsent.tsx b/web/standalone/src/components/wasm-tool/DownloadConsent.tsx
 index a1889de..b63cbdd 100644
 --- a/web/standalone/src/components/wasm-tool/DownloadConsent.tsx
@@ -15481,10 +15523,10 @@ index 49bbff5..98c6496 100644
  }
 diff --git a/web/standalone/src/lib/host-bridge.ts b/web/standalone/src/lib/host-bridge.ts
 new file mode 100644
-index 0000000..784b19e
+index 0000000..1ee3b6c
 --- /dev/null
 +++ b/web/standalone/src/lib/host-bridge.ts
-@@ -0,0 +1,711 @@
+@@ -0,0 +1,727 @@
 +// iS1 ECAD Editor: messages between the editor and the iS1 PDM page that shows it in an iframe
 +// (same origin). Plain postMessage, nothing else. Copied to web/standalone/src/lib/host-bridge.ts
 +// by scripts/is1-ecad/rebrand.py; started from main.tsx. docs/is1-ecad.md lists the messages.
@@ -15808,6 +15850,22 @@ index 0000000..784b19e
 +    blockedSaves.delete(path);
 +    if (!savedFiles.includes(path)) savedFiles.push(path);
 +  }
++  tellSaved();
++}
++/**
++ * The server has what is in this file now, whenever KiCad wrote it. For the project's settings (settings-save.ts), which are compared by what is
++ * in them: KiCad writes them several times in one save, with nothing new in them, and nothing is sent then. By its time alone such a file
++ * counted as never sent: "Not saved" after 5 s, and no "saved" of the files beside it.
++ */
++export function hostUpToDate(path: string): void {
++  ledger.sending(path);
++  sent(path);
++  failedSaves.delete(path);
++  blockedSaves.delete(path);
++  if (!uploading.has(path)) tellSaved();
++}
++/** "Saved", once nothing is on its way any more. */
++function tellSaved(): void {
 +  if (uploading.size > 0 || unsent.size > 0) return;
 +  if (!savedFiles.length) return update();
 +  const files = savedFiles;
@@ -17903,6 +17961,791 @@ index 0000000..17af351
 +  deps.log?.(`[is1-save] ${relPath}: server at revision ${now.revision}, base ${deps.base}, other bytes: a conflict`);
 +  return { kind: "conflict", message: `Save conflict: ${relPath} (local base ${deps.base}, server ${now.revision})` } as O;
 +}
+diff --git a/web/standalone/src/lib/is1-settings-said.test.ts b/web/standalone/src/lib/is1-settings-said.test.ts
+new file mode 100644
+index 0000000..de2c9f3
+--- /dev/null
++++ b/web/standalone/src/lib/is1-settings-said.test.ts
+@@ -0,0 +1,132 @@
++import { afterEach, beforeEach, expect, it, vi } from "vitest";
++import { memfsFilePath } from "@/wasm/constants";
++
++/**
++ * What the page around the editor is told of a save that writes the project's settings, too: with the real host bridge, whose ledger knows
++ * a file KiCad wrote and nobody sent by its time.
++ */
++const REV = "x-pcbjam-file-revision";
++let files: Record<string, { text: string; revision: number }>;
++let puts: string[];
++/** The server answers a PUT when it is told to. */
++let held: (() => void)[] | null;
++const server = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
++  const path = decodeURIComponent(String(url).split("/files/")[1] ?? "?");
++  if (init?.method !== "PUT") return files[path] ? new Response(files[path].text, { headers: { [REV]: String(files[path].revision) } }) : new Response("{}", { status: 404 });
++  const body = new TextDecoder().decode(init.body as Uint8Array);
++  puts.push(path);
++  if (held) await new Promise<void>((go) => held!.push(go));
++  const over = Number(new Headers(init.headers).get(REV)), revision = files[path]?.revision ?? 0;
++  if (over !== revision) return Response.json({ current: { path, revision } }, { status: 409, headers: { [REV]: String(revision) } });
++  files[path] = { text: body, revision: revision + 1 };
++  return Response.json({ path, revision: revision + 1 }, { headers: { [REV]: String(revision + 1) } });
++};
++const PRO = "p.kicad_pro", SCH = "p.kicad_sch", DRU = "p.kicad_dru";
++const pro = (o: object) => `${JSON.stringify(o, null, 2)}\n`;
++const turns = async () => { for (let i = 0; i < 60; i++) await new Promise((r) => setImmediate(r)); };
++
++/** The editor in the PDM's page: `told` is what the page hears. */
++async function editor() {
++  vi.resetModules();
++  vi.doMock("@/lib/config", () => ({
++    API_BASE_URL: "http://pdm", PROJECT_SOURCE_KIND: "remote", PROJECT_MANIFEST_URL: "", LOCAL_PROJECTS_ENABLED: false, LOCAL_FOLDERS_ENABLED: false,
++    userSlug: () => "ana", currentScope: () => "local", yjsProviderConfig: () => ({ kind: "broadcastchannel" }),
++  }));
++  vi.doMock("./error-reporting", () => ({ currentRoute: () => ({ app: "eeschema", file: SCH }) }));
++  const told: { type: string; file?: string; files?: string[]; dirty?: boolean; why?: string }[] = [];
++  const mem = new Map<string, { text: string; time: number }>();
++  let time = 1000;
++  const at = (p: string) => memfsFilePath("s", p);
++  const FS = {
++    readFile: (f: string, how?: unknown) => { const x = mem.get(f); if (!x) throw new Error("ENOENT"); return how ? x.text : new TextEncoder().encode(x.text); },
++    stat: (f: string) => { const x = mem.get(f); if (!x) throw new Error("ENOENT"); return { mtime: x.time, size: x.text.length, mode: 0 }; },
++    readdir: () => [], isDir: () => false,
++  };
++  const win = { FS, location: { search: "", pathname: "/" }, parent: { postMessage: (m: never) => told.push(m) }, kicadCollab: {} as { onSave?(p: string): void } };
++  vi.stubGlobal("window", win); vi.stubGlobal("FS", FS); vi.stubGlobal("location", { origin: "http://pdm", search: "", pathname: "/", href: "http://pdm/" }); vi.stubGlobal("document", { title: "x" });
++  const bridge = await import("./host-bridge"), api = await import("./api"), S = await import("./is1-settings-save"), { registerSaveHook } = await import("@/wasm/save-flow");
++  bridge.setHostFileLocator(at);
++  for (const p of Object.keys(files)) {
++    const bytes = await api.fetchFileBytes("s", p);
++    S.settingsOpened("s", p, bytes);
++    mem.set(at(p), { text: files[p]!.text, time });
++  }
++  registerSaveHook(win as never, {
++    slug: "s", log: () => undefined, onStatus: () => undefined,
++    saveBytes: async (p, bytes, signal) => { // as ToolPage has it
++      if (S.isSettingsFile(p)) return S.saveSettings("s", p, bytes, signal);
++      S.saveOwedSettings("s");
++      bridge.hostSaveStarted(p);
++      const o = await api.uploadFileBytes("s", p, bytes, signal, { editorSave: true });
++      o.kind === "committed" ? bridge.hostSaved(p) : bridge.hostSaveFailed(p, o);
++      return o;
++    },
++  });
++  vi.stubGlobal("kicadCollab", win.kicadCollab);
++  return {
++    told,
++    write: (p: string, text = mem.get(at(p))!.text) => void mem.set(at(p), { text, time: (time += 10) }),
++    says: (p: string) => win.kicadCollab.onSave!(at(p)),
++    /** What the page heard of saves, six seconds later. */
++    heard: async () => { await turns(); await vi.advanceTimersByTimeAsync(6000); await turns(); return told.filter((m) => m.type === "saved" || m.type === "save-failed").map((m) => (m.type === "saved" ? `saved ${[...m.files!].sort().join(" ")}${m.dirty ? " (unsaved)" : ""}` : `failed ${m.file} ${m.why}`)); },
++  };
++}
++beforeEach(() => {
++  files = { [PRO]: { text: pro({ erc: 1 }), revision: 4 }, [SCH]: { text: "(kicad_sch)", revision: 7 } };
++  puts = []; held = null;
++  vi.stubGlobal("BroadcastChannel", class { onmessage = null; postMessage() {} close() {} }); vi.stubGlobal("fetch", server);
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
++});
++afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("@/lib/config"); vi.doUnmock("./error-reporting"); });
++
++it.each([["with a word of it", true], ["without a word", false]])("the schematic is saved, and KiCad writes the same settings again while they are on their way (%s): one 'saved' with both, no failure", async (_, says) => {
++  const e = await editor();
++  held = [];
++  e.write(PRO, pro({ erc: 2 })); e.write(SCH, "(kicad_sch 2)");
++  e.says(SCH); e.says(PRO); await turns();
++  e.write(PRO); if (says) e.says(PRO);
++  await turns(); held.splice(0).forEach((go) => go()); held = null;
++  expect(await e.heard()).toEqual([`saved ${PRO} ${SCH}`]);
++  expect([puts.sort(), files[PRO]!.text, files[SCH]!.text, e.told.at(-1)]).toEqual([[PRO, SCH], pro({ erc: 2 }), "(kicad_sch 2)", expect.objectContaining({ type: "dirty", dirty: false })]);
++});
++
++it("the settings arrive first, and are written again, before the schematic does: still one 'saved' with both", async () => {
++  const e = await editor();
++  e.write(PRO, pro({ erc: 2 })); e.write(SCH, "(kicad_sch 2)");
++  held = [];
++  e.says(SCH); e.says(PRO); await turns();
++  e.write(PRO); e.says(PRO);
++  const [sch, set] = puts[0] === SCH ? held : [held[1], held[0]];
++  held = null; set!(); await turns(); sch!();
++  expect(await e.heard()).toEqual([`saved ${PRO} ${SCH}`]);
++});
++
++it("written again with something else in it while on its way, and nothing said: that is sent, too", async () => {
++  const e = await editor();
++  held = [];
++  e.write(PRO, pro({ erc: 2 })); e.says(PRO); await turns();
++  e.write(PRO, pro({ erc: 3 }));
++  held.splice(0).forEach((go) => go()); held = null;
++  expect((await e.heard()).filter((x) => /failed/.test(x))).toEqual([]);
++  expect([files[PRO]!.text, e.told.at(-1)]).toEqual([pro({ erc: 3 }), expect.objectContaining({ dirty: false })]);
++});
++
++it("the project's first rules, written and told of twice: one 'saved', no failure", async () => {
++  const e = await editor();
++  held = [];
++  e.write(DRU, "(version 1)\n(rule a)\n"); e.says(DRU); await turns();
++  e.write(DRU); e.says(DRU); e.says(DRU); await turns();
++  held.splice(0).forEach((go) => go()); held = null;
++  expect(await e.heard()).toEqual([`saved ${DRU}`]);
++  expect(puts).toEqual([DRU]);
++});
++
++it("a save the server refused stays unsaved, and is said once", async () => {
++  const e = await editor();
++  files[PRO]!.revision = 4;
++  vi.stubGlobal("fetch", async (u: string, i?: RequestInit) => (i?.method === "PUT" && String(u).endsWith(PRO) ? new Response("{}", { status: 403 }) : server(u, i)));
++  e.write(PRO, pro({ erc: 2 })); e.write(SCH, "(kicad_sch 2)"); e.says(SCH); e.says(PRO); e.write(PRO);
++  const heard = await e.heard();
++  expect(heard.filter((x) => /failed/.test(x)).every((x) => x === `failed ${PRO} refused`)).toBe(true);
++  expect([heard.at(-1), e.told.at(-1)!.dirty]).toEqual([expect.stringMatching(/unsaved|failed/), true]);
++});
+diff --git a/web/standalone/src/lib/is1-settings-save.test.ts b/web/standalone/src/lib/is1-settings-save.test.ts
+new file mode 100644
+index 0000000..8076241
+--- /dev/null
++++ b/web/standalone/src/lib/is1-settings-save.test.ts
+@@ -0,0 +1,333 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
++import { memfsFilePath } from "@/wasm/constants";
++
++/** One browser's channels, and its server: files with revisions, a PUT compared with the one it is over (server/src/ecad.ts). */
++const open = new Set<Fake>();
++class Fake {
++  onmessage: ((e: { data: unknown }) => void) | null = null;
++  constructor(readonly name: string) { open.add(this); }
++  postMessage(m: unknown) { for (const c of open) if (c !== this && c.name === this.name) { const data = structuredClone(m); queueMicrotask(() => open.has(c) && c.onmessage?.({ data })); } }
++  close() { open.delete(this); }
++}
++const REV = "x-pcbjam-file-revision";
++let files: Record<string, { text: string; revision: number }>;
++let calls: string[];
++/** What the server does with a request instead of answering it. */
++let instead: ((method: string, path: string) => Response | Promise<Response> | "taken, and no answer" | undefined) | null;
++const server = async (url: string | URL | Request, init?: RequestInit): Promise<Response> => {
++  const path = decodeURIComponent(String(url).split("/files/")[1] ?? "?"), method = init?.method ?? "GET";
++  calls.push(`${method} ${path}`);
++  const other = await instead?.(method, path);
++  const f = files[path]; // compared and written in one step, as in its transaction
++  if (other instanceof Response) return other;
++  if (method === "GET") return f ? new Response(f.text, { headers: { [REV]: String(f.revision) } }) : new Response("{}", { status: 404 });
++  const over = Number(new Headers(init!.headers).get(REV) ?? NaN), current = f?.revision ?? 0;
++  if (Number.isNaN(over)) return new Response("{}", { status: 428 });
++  if (over !== current) return Response.json({ message: "changed", current: f ? { path, revision: current } : null }, { status: 409, headers: { [REV]: String(current) } });
++  files[path] = { text: new TextDecoder().decode(init!.body as Uint8Array), revision: current + 1 };
++  if (other) throw new TypeError("Failed to fetch");
++  return Response.json({ path, revision: current + 1 }, { headers: { [REV]: String(current + 1) } });
++};
++const PRO = "p.kicad_pro", DRU = "p.kicad_dru", PCB = "p.kicad_pcb";
++const puts = () => calls.filter((c) => c.startsWith("PUT")).length;
++
++/** The page around the editor hears this. */
++type Told = { started: string[]; saved: string[]; failed: string[]; notices: string[] };
++
++/**
++ * An editor window with the project open: PCBJam's project source, save hook and rooms, and the sink ToolPage makes. `rooms: false`: it
++ * shares with nobody (another computer). `before`: the editor up to is1.37, whose settings stay in the room.
++ */
++async function editor(o: { rooms?: boolean; before?: boolean } = {}) {
++  vi.resetModules();
++  vi.doMock("@/lib/config", () => ({
++    API_BASE_URL: "http://pdm", PROJECT_SOURCE_KIND: "remote", PROJECT_MANIFEST_URL: "", LOCAL_PROJECTS_ENABLED: false, LOCAL_FOLDERS_ENABLED: false,
++    userSlug: () => "ana", currentScope: () => "local", yjsProviderConfig: () => ({ kind: "broadcastchannel" }),
++  }));
++  const told: Told = { started: [], saved: [], failed: [], notices: [] };
++  vi.doMock("@/lib/host-bridge", () => ({
++    hostSaveStarted: (p: string) => told.started.push(p), hostSaved: (p: string) => told.saved.push(p), hostSaveAborted: () => undefined, hostUpToDate: () => undefined,
++    hostSaveFailed: (p: string, e: { kind: string; message?: string }) => told.failed.push(`${p} ${e.kind}: ${e.message}`), showNotice: (t: string) => told.notices.push(t),
++  }));
++  const api = await import("./api"), S = await import("./is1-settings-save"), R = await import("@/wasm/collab/is1-room-files");
++  const { startSidecarRooms } = await import("@/wasm/collab/sidecar-rooms"), { registerSaveHook } = await import("@/wasm/save-flow");
++  const mem = new Map<string, string>();
++  const at = (p: string) => memfsFilePath("s", p);
++  const win = {
++    FS: { readFile: (f: string, how?: unknown) => { const t = mem.get(f); if (t === undefined) throw new Error("ENOENT"); return how ? t : new TextEncoder().encode(t); }, writeFile: (f: string, b: Uint8Array) => void mem.set(f, new TextDecoder().decode(b)), mkdirTree: () => undefined },
++    kicadCollab: {} as { onSave?(p: string): void },
++  };
++  R.openRoomFiles(Object.keys(files));
++  for (const p of Object.keys(files)) {
++    const bytes = await api.fetchFileBytes("s", p);
++    R.roomFileOpened(p, bytes);
++    S.settingsOpened("s", p, bytes);
++    mem.set(at(p), new TextDecoder().decode(bytes));
++  }
++  const rooms = o.rooms === false ? null : await startSidecarRooms({
++    win: win as never, slug: "s", scopeId: "local", projectId: "p", paths: [PRO, DRU], provider: { kind: "broadcastchannel", settleMs: 1 }, log: () => undefined, memfsPathOf: at,
++    onRestaged: (p) => { if (!o.before) S.settingsHeard("s", p); },
++  });
++  const status: string[] = [], blocked: string[] = [];
++  const save = async (p: string, bytes: Uint8Array, signal?: AbortSignal) => {
++    if (S.isSettingsFile(p)) return S.saveSettings("s", p, bytes, signal);
++    S.saveOwedSettings("s");
++    return api.uploadFileBytes("s", p, bytes, signal, { editorSave: true });
++  };
++  registerSaveHook(win as never, {
++    slug: "s", saveBytes: o.before ? undefined : (R.notingSaves(save as never) as never), log: () => undefined, onStatus: (t) => status.push(t),
++    onBlocked: (b) => blocked.push(b.relPath), onSavedText: (p, t) => void rooms?.onSaved(p, t),
++  });
++  const run = async <T>(what: () => T) => { vi.stubGlobal("kicadCollab", win.kicadCollab); vi.stubGlobal("FS", win.FS); return what(); };
++  return {
++    told, status, blocked, S, R,
++    /** KiCad writes the file (its own memory's, whole) and says so. */
++    kicad: (p: string, text = mem.get(at(p))!) => run(() => { mem.set(at(p), text); win.kicadCollab.onSave!(at(p)); }),
++    /** KiCad writes it and says nothing. */
++    writes: (p: string, text: string) => void mem.set(at(p), text),
++    has: (p: string) => mem.get(at(p)),
++    looks: () => run(async () => { await vi.advanceTimersByTimeAsync(6000); await quiet(); }),
++    close: () => rooms?.destroy(),
++  };
++}
++/** Nothing has gone to the server for a while (answers take some turns to be read). */
++const quiet = async () => { for (let i = 0, last = calls.length; i < 40; i++) { await new Promise((r) => setImmediate(r)); if (last !== calls.length) (last = calls.length), (i = 0); } };
++const pro = (o: Record<string, unknown>) => `${JSON.stringify(Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1))), null, 2)}\n`;
++const net = (...classes: [string, number][]) => ({ classes: classes.map(([name, clearance]) => ({ clearance, name })) });
++const RULES = "(version 1)\n(rule a\n  (constraint clearance (min 1mm)))\n(rule b\n  (constraint clearance (min 2mm)))\n";
++const OPENED = pro({ erc: 1, net_settings: net(["Default", 0.2]) });
++const json = () => JSON.parse(files[PRO]!.text) as Record<string, any>;
++
++beforeEach(() => {
++  open.clear(); calls = []; instead = null;
++  files = { [PRO]: { text: OPENED, revision: 4 }, [DRU]: { text: RULES, revision: 2 }, [PCB]: { text: "(kicad_pcb)", revision: 9 } };
++  vi.stubGlobal("BroadcastChannel", Fake); vi.stubGlobal("fetch", server);
++  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
++});
++afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); vi.doUnmock("@/lib/config"); vi.doUnmock("@/lib/host-bridge"); });
++
++describe("one window", () => {
++  it("a change goes to the server as KiCad wrote it, over the revision that was opened; the next one too", async () => {
++    const a = await editor();
++    const first = pro({ erc: 2, net_settings: net(["Default", 0.2]) });
++    await a.kicad(PRO, first); await quiet();
++    expect(files[PRO]).toEqual({ text: first, revision: 5 });
++    await a.kicad(PRO, pro({ erc: 3, net_settings: net(["Default", 0.2]) })); await a.kicad(DRU, `${RULES}(rule c)\n`); await quiet();
++    expect([json().erc, files[DRU]!.text, puts()]).toEqual([3, `${RULES}(rule c)\n`, 3]);
++    expect([a.told.started, a.told.saved, a.told.failed, a.status.at(-1)]).toEqual([[PRO, PRO, DRU], [PRO, PRO, DRU], [], `Saved ${DRU} ✓`]);
++    expect(a.status.join()).not.toMatch(/room/);
++  });
++
++  it("without a change nothing is sent and the page hears nothing: opening, every save of the board, another spacing or order of the keys", async () => {
++    const a = await editor();
++    calls = [];
++    await a.kicad(PRO); await a.kicad(DRU); await a.kicad(PRO, JSON.stringify({ net_settings: net(["Default", 0.2]), erc: 1 })); await a.kicad(PRO); await a.looks();
++    expect([calls, a.told.started, a.told.failed, files[PRO]!.revision]).toEqual([[], [], [], 4]);
++  });
++
++  it("the first rules file of a project, which the server doesn't have: made, and changed after that", async () => {
++    delete files[DRU];
++    const a = await editor();
++    await a.kicad(DRU, RULES); await quiet();
++    expect(files[DRU]).toEqual({ text: RULES, revision: 1 });
++    await a.kicad(DRU, `${RULES}(rule c)\n`); await quiet();
++    expect([files[DRU], a.told.failed]).toEqual([{ text: `${RULES}(rule c)\n`, revision: 2 }, []]);
++  });
++
++  it("told of twice by one save (the rules check, and the file KiCad closed): sent once", async () => {
++    delete files[DRU];
++    const a = await editor();
++    await a.kicad(DRU, RULES); await a.kicad(DRU, RULES); await quiet(); await a.kicad(DRU, RULES); await quiet();
++    expect([puts(), files[DRU]!.revision, a.told.failed]).toEqual([1, 1, []]);
++  });
++
++  it("a sub-sheet is saved, and KiCad doesn't mention the project file it wrote: it comes along", async () => {
++    files["sub.kicad_sch"] = { text: "(kicad_sch)", revision: 1 };
++    const a = await editor();
++    a.writes(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2]) }));
++    await a.kicad("sub.kicad_sch", "(kicad_sch 2)"); await quiet();
++    expect([json().erc, files["sub.kicad_sch"]!.revision]).toEqual([2, 2]);
++    calls = [];
++    await a.kicad("sub.kicad_sch", "(kicad_sch 3)"); await quiet();
++    expect(calls).toEqual(["PUT sub.kicad_sch"]);
++  });
++
++  it("a sheet opened on its own has settings of its own in KiCad: no second project file is made of them", async () => {
++    files["sub.kicad_sch"] = { text: "(kicad_sch)", revision: 1 };
++    const a = await editor();
++    await a.kicad("sub.kicad_pro", pro({ erc: 2 })); await quiet(); await a.kicad("sub.kicad_sch", "(kicad_sch 2)"); await quiet();
++    expect([files["sub.kicad_pro"], files[PRO]!.revision, puts(), a.told.failed]).toEqual([undefined, 4, 1, []]);
++    expect(a.status.join()).toMatch(/Settings not saved: sub\.kicad_pro isn't the project's file \(p\.kicad_pro\)/);
++  });
++
++  it("the project's first rules, and the server is busy: they come along with the next save of the board", async () => {
++    delete files[DRU];
++    const a = await editor();
++    instead = (method) => (method === "PUT" ? new Response("", { status: 503 }) : undefined);
++    await a.kicad(DRU, RULES); await quiet();
++    instead = null;
++    await a.kicad(PCB, "(kicad_pcb 2)"); await quiet();
++    expect([a.told.failed.length, files[DRU]]).toEqual([1, { text: RULES, revision: 1 }]);
++  });
++
++  it.each([[403, /not-committed: Save failed \(403\): p\.kicad_pro/], [507, /not-committed: Save failed \(507\): p\.kicad_pro/]])("the server refuses it (%i: read-only or checked out elsewhere, no room): the user is told, and the next save tries again", async (status, said) => {
++    const a = await editor();
++    instead = (method) => (method === "PUT" ? new Response("{}", { status }) : undefined);
++    const now = pro({ erc: 2, net_settings: net(["Default", 0.2]) });
++    await a.kicad(PRO, now); await quiet();
++    expect([a.told.failed.length, files[PRO]!.revision, a.blocked]).toEqual([1, 4, []]);
++    expect(a.told.failed[0]).toMatch(said);
++    instead = null;
++    await a.kicad(PRO); await quiet();
++    expect([files[PRO], a.told.saved]).toEqual([{ text: now, revision: 5 }, [PRO]]);
++  });
++
++  it("a file that is there but couldn't be opened here is never written over", async () => {
++    const had = files[PRO]!;
++    delete files[PRO];
++    const a = await editor();
++    files[PRO] = had;
++    await a.kicad(PRO, pro({ erc: 0 })); await quiet();
++    expect([files[PRO], a.blocked]).toEqual([had, [PRO]]);
++    expect(a.told.failed.join()).toMatch(/conflict/);
++  });
++
++  it("the server is busy or gone: said, and it comes along with the next save of the board, whatever became of the first try", async () => {
++    for (const how of ["busy", "taken, and no answer", "gone"] as const) {
++      const a = await editor();
++      const now = `${files[DRU]!.text}(rule ${how.slice(0, 4)})\n`;
++      let down = true;
++      instead = (method) => (!down ? undefined : how === "busy" ? (method === "PUT" ? new Response("", { status: 503 }) : undefined) : how === "gone" ? Promise.reject(new TypeError("Failed to fetch")) : method === "PUT" ? how : new Response("", { status: 503 }));
++      await a.kicad(DRU, now); await quiet();
++      expect(a.told.failed.length, how).toBe(1);
++      expect(a.told.failed[0]).toMatch(/not-committed: Save failed/);
++      down = false;
++      await a.kicad(PCB, `(kicad_pcb ${how})`); await quiet();
++      expect([files[DRU]!.text, a.told.saved.at(-1), a.blocked], how).toEqual([now, DRU, []]);
++      a.close();
++    }
++  });
++});
++
++describe("two windows on one version: a save never puts the other's old settings back", () => {
++  it.each([["sharing at once", {}], ["not sharing (another computer)", { rooms: false }]])("different settings saved at the same moment, %s: the server has both, nobody is stopped or bothered", async (_, how) => {
++    const a = await editor(how), b = await editor(how);
++    await Promise.all([a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2], ["HV", 3]) })), b.kicad(PRO, pro({ drc: 7, erc: 1, net_settings: net(["Default", 0.2], ["LV", 0.1]) }))]);
++    await quiet();
++    expect([json().erc, json().drc, json().net_settings.classes.map((c: { name: string }) => c.name).sort()]).toEqual([2, 7, ["Default", "HV", "LV"]]);
++    for (const w of [a, b]) expect([w.told.failed, w.told.notices, w.blocked]).toEqual([[], [], []]);
++  });
++
++  it("the other one only saves its board, and KiCad writes the settings it opened: nothing is sent", async () => {
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++    await a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2], ["HV", 3]) })); await quiet();
++    const now = { ...files[PRO]! };
++    for (let i = 0; i < 3; i++) { await b.kicad(PCB, `(kicad_pcb ${i})`); await b.kicad(PRO, OPENED); await quiet(); }
++    expect([files[PRO], b.told.failed]).toEqual([now, []]);
++  });
++
++  it("it has a change of its own, too: after the 409, and later with a matching revision, only that is written", async () => {
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++    await a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2]) })); await quiet();
++    calls = [];
++    await b.kicad(PRO, pro({ drc: 7, erc: 1, net_settings: net(["Default", 0.2]) })); await quiet();
++    expect([json().erc, json().drc, puts()]).toEqual([2, 7, 2]); // the first was refused (409)
++    calls = [];
++    await b.kicad(PRO, pro({ drc: 8, erc: 1, net_settings: net(["Default", 0.2]) })); await quiet();
++    expect([json().erc, json().drc, puts()]).toEqual([2, 8, 1]); // KiCad still has erc 1 there, and the revision matches
++    await b.kicad(PRO, pro({ drc: 8, erc: 1, net_settings: net(["Default", 0.2]) })); await quiet();
++    expect([json().erc, puts(), b.told.failed]).toEqual([2, 1, []]);
++  });
++
++  it("the same setting: the one saved last stands, and that window is told", async () => {
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++    await a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2]) })); await quiet();
++    await b.kicad(PRO, pro({ erc: 3, net_settings: net(["Default", 0.2]) })); await quiet();
++    expect([json().erc, a.told.notices, b.told.failed]).toEqual([3, [], []]);
++    expect(b.told.notices.join()).toMatch(/same setting .* p\.kicad_pro now has the value saved here/);
++  });
++
++  it("rules in different places: both; put in at the same place: both, once; the same lines: nothing is written over, and it is said", async () => {
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false }), c = await editor({ rooms: false });
++    await a.kicad(DRU, RULES.replace("1mm", "9mm")); await quiet();
++    await b.kicad(DRU, `${RULES}(rule c)\n`); await quiet();
++    expect(files[DRU]!.text).toBe(`${RULES.replace("1mm", "9mm")}(rule c)\n`);
++    await c.kicad(DRU, RULES.replace("1mm", "5mm")); await quiet();
++    expect([files[DRU]!.text, c.blocked]).toEqual([`${RULES.replace("1mm", "9mm")}(rule c)\n`, [DRU]]);
++    expect(c.told.failed.join()).toMatch(/conflict: .*the same rules/);
++    files[DRU] = { text: RULES, revision: 20 };
++    const d = await editor({ rooms: false }), e = await editor({ rooms: false });
++    await d.kicad(DRU, `${RULES}(rule d)\n`); await quiet(); await e.kicad(DRU, `${RULES}(rule e)\n`); await quiet(); await e.kicad(DRU, `${RULES}(rule e)\n(rule f)\n`); await quiet();
++    for (const r of ["d", "e", "f"]) expect(files[DRU]!.text.split(`(rule ${r})`).length, r).toBe(2);
++  });
++
++  it("the project's first rules, made in two windows at once: both are there, and one file of it", async () => {
++    delete files[DRU];
++    const a = await editor({ rooms: false }), b = await editor({ rooms: false });
++    await Promise.all([a.kicad(DRU, "(version 1)\n(rule a)\n"), b.kicad(DRU, "(version 1)\n(rule b)\n")]); await quiet();
++    expect(files[DRU]).toEqual({ text: "(version 1)\n(rule a)\n(rule b)\n", revision: 2 });
++    expect([a.told.failed, b.told.failed, b.blocked]).toEqual([[], [], []]);
++  });
++
++  it("a change that came through the room, then a save here: both are there, and nothing is sent twice", async () => {
++    const a = await editor(), b = await editor();
++    await a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2]) }));
++    await vi.waitFor(() => expect(JSON.parse(b.has(PRO)!).erc).toBe(2));
++    await quiet();
++    await b.kicad(PRO, pro({ drc: 7, erc: 2, net_settings: net(["Default", 0.2]) })); await quiet();
++    expect([json().erc, json().drc, puts()]).toEqual([2, 7, 2]);
++    await a.looks(); await b.looks();
++    expect(puts()).toBe(2);
++    expect([a.told.failed, b.told.failed, b.told.notices]).toEqual([[], [], []]);
++  });
++
++  it("a window opened after a merged save shares with the one that made it", async () => {
++    const a = await editor({ rooms: false }), b = await editor();
++    await a.kicad(PRO, pro({ erc: 2, net_settings: net(["Default", 0.2]) })); await quiet();
++    await b.kicad(PRO, pro({ drc: 7, erc: 1, net_settings: net(["Default", 0.2]) })); await quiet();
++    const c = await editor();
++    expect(await b.R.roomFile(`local:p:${PRO}`)!.contents()).toBe(await c.R.roomFile(`local:p:${PRO}`)!.contents());
++  });
++});
++
++describe("a window with is1.37, open already when the new editor arrived: its settings are in the room only", () => {
++  const changed = pro({ erc: 5, net_settings: net(["Default", 0.2], ["HV", 3]) });
++  it.each(["before", "after"])("they were changed %s the new window opened: it takes them, and the server gets them without a save here", async (when) => {
++    const old = await editor({ before: true });
++    const change = async () => { await old.kicad(PRO, changed); await old.kicad(DRU, `${RULES}(rule old)\n`); await quiet(); };
++    if (when === "before") await change();
++    const b = await editor();
++    if (when === "after") await change();
++    await vi.waitFor(() => expect([b.has(DRU), JSON.parse(b.has(PRO)!).erc]).toEqual([`${RULES}(rule old)\n`, 5]));
++    expect(puts()).toBe(0);
++    await b.looks();
++    expect([JSON.parse(files[PRO]!.text), files[DRU]!.text, puts()]).toEqual([JSON.parse(changed), `${RULES}(rule old)\n`, 2]);
++    expect(b.told.failed).toEqual([]);
++  });
++  it("its first rules file, which the server never had: the new window makes it there", async () => {
++    delete files[DRU];
++    const old = await editor({ before: true }), b = await editor();
++    await old.kicad(DRU, RULES);
++    await vi.waitFor(() => expect(b.has(DRU)).toBe(RULES));
++    await b.looks();
++    expect([files[DRU], b.told.failed]).toEqual([{ text: RULES, revision: 1 }, []]);
++  });
++  it("the new window saves before it has looked, with a change of its own: the server has both", async () => {
++    const old = await editor({ before: true });
++    await old.kicad(PRO, changed); await quiet();
++    const b = await editor();
++    await vi.waitFor(() => expect(JSON.parse(b.has(PRO)!).erc).toBe(5));
++    await b.kicad(PRO, pro({ drc: 7, erc: 5, net_settings: net(["Default", 0.2], ["HV", 3]) })); await quiet();
++    expect([json().erc, json().drc, json().net_settings.classes.length]).toEqual([5, 7, 2]);
++  });
++  it("one with is1.36 or older is never heard (its channel has another name, for boards' sake): what it changed can't be saved from here", async () => {
++    const Y = await import("yjs"), { connectBroadcastChannel } = await import("@/wasm/collab/broadcast-transport"), { sidecarCodecFor } = await import("@pcbjam/shared");
++    const doc = new Y.Doc();
++    connectBroadcastChannel(doc, `local:p:${PRO}`); // as provider.ts had it for every room
++    sidecarCodecFor(PRO)!.patch(doc, changed, undefined, "save");
++    const b = await editor();
++    sidecarCodecFor(PRO)!.patch(doc, pro({ erc: 6 }), changed, "save");
++    await quiet(); await b.looks();
++    expect([b.has(PRO), files[PRO], puts()]).toEqual([OPENED, { text: OPENED, revision: 4 }, 0]);
++  });
++});
+diff --git a/web/standalone/src/lib/is1-settings-save.ts b/web/standalone/src/lib/is1-settings-save.ts
+new file mode 100644
+index 0000000..8a29dd1
+--- /dev/null
++++ b/web/standalone/src/lib/is1-settings-save.ts
+@@ -0,0 +1,302 @@
++// iS1 ECAD Editor: a project's settings (.kicad_pro) and rules (.kicad_dru) go to iS1 PDM with every save that changed them.
++//
++// Until is1.37 they didn't: PCBJam keeps them in a room that its server stores, and in iS1 PDM that room is only in the browser's windows.
++// Net classes, Board Setup, ERC and DRC settings, impedance profiles and rules were gone when the last window closed, with "Saved" shown.
++// The room stays for what it is good at: another window sees a change at once.
++//
++// - What is sent is this window's change since it last agreed with the server, put into what the server has. KiCad writes the whole file from
++//   its memory, and two editors have it open (the board's and the schematic's): sent as it is, one would take the other's change back.
++// - The server compares revisions as for any file. A 409 is no dead end here: the newer file is read, the change put into it, and sent again.
++//   Where both changed the same setting, the one saved last stands, and the user is told. Rules are text: where both changed the same lines,
++//   nothing is written over, and the user is told what to do.
++// - KiCad says "saved" of these files with every save of a board or a sheet: without a change nothing is sent. Opening sends nothing.
++// - A change that came through the room is sent by this window, too, if the server doesn't have it: the window it was made in may have an
++//   editor from before this, or be closed by now.
++//
++// Copied to web/standalone/src/lib/is1-settings-save.ts by scripts/is1-ecad/rebrand.py; used by ToolPage (the save), kicad-runner (what was
++// opened), save-flow and WasmTool.
++import { sidecarCodecFor, sidecarKind } from "@pcbjam/shared";
++import * as Y from "yjs";
++import { memfsFilePath } from "@/wasm/constants";
++import type { SaveOutcome } from "@/wasm/save-flow";
++import { baseFileRevision, fetchFileBytes, observedFileRevision, rememberFileBaseRevision, uploadFileBytes } from "./api";
++import { hostSaveAborted, hostSaved, hostSaveFailed, hostSaveStarted, hostUpToDate, showNotice } from "./host-bridge";
++import { statusIn } from "./is1-save-retry";
++
++export const isSettingsFile = (path: string): boolean => sidecarKind(path) !== null;
++/** `took`: the bytes iS1 PDM has now, for a file that isn't sent as KiCad wrote it; null: nothing was sent. */
++export type SettingsOutcome = SaveOutcome & { took?: Uint8Array | null };
++
++const decode = (b: Uint8Array) => new TextDecoder().decode(b);
++const encode = (s: string) => new TextEncoder().encode(s);
++const name = (path: string) => path.split("/").pop() ?? path;
++
++// ------------------------------------------------------------------------- what is a change, and two of them in one file
++
++/** The JSON of a settings file in KiCad's own form, whatever its spacing and order was. */
++const settled = (path: string, text: string): string => {
++  const doc = new Y.Doc(), codec = sidecarCodecFor(path)!;
++  codec.seed(doc, text);
++  return codec.render(doc) ?? "";
++};
++export function sameSettings(path: string, a: string, b: string): boolean {
++  if (a === b) return true;
++  if (sidecarKind(path) !== "json") return false;
++  try {
++    return settled(path, a) === settled(path, b);
++  } catch {
++    return false; // one of them is no JSON
++  }
++}
++
++/** `both`: the same setting was changed in both, and `text` has this window's. null: lines changed in both, no text has both. */
++export type Merged = { text: string; both: boolean } | null;
++
++/** `mine`, a change of `base`, put into `theirs`, another change of it. */
++export function mergeSettings(path: string, base: string, mine: string, theirs: string): Merged {
++  if (sameSettings(path, theirs, base) || sameSettings(path, theirs, mine)) return { text: mine, both: false };
++  if (sameSettings(path, mine, base)) return { text: theirs, both: false };
++  return sidecarKind(path) === "json" ? mergeJson(path, base, mine, theirs) : mergeLines(base, mine, theirs);
++}
++function mergeJson(path: string, base: string, mine: string, theirs: string): Merged {
++  const codec = sidecarCodecFor(path)!;
++  const put = (change: string, into: string) => {
++    const doc = new Y.Doc();
++    codec.seed(doc, into);
++    codec.patch(doc, change, base);
++    return codec.render(doc) ?? "";
++  };
++  const text = put(mine, theirs);
++  return { text, both: anyOrder(text) !== anyOrder(put(theirs, mine)) };
++}
++/** Net classes by name: that two windows each added one is no disagreement. */
++const anyOrder = (json: string) =>
++  JSON.stringify(JSON.parse(json), (_, v: unknown) =>
++    Array.isArray(v) && v.every((x) => typeof (x as { name?: unknown } | null)?.name === "string") ? [...(v as { name: string }[])].sort((a, b) => (a.name < b.name ? -1 : 1)) : v,
++  );
++/** Two files made on their own: what they begin with alike is where both began (KiCad's "(version 1)"). */
++function beginning(a: string, b: string): string {
++  const A = a.split("\n"), B = b.split("\n");
++  let n = 0;
++  while (n < A.length && n < B.length && A[n] === B[n]) n++;
++  return [...A.slice(0, n), ""].join("\n");
++}
++/** Each side has changed one run of lines (from the first to the last line that differs). */
++function mergeLines(base: string, mine: string, theirs: string): Merged {
++  const B = base.split("\n");
++  const change = (text: string) => {
++    const T = text.split("\n");
++    let from = 0, end = 0;
++    while (from < B.length && from < T.length && B[from] === T[from]) from++;
++    while (end < B.length - from && end < T.length - from && B[B.length - 1 - end] === T[T.length - 1 - end]) end++;
++    return { from, to: B.length - end, lines: T.slice(from, T.length - end) };
++  };
++  const m = change(mine), t = change(theirs);
++  const put = (...changes: { from: number; to: number; lines: string[] }[]): Merged => {
++    const out = [...B];
++    for (const c of changes) out.splice(c.from, c.to - c.from, ...c.lines); // the later place first
++    return { text: out.join("\n"), both: false };
++  };
++  if (m.from === t.from && m.to === t.to && m.from === m.to) {
++    // Both put rules in at one place: both stay, once.
++    const has = (all: string[], some: string[]) => `\n${all.join("\n")}\n`.includes(`\n${some.join("\n")}\n`);
++    return put({ ...m, lines: has(m.lines, t.lines) ? m.lines : has(t.lines, m.lines) ? t.lines : [...t.lines, ...m.lines] });
++  }
++  if (m.to <= t.from) return put(t, m);
++  if (t.to <= m.from) return put(m, t);
++  return null;
++}
++
++// ------------------------------------------------------------------------- the save
++
++interface Known {
++  /** KiCad's file when this window last agreed with the server: what it opened, or what it wrote before the last save. */
++  mine: string;
++  /** The server's file then, and its revision. */
++  server: string;
++  revision: number;
++  /** Another window's change has come through the room since. */
++  heard: boolean;
++}
++/** By project and path. */
++const known = new Map<string, Known>();
++/** Saves of a file one after the other. */
++const turns = new Map<string, Promise<unknown>>();
++/** Not taken by the server, and to be sent with the next save of any file. */
++const owed = new Set<string>();
++const keyOf = (slug: string, path: string) => `${slug}\0${path}`;
++
++/** The file as it came from iS1 PDM, and goes into the editor's memory. */
++export function settingsOpened(slug: string, path: string, bytes: Uint8Array): void {
++  if (!isSettingsFile(path)) return;
++  const text = decode(bytes);
++  known.set(keyOf(slug, path), { mine: text, server: text, revision: baseFileRevision(slug, path) ?? -1, heard: false });
++  owed.delete(path);
++}
++type Memory = { FS?: { readFile(file: string, how: { encoding: "utf8" }): unknown } };
++const inMemory = (slug: string, path: string): string | null => {
++  try {
++    const text = (globalThis as Memory).FS?.readFile(memfsFilePath(slug, path), { encoding: "utf8" });
++    return typeof text === "string" ? text : null;
++  } catch {
++    return null;
++  }
++};
++/** The file in the editor's memory goes the way of a file KiCad has just saved. */
++function again(slug: string, path: string): void {
++  (globalThis as { kicadCollab?: { onSave?(file: string): void } }).kicadCollab?.onSave?.(memfsFilePath(slug, path));
++}
++const HEARD_MS = 5000;
++const looks = new Map<string, ReturnType<typeof setTimeout>>();
++/**
++ * The room brought another window's change into the editor. That window sends it; this one looks after a while whether the server has it.
++ */
++export function settingsHeard(slug: string, path: string): void {
++  const key = keyOf(slug, path), k = known.get(key);
++  if (k) k.heard = true;
++  clearTimeout(looks.get(key));
++  looks.set(key, setTimeout(() => again(slug, path), HEARD_MS));
++}
++/**
++ * Another file is saved: the settings the server doesn't have yet come along. Those it didn't take, and those KiCad wrote without a word
++ * (it reports the project file with the board and the root sheet, not with a sub-sheet).
++ */
++export function saveOwedSettings(slug: string): void {
++  const paths = new Set(owed);
++  for (const [key, k] of known) {
++    const [of, path] = key.split("\0") as [string, string];
++    if (of !== slug || paths.has(path)) continue;
++    const text = inMemory(slug, path);
++    if (text !== null && !sameSettings(path, text, k.mine)) paths.add(path);
++  }
++  for (const path of paths) again(slug, path);
++}
++
++/**
++ * A sheet below the root opened on its own is a project of its own for KiCad, with a project file named after it that nobody has: what is set
++ * there never reaches the project's file, and a second one beside it would be another project. → the project's own file.
++ */
++function projectOf(slug: string, path: string): string | null {
++  if (sidecarKind(path) !== "json" || known.has(keyOf(slug, path))) return null;
++  const start = `${slug}\0`;
++  return [...known.keys()].filter((k) => k.startsWith(start) && sidecarKind(k) === "json").map((k) => k.slice(start.length))[0] ?? null;
++}
++
++/** How often a file that changes on the server all the time is tried in one save. */
++const TRIES = 5;
++const noAnswer = (path: string): SaveOutcome => ({ kind: "not-committed", message: `Save failed (no answer): ${path}` });
++
++/** KiCad has written the file: this window's change goes to iS1 PDM. Tells the page around the editor, too. */
++export function saveSettings(slug: string, path: string, bytes: Uint8Array, signal?: AbortSignal): Promise<SettingsOutcome> {
++  const key = keyOf(slug, path);
++  const text = decode(bytes);
++  const project = projectOf(slug, path);
++  if (project) return Promise.resolve({ kind: "not-committed", message: `Settings not saved: ${name(path)} isn't the project's file (${name(project)})` });
++  let told = false;
++  const start = () => {
++    if (!told) hostSaveStarted(path);
++    told = true;
++  };
++  // Said at once, as for a board: "saved" of the save it belongs to waits for it.
++  const before = known.get(key);
++  if (!before || (!before.heard && !sameSettings(path, text, before.mine))) start();
++  const turn = (turns.get(key) ?? Promise.resolve()).then(() => save(slug, path, text, bytes, signal, start));
++  turns.set(key, turn.catch(() => undefined));
++  return turn.then(
++    (outcome) => {
++      if (outcome.kind === "committed") owed.delete(path);
++      else if (outcome.kind === "not-committed" && !signal?.aborted) owed.add(path);
++      if (outcome.kind === "committed" && !signal?.aborted) {
++        // KiCad may have written it again meanwhile: with something else in it, that goes too; else the server has it.
++        const now = inMemory(slug, path);
++        if (now === null || known.get(key)?.heard || sameSettings(path, now, text)) hostUpToDate(path);
++        else again(slug, path);
++      }
++      if (outcome.kind !== "committed" && !signal?.aborted) hostSaveFailed(path, outcome);
++      else if (told) (outcome.kind === "committed" ? hostSaved : hostSaveAborted)(path);
++      return outcome;
++    },
++    (error: unknown) => {
++      hostSaveFailed(path, error);
++      throw error;
++    },
++  );
++}
++
++async function save(slug: string, path: string, text: string, bytes: Uint8Array, signal: AbortSignal | undefined, start: () => void): Promise<SettingsOutcome> {
++  const key = keyOf(slug, path);
++  /** The server's file now; `text` null: it has none. Throws when it doesn't answer. */
++  const read = async (): Promise<{ text: string | null; revision: number }> => {
++    try {
++      const now = await fetchFileBytes(slug, path, undefined, { adoptAsBase: false });
++      const revision = observedFileRevision(slug, path);
++      if (revision === undefined) throw new Error(`no revision: ${path}`);
++      return { text: decode(now), revision };
++    } catch (e) {
++      if (statusIn((e as Error)?.message) === 404) return { text: null, revision: 0 };
++      throw e;
++    }
++  };
++  let k = known.get(key);
++  let server: { text: string | null; revision: number };
++  try {
++    if (k && k.revision >= 0 && !k.heard) server = { text: k.server, revision: k.revision };
++    else server = await read();
++  } catch {
++    return noAnswer(path);
++  }
++  // A project file this window has never had: only one that isn't there can be written. (Rules are put together.)
++  const strange = () => !k && server.text !== null && sidecarKind(path) === "json" && !sameSettings(path, server.text, text);
++  if (strange()) return { kind: "conflict", message: `Save conflict: ${path} - it wasn't there when this window opened the project` };
++  const heard = k?.heard ?? false;
++  if (k && heard) k.heard = false; // what comes from here on is for the next save
++  const agreed = (now: string, revision: number, took: Uint8Array | null): SettingsOutcome => {
++    known.set(key, { mine: text, server: now, revision, heard: known.get(key)?.heard ?? false });
++    return { kind: "committed", took };
++  };
++  const failed = (o: SaveOutcome): SaveOutcome => {
++    if (k && heard) k.heard = true;
++    return o;
++  };
++  if (k && server.text !== null && sameSettings(path, text, k.mine)) return agreed(server.text, server.revision, null);
++
++  /** What was sent last, answered or not. */
++  let sent: { text: string; bytes: Uint8Array } | null = null;
++  for (let n = 0; n < TRIES; n++) {
++    if (signal?.aborted) return failed({ kind: "not-committed", message: `Save cancelled: ${path}` });
++    let merged: Merged = { text, both: false };
++    if (server.text !== null) {
++      try {
++        merged = mergeSettings(path, k?.mine ?? beginning(text, server.text), text, server.text);
++      } catch (e) {
++        return failed({ kind: "not-committed", message: `Save failed: ${path} can't be read as settings (${e instanceof Error ? e.message : String(e)})` });
++      }
++      if (!merged) return failed({ kind: "conflict", message: `Save conflict: ${path} - the same rules were changed in another window or on another computer` });
++      if (sameSettings(path, merged.text, server.text)) return agreed(server.text, server.revision, sent?.text === server.text ? sent.bytes : null);
++    }
++    const send = merged.text === text ? bytes : encode(merged.text);
++    sent = { text: merged.text, bytes: send };
++    start();
++    rememberFileBaseRevision(slug, path, server.revision);
++    const outcome = await uploadFileBytes(slug, path, send, signal, { editorSave: true });
++    if (outcome.kind === "committed") {
++      if (merged.both) showNotice(`The same setting was changed in another window or on another computer. ${name(path)} now has the value saved here.`, "info", 20_000);
++      return agreed(merged.text, baseFileRevision(slug, path) ?? server.revision + 1, send);
++    }
++    if (outcome.kind === "not-committed" || signal?.aborted) return failed(outcome);
++    // A newer one is there, or it isn't known whether this one came: the server's file tells.
++    const sentOver = server.revision;
++    try {
++      server = await read();
++    } catch {
++      return failed(noAnswer(path));
++    }
++    if (outcome.kind === "unknown" && server.revision === sentOver) {
++      const status = statusIn(outcome.message);
++      return failed(status ? { kind: "not-committed", message: `Save failed (${status}): ${path}` } : noAnswer(path));
++    }
++    if (strange())
++      return failed({ kind: "conflict", message: `Save conflict: ${path} - it was made in another window or on another computer, too` });
++  }
++  return failed(noAnswer(path));
++}
 diff --git a/web/standalone/src/lib/project-source.ts b/web/standalone/src/lib/project-source.ts
 index 1dd448c..8eadfe2 100644
 --- a/web/standalone/src/lib/project-source.ts
@@ -18026,7 +18869,7 @@ index 489514f..3ec622a 100644
        setNewFileTool(tool);
      }
 diff --git a/web/standalone/src/pages/ToolPage.tsx b/web/standalone/src/pages/ToolPage.tsx
-index f07d91b..718f14e 100644
+index f07d91b..694598e 100644
 --- a/web/standalone/src/pages/ToolPage.tsx
 +++ b/web/standalone/src/pages/ToolPage.tsx
 @@ -7,6 +7,7 @@ import {
@@ -18037,17 +18880,18 @@ index f07d91b..718f14e 100644
    rememberFileBaseRevision,
    rememberFileObservedRevision,
    saveGeneratedFile,
-@@ -38,6 +39,9 @@ import {
+@@ -38,6 +39,10 @@ import {
  import { MobileModeGate } from "@/components/MobileModeGate";
  import { ForkOfferHost } from "@/components/wasm-tool/ForkOffer";
  import { WasmTool } from "@/components/WasmTool";
 +import { settleAmbiguousSave } from "@/lib/is1-save-retry";
++import { isSettingsFile, saveOwedSettings, saveSettings } from "@/lib/is1-settings-save";
 +import { hostSaveAborted, hostSaved, hostSaveFailed, hostSaveStarted, setHostFileLocator } from "@/lib/host-bridge";
 +import { memfsProjectDir } from "@/wasm/constants";
  import { PreflightGate } from "@/preflight/PreflightGate";
  
  export function ToolPage() {
-@@ -55,6 +59,8 @@ export function ToolPage() {
+@@ -55,6 +60,8 @@ export function ToolPage() {
      ? parseToolParam(params.tool)
      : (parseToolParam(search.get("tool")) ?? (splat ? toolForFile(splat) : null));
    const targetPath = params.tool ? undefined : splat;
@@ -18056,7 +18900,7 @@ index f07d91b..718f14e 100644
  
    // Boot-endpoint first (one composed round-trip); getProject fallback inside.
    const { data: bootData, isLoading, error } = useProjectBoot(slug);
-@@ -144,8 +150,25 @@ export function ToolPage() {
+@@ -144,8 +151,25 @@ export function ToolPage() {
    // The wasm runtime boots once per page; a WasmTool mounted again finds no #canvas.
    if (!data) {
      return (
@@ -18084,12 +18928,17 @@ index f07d91b..718f14e 100644
        </div>
      );
    }
-@@ -277,7 +300,31 @@ export function ToolPage() {
+@@ -275,9 +299,36 @@ export function ToolPage() {
+         saveBytes={
+           readOnly
              ? undefined
-             : (relPath, bytes, signal) =>
+-            : (relPath, bytes, signal) =>
++            : (relPath, bytes, signal) => {
++                if (isSettingsFile(relPath)) return saveSettings(slug, relPath, bytes, signal);
++                saveOwedSettings(slug);
                  // Every save sink hands over bytes KiCad wrote into MEMFS.
 -                uploadFileBytes(slug, relPath, bytes, signal, { editorSave: true })
-+                settleAmbiguousSave(
++                return settleAmbiguousSave(
 +                  {
 +                    // iS1: a save without a clear answer settled by what the server has (is1-save-retry.ts)
 +                    base: baseFileRevision(slug, relPath),
@@ -18113,7 +18962,8 @@ index f07d91b..718f14e 100644
 +                    hostSaveFailed(relPath, error);
 +                    throw error;
 +                  },
-+                )
++                );
++              }
          }
          saveOutput={
            readOnly
@@ -18740,10 +19590,10 @@ index 52c71f8..e69c06e 100644
    });
 diff --git a/web/standalone/src/wasm/collab/is1-room-files.ts b/web/standalone/src/wasm/collab/is1-room-files.ts
 new file mode 100644
-index 0000000..4621b8b
+index 0000000..0082f16
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-room-files.ts
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,86 @@
 +// iS1 ECAD Editor: which contents of a project file this window works on: those it opened, or those it saved last.
 +//
 +// The windows of one browser share a file's document (wasm/collab). That is right only between windows on the same contents: a colleague may
@@ -18794,13 +19644,15 @@ index 0000000..4621b8b
 +  for (const tell of watching.get(path) ?? []) tell(now);
 +}
 +
-+type Saved = { kind: string };
++/** `took`: what iS1 PDM has now, where that isn't the file as KiCad wrote it (settings-save.ts); null: nothing was sent. */
++type Saved = { kind: string; took?: Uint8Array | null };
 +/** The way a file goes to iS1 PDM, with a note of what it took. */
 +export function notingSaves<S extends ((path: string, bytes: Uint8Array, signal: AbortSignal) => Promise<Saved>) | undefined>(save: S): S {
 +  if (!save) return save;
 +  return (async (path: string, bytes: Uint8Array, signal: AbortSignal) => {
 +    const outcome = await save(path, bytes, signal);
-+    if (outcome.kind === "committed") roomFileSaved(path, bytes);
++    const took = outcome.took === undefined ? bytes : outcome.took;
++    if (outcome.kind === "committed" && took) roomFileSaved(path, took);
 +    return outcome;
 +  }) as S;
 +}
@@ -19536,22 +20388,24 @@ index 0000000..b75829a
 +  };
 +}
 diff --git a/web/standalone/src/wasm/kicad-runner.ts b/web/standalone/src/wasm/kicad-runner.ts
-index 8834ea4..371f520 100644
+index 8834ea4..7ae40fa 100644
 --- a/web/standalone/src/wasm/kicad-runner.ts
 +++ b/web/standalone/src/wasm/kicad-runner.ts
-@@ -8,6 +8,7 @@ import { mark } from "./load-trace";
+@@ -8,6 +8,8 @@ import { mark } from "./load-trace";
  import { deferBoardModelPrescan, prescanBoardModels } from "./libs/models-bridge";
  import { openFileInTool } from "./open-flow";
  import { isLocalSettingsPath, viewerLocalSettings } from "@/lib/viewer-local-settings";
 +import { roomFileOpened } from "./collab/is1-room-files";
++import { settingsOpened } from "@/lib/is1-settings-save";
  import { installLazyDirs, type LazyDirs, type LazyFs } from "./lazy-dirs";
  import {
    dropBundledLibRows,
-@@ -219,6 +220,7 @@ async function syncProjectToMemfs(win: ToolWindow, opts: DriveOptions): Promise<
+@@ -219,6 +221,8 @@ async function syncProjectToMemfs(win: ToolWindow, opts: DriveOptions): Promise<
    const listed = opts.files.map((f) => f.path);
    const tableCtx = { projectDir: projectDirFor(listed, opts.targetPath), paths: listed };
    const stageOne = (path: string, bytes: Uint8Array): void => {
 +    roomFileOpened(path, bytes); // iS1: which version this window works on
++    settingsOpened(opts.slug, path, bytes);
      bytes = dropBundledLibRows(path, bytes, tableCtx);
      if (opts.viewerLocalSettings && isLocalSettingsPath(path)) {
        const stripped = viewerLocalSettings(bytes);
@@ -20043,14 +20897,55 @@ index 3df47cc..2b4bd23 100644
  function inputDialogVisible(win: ToolWindow): boolean {
    return visible(win, {}).some(
      (e) => /Dialog/.test(e.typeName) && !/Progress/i.test(e.typeName),
+diff --git a/web/standalone/src/wasm/save-flow-settings.test.ts b/web/standalone/src/wasm/save-flow-settings.test.ts
+new file mode 100644
+index 0000000..1b1efb6
+--- /dev/null
++++ b/web/standalone/src/wasm/save-flow-settings.test.ts
+@@ -0,0 +1,32 @@
++import { afterEach, expect, it, vi } from "vitest";
++import { sidecarPathsFor, startSidecarRooms } from "./collab/sidecar-rooms";
++import { memfsFilePath } from "./constants";
++import { registerSaveHook } from "./save-flow";
++
++afterEach(() => vi.unstubAllGlobals());
++
++/** iS1: the room of these files is only in this browser. Up to is1.37 their saves stopped there, and "Saved … (collab room)" was shown. */
++it.each([
++  ["the board", "pcbnew", "p.kicad_pcb", "p.kicad_pro", '{\n  "a": 1\n}\n', '{\n  "a": 2\n}\n'],
++  ["the board", "pcbnew", "p.kicad_pcb", "p.kicad_dru", "(version 1)\n", "(version 1)\n(rule a)\n"],
++  ["the root sheet", "eeschema", "p.kicad_sch", "p.kicad_pro", '{\n  "a": 1\n}\n', '{\n  "a": 2\n}\n'],
++  ["a sub-sheet", "eeschema", "sub.kicad_sch", "p.kicad_pro", '{\n  "a": 1\n}\n', '{\n  "a": 2\n}\n'],
++] as const)("opened: %s (%s, %s); KiCad saves %s, and it is sent", async (_, tool, target, path, opened, now) => {
++  vi.stubGlobal("BroadcastChannel", class { onmessage = null; postMessage() {} close() {} });
++  let text: string = opened;
++  const win = { FS: { readFile: (_: string, how?: unknown) => (how ? text : new TextEncoder().encode(text)) }, kicadCollab: {} as { onSave?(p: string): void } };
++  const rooms = await startSidecarRooms({ win: win as never, slug: "s", scopeId: "local", projectId: "p", paths: sidecarPathsFor(tool, target), provider: { kind: "broadcastchannel", settleMs: 1 }, log: () => undefined, onRestaged: () => undefined });
++  const sent: string[] = [], said: string[] = [];
++  registerSaveHook(win as never, {
++    slug: "s",
++    saveBytes: async (p, bytes) => (sent.push(`${p}: ${new TextDecoder().decode(bytes)}`), { kind: "committed" }),
++    uploadPolicy: (p) => (rooms.isRoomPath(p) ? "room" : "upload"), // as WasmTool had it
++    log: () => undefined,
++    onStatus: (t) => said.push(t),
++  });
++  text = now;
++  win.kicadCollab.onSave!(memfsFilePath("s", path));
++  await vi.waitFor(() => expect(said.at(-1)).toBe(`Saved ${path} ✓`));
++  expect(sent).toEqual([`${path}: ${now}`]);
++  rooms.destroy();
++});
 diff --git a/web/standalone/src/wasm/save-flow.test.ts b/web/standalone/src/wasm/save-flow.test.ts
-index e737555..39a2d0d 100644
+index e737555..737c8b7 100644
 --- a/web/standalone/src/wasm/save-flow.test.ts
 +++ b/web/standalone/src/wasm/save-flow.test.ts
-@@ -581,4 +581,24 @@ describe("registerSaveHook uploadPolicy", () => {
+@@ -579,6 +579,26 @@ describe("registerSaveHook uploadPolicy", () => {
+     ]);
+     expect(saveBytes).toHaveBeenCalledTimes(1);
      expect(saveBytes.mock.calls[0]?.[0]).toBe("root.kicad_pro");
-     expect(status.some((s) => /root\.kicad_sch.*collab room/.test(s))).toBe(true);
-   });
+-    expect(status.some((s) => /root\.kicad_sch.*collab room/.test(s))).toBe(true);
++    expect(status.some((s) => /^Saved .*root\.kicad_sch ✓$/.test(s))).toBe(true);
++  });
 +
 +  it("a save that cannot be sent is told, and a board of 100 MB is sent (iS1)", () => {
 +    const told: string[] = [];
@@ -20070,13 +20965,18 @@ index e737555..39a2d0d 100644
 +    (win.FS as { readFile: unknown }).readFile = () => { throw new Error("gone"); };
 +    win.kicadCollab!.onSave!(`${PROJ}/gone.kicad_pcb`);
 +    expect(told[2]).toBe("gone.kicad_pcb: the saved file could not be read. Save again.");
-+  });
+   });
  });
 diff --git a/web/standalone/src/wasm/save-flow.ts b/web/standalone/src/wasm/save-flow.ts
-index ec19898..57575db 100644
+index ec19898..0cbe269 100644
 --- a/web/standalone/src/wasm/save-flow.ts
 +++ b/web/standalone/src/wasm/save-flow.ts
-@@ -30,7 +30,11 @@ export type SaveBytes = (
+@@ -1,3 +1,4 @@
++import { sidecarKind } from "@pcbjam/shared";
+ import { MEMFS_PROJECTS_DIR, memfsProjectDir } from "./constants";
+ 
+ /** Transport-independent result of one persistence attempt. */
+@@ -30,7 +31,11 @@ export type SaveBytes = (
  ) => Promise<SaveOutcome>;
  
  /** Active plus latest save snapshots retained by one registered hook. */
@@ -20089,7 +20989,7 @@ index ec19898..57575db 100644
  /** One active lane per distinct path; each lane retains at most two snapshots. */
  export const MAX_SAVE_PATHS = 256;
  
-@@ -111,6 +115,11 @@ export function registerSaveHook(
+@@ -111,6 +116,11 @@ export function registerSaveHook(
      maxRetainedBytes?: number;
      /** Test/host override for concurrently active distinct paths. */
      maxPaths?: number;
@@ -20101,7 +21001,15 @@ index ec19898..57575db 100644
      /** Durable per-path safety block; only hook retirement clears it. */
      onBlocked?: (block: SaveBlock) => void;
      /**
-@@ -165,6 +174,8 @@ export function registerSaveHook(
+@@ -120,6 +130,7 @@ export function registerSaveHook(
+      * `onSavedText` reconciled the layout heads, so a raw PUT would only bump
+      * the revision, risk a spurious CAS block on the target, and leave a stale
+      * shadow row the ydoc supersedes on every read. Absent/"upload" ⇒ upload.
++     * iS1: never of a project's settings and rules, whose room only this browser has.
+      */
+     uploadPolicy?: (relPath: string) => "upload" | "room";
+   },
+@@ -165,6 +176,8 @@ export function registerSaveHook(
      retainedBytes -= snapshot.bytes.byteLength;
    };
  
@@ -20110,7 +21018,7 @@ index ec19898..57575db 100644
    const reportCapacityFailure = (
      relPath: string,
      generation: number,
-@@ -179,6 +190,15 @@ export function registerSaveHook(
+@@ -179,6 +192,15 @@ export function registerSaveHook(
      if (generation === statusGeneration) {
        opts.onStatus(`Save failed: ${relPath} - save queue is full`);
      }
@@ -20126,7 +21034,19 @@ index ec19898..57575db 100644
    };
  
    const retireUncommittedLane = (
-@@ -349,6 +369,7 @@ export function registerSaveHook(
+@@ -332,9 +354,9 @@ export function registerSaveHook(
+       statusClearTimer = undefined;
+     }
+ 
+-    if (opts.uploadPolicy?.(relPath) === "room") {
++    if (sidecarKind(relPath) === null && opts.uploadPolicy?.(relPath) === "room") {
+       opts.log(`[save] ${relPath} is room-backed - synced via collab room, not uploaded`);
+-      opts.onStatus(`Saved ${relPath} ✓ (collab room)`);
++      opts.onStatus(`Saved ${relPath} ✓`);
+       statusClearTimer = setTimeout(() => {
+         statusClearTimer = undefined;
+         if (generation === statusGeneration) opts.onStatus("");
+@@ -349,6 +371,7 @@ export function registerSaveHook(
      } catch (err) {
        opts.log(`[save] FAILED to read ${absPath} back from MEMFS: ${String(err)}`);
        if (generation === statusGeneration) opts.onStatus(`Save failed: ${relPath}`);
@@ -20134,7 +21054,7 @@ index ec19898..57575db 100644
        return;
      }
  
-@@ -381,6 +402,7 @@ export function registerSaveHook(
+@@ -381,6 +404,7 @@ export function registerSaveHook(
        if (generation === statusGeneration) {
          opts.onStatus(`Save failed: ${relPath} - not enough memory`);
        }
@@ -37622,7 +38542,7 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..5e80ab79
+index 00000000..516b1ed0
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,27 @@
@@ -37636,12 +38556,12 @@ index 00000000..5e80ab79
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.37"
++#define IS1_ECAD_VERSION "0.4.5-is1.39"
 +#define IS1_ECAD_VENDOR "Solution.ONE GmbH"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// The source code: this version's tag in iS1 ECAD Editor's public repository
 +// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
-+#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.37"
++#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.39"
 +#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
 +// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
 +// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens

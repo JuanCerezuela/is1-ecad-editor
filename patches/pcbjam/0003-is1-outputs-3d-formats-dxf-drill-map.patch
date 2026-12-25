@@ -1,0 +1,185 @@
+diff --git a/wasm/bindings/fab_export.h b/wasm/bindings/fab_export.h
+index d433141..e2c80f3 100644
+--- a/wasm/bindings/fab_export.h
++++ b/wasm/bindings/fab_export.h
+@@ -85,6 +85,8 @@ struct OPTIONS
+     bool        separatePlated = false;     // --separate-plated
+     bool        minimalHeader = false;      // --minimal-header
+     bool        routeOvalHoles = false;     // --route-oval-holes
++    // iS1: the drill map too, in this format (none unless asked).
++    std::optional<PLOT_FORMAT> mapFormat;   // --map-format pdf|svg|dxf|gerber
+ };
+ 
+ 
+@@ -146,6 +148,21 @@ inline bool parseOptions( const std::vector<std::string>& aWords, bool aGerbers,
+         {
+             aOptions.routeOvalHoles = true;
+         }
++        else if( aDrill && word == "--map-format" && hasValue )
++        {
++            const std::string& value = aWords[++at];
++
++            if( value == "pdf" )
++                aOptions.mapFormat = PLOT_FORMAT::PDF;
++            else if( value == "svg" )
++                aOptions.mapFormat = PLOT_FORMAT::SVG;
++            else if( value == "dxf" )
++                aOptions.mapFormat = PLOT_FORMAT::DXF;
++            else if( value == "gerber" )
++                aOptions.mapFormat = PLOT_FORMAT::GERBER;
++            else
++                return false;
++        }
+         else
+         {
+             return false;
+@@ -451,9 +468,10 @@ inline bool drill( BOARD* aBoard, const wxString& aOutDir, REPORTER& aReporter,
+     writer.SetOptions( drillJob.m_excellonMirrorY, drillJob.m_excellonMinimalHeader, offset,
+                        drillJob.m_excellonCombinePTHNPTH );
+     writer.SetRouteModeForOvalHoles( drillJob.m_excellonOvalDrillRoute );
+-    writer.SetMapFileFormat( PLOT_FORMAT::PDF ); // unused: maps off
++    // iS1: the map when asked for (--map-format), plotted like the PCB editor's drill dialog does.
++    writer.SetMapFileFormat( aOptions.mapFormat.value_or( PLOT_FORMAT::PDF ) );
+ 
+-    return writer.CreateDrillandMapFilesSet( withSlash( aOutDir ), true /*drill*/, false /*map*/,
++    return writer.CreateDrillandMapFilesSet( withSlash( aOutDir ), true /*drill*/, aOptions.mapFormat.has_value() /*map*/,
+                                              &aReporter );
+ }
+ 
+diff --git a/wasm/bindings/is1_agent_pcb.h b/wasm/bindings/is1_agent_pcb.h
+index 7474ff6..865e95e 100644
+--- a/wasm/bindings/is1_agent_pcb.h
++++ b/wasm/bindings/is1_agent_pcb.h
+@@ -43,6 +43,7 @@
+ #include <footprint.h>
+ #include <io/io_mgr.h>
+ #include <jobs/job_export_pcb_3d.h>
++#include <jobs/job_export_pcb_dxf.h>
+ #include <jobs/job_export_pcb_pdf.h>
+ #include <jobs/job_export_pcb_svg.h>
+ #include <length_delay_calculation/length_delay_calculation.h>
+@@ -1004,7 +1005,7 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+     if( !opts.is_object() )
+         opts = json::object();
+ 
+-    if( kind == "pdf" || kind == "svg" )
++    if( kind == "pdf" || kind == "svg" || kind == "dxf" )
+     {
+         LSEQ plotLayers = layers( board, aReq.value( "layers", json::array() ), unknownLayers );
+ 
+@@ -1017,7 +1018,7 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+             return fail( "INVALID", "Unknown layers " + unknownLayers.dump() + ": ecad_board_setup lists them" );
+ 
+         PCB_PLOT_PARAMS plotOpts;
+-        const wxString  path = dir + wxS( "/" ) + stem + ( kind == "pdf" ? wxS( ".pdf" ) : wxS( ".svg" ) );
++        const wxString  path = dir + wxS( "/" ) + stem + ( kind == "pdf" ? wxS( ".pdf" ) : kind == "dxf" ? wxS( ".dxf" ) : wxS( ".svg" ) );
+         bool            ok = false;
+ 
+         if( kind == "pdf" )
+@@ -1036,6 +1037,21 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+             PCB_PLOTTER plotter( board, &reporter, plotOpts );
+             ok = plotter.Plot( path, plotLayers, common, false, true );
+         }
++        else if( kind == "dxf" )
++        {
++            // iS1: one DXF of the given layers (fabrication and assembly drawings per layer), as kicad-cli pcb export dxf.
++            JOB_EXPORT_PCB_DXF job;
++            job.m_plotLayerSequence = plotLayers;
++            job.m_plotOnAllLayersSequence = common;
++            job.m_genMode = JOB_EXPORT_PCB_DXF::GEN_MODE::SINGLE;
++            job.m_dxfUnits = opts.value( "units", "mm" ) == "inch" ? JOB_EXPORT_PCB_DXF::DXF_UNITS::INCH
++                                                                   : JOB_EXPORT_PCB_DXF::DXF_UNITS::MM;
++            job.m_plotGraphicItemsUsingContours = opts.value( "contours", true );
++            job.m_plotDrawingSheet = opts.value( "drawing_sheet", false );
++            PCB_PLOTTER::PlotJobToPlotOpts( plotOpts, &job, reporter );
++            PCB_PLOTTER plotter( board, &reporter, plotOpts );
++            ok = plotter.Plot( path, plotLayers, common, false, true );
++        }
+         else
+         {
+             JOB_EXPORT_PCB_SVG job;
+@@ -1093,8 +1109,12 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+     {
+         // STEP runs in the OCC worker (wasm/stubs/exporter_step_stub.cpp): the board text and
+         // the official job JSON for the page to hand to globalThis.occService.
++        // iS1: options.format step (default), glb or stl: the same OCC exporter writes all three.
++        const std::string format = opts.value( "format", "step" );
+         JOB_EXPORT_PCB_3D job;
+-        job.SetStepFormat( EXPORTER_STEP_PARAMS::FORMAT::STEP );
++        job.SetStepFormat( format == "glb"   ? EXPORTER_STEP_PARAMS::FORMAT::GLB
++                           : format == "stl" ? EXPORTER_STEP_PARAMS::FORMAT::STL
++                                             : EXPORTER_STEP_PARAMS::FORMAT::STEP );
+         job.m_3dparams.m_IncludeUnspecified = opts.value( "include_unspecified", true );
+         job.m_3dparams.m_IncludeDNP = opts.value( "include_dnp", true );
+         job.m_3dparams.m_ExportTracksVias = opts.value( "tracks", false );
+@@ -1110,11 +1130,13 @@ inline json exportFiles( PCB_EDIT_FRAME* fr, const json& aReq, int aOperation )
+         io.SaveBoard( path, board );
+ 
+         return done( json{ { "kind", "export" }, { "export", kind }, { "board_path", u8( path ) },
+-                           { "job_json", j.dump() }, { "file_name", u8( stem ) + ".step" } } );
++                           { "job_json", j.dump() },
++                           { "file_name", u8( stem ) + ( format == "glb" ? ".glb" : format == "stl" ? ".stl" : ".step" ) },
++                           { "format", format == "glb" || format == "stl" ? format : "step" } } );
+     }
+     else
+     {
+-        return fail( "INVALID", "kind: pdf, svg, positions, ipc2581, odbpp or step_board" );
++        return fail( "INVALID", "kind: pdf, svg, dxf, positions, ipc2581, odbpp or step_board" );
+     }
+ 
+     return done( json{ { "kind", "export" }, { "export", kind }, { "dir", u8( dir ) },
+diff --git a/web/standalone/src/plugins/browser-exports.ts b/web/standalone/src/plugins/browser-exports.ts
+index 3181cf5..27dfbef 100644
+--- a/web/standalone/src/plugins/browser-exports.ts
++++ b/web/standalone/src/plugins/browser-exports.ts
+@@ -63,6 +63,9 @@ export function exportOptionWords(options: ExportOptions | undefined): string[]
+   if (drill?.separatePlated) words.push('--separate-plated');
+   if (drill?.minimalHeader) words.push('--minimal-header');
+   if (drill?.routeOvalHoles) words.push('--route-oval-holes');
++  // iS1: the drill map (PDF, SVG, DXF or Gerber), off unless asked (wasm/bindings/fab_export.h --map-format).
++  const map = (drill as { map?: unknown } | undefined)?.map;
++  if (map === 'pdf' || map === 'svg' || map === 'dxf' || map === 'gerber') words.push('--map-format', map);
+   return words;
+ }
+ 
+diff --git a/web/standalone/src/wasm/occ-service.ts b/web/standalone/src/wasm/occ-service.ts
+index 0dfc604..a21490f 100644
+--- a/web/standalone/src/wasm/occ-service.ts
++++ b/web/standalone/src/wasm/occ-service.ts
+@@ -31,6 +31,9 @@ interface OccExportRequest {
+   board: Uint8Array;
+   jobJson: string;
+   fileName: string;
++  /** iS1: "return" hands the exported bytes back in the response (the page keeps them in the PDM)
++   *  instead of downloading them; "download" (the default) as before. */
++  deliver?: "download" | "return";
+   /** Board lib model bodies, prefetched here (R2/IDB) and staged worker-side
+    *  under its MEMFS model root — the export worker has no delivery of its own. */
+   models?: BoardModelFile[];
+@@ -356,6 +359,7 @@ export function installOccService(
+   const request = async (req: OccRequest): Promise<OccResponse> => {
+     let prepared: OccRequest;
+     let prefetchNote: string | undefined;
++    const deliver = req.kind === "export" ? (req.deliver ?? "download") : "download";
+     if (req.kind === "export") {
+       // Capture the caller-owned request fields before the first await and
+       // build a private dispatch object. A late optional prefetch can then
+@@ -389,7 +393,7 @@ export function installOccService(
+     if (prepared.kind === "export") {
+       // Deliver the export straight to the user; the editor gets status only
+       // (the bytes never enter pcbnew's heap).
+-      if (res.ok && res.bytes?.length) {
++      if (res.ok && res.bytes?.length && deliver === "download") {
+         // The dialog can hand over an extension-only name (".step" — its
+         // default filename field is empty in the browser); Chromium mangles a
+         // bare dotfile download to "step.txt", so give it a real stem while
+@@ -404,7 +408,8 @@ export function installOccService(
+       const report = prefetchNote
+         ? (res.report ? `${res.report}\n${prefetchNote}` : prefetchNote)
+         : res.report;
+-      return { ok: res.ok, report, fileName: res.fileName };
++      // iS1: "return": the bytes go back to the caller (the page keeps them in the PDM), no download.
++      return deliver === "return" ? { ok: res.ok, report, fileName: res.fileName, bytes: res.bytes } : { ok: res.ok, report, fileName: res.fileName };
+     }
+ 
+     return res;

@@ -884,11 +884,11 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     had other contents than the board knew, windows on other contents never share, and nothing of that sheet reached Update PCB any more until the board was loaded
     again. Now each save of a sheet is told to the project's other windows ("from these contents to those"), and a board goes on from there. Only a board, which never
     changes a sheet; a window that edits one still goes by what it opened itself.
-119. **Every schematic of an EasyEDA archive is imported** (2026-12-25; for the next engine build; `patches/kicad/0054-is1-easyeda-every-schematic-of-a-zip.patch`,
+119. **Every schematic of an EasyEDA archive is imported** (2026-12-25; engine of is1.43; `patches/kicad/0054-is1-easyeda-every-schematic-of-a-zip.patch`,
     `web/agent-engine-tools.ts`; B-197). KiCad's importer took the first schematic document of a .zip and left the others out without a word. Now the
     sheets of those that lie side by side are one design below one root. A .zip in the .zip is another project (EasyEDA's backup): the first one with a
     schematic is taken, the report names the others. No sheet gets a file name that the root, another sheet or another design in the folder has. A board
-    with something odd in it no longer stops the schematic; a schematic without sheets has a message instead of a crash. Not compiled yet.
+    with something odd in it no longer stops the schematic; a schematic without sheets has a message instead of a crash.
 120. **A second key set beside KiCad's own** (2026-12-25; web part; `key-set.ts`). On with `?keys=second`, which the PDM page adds when the user chose
     it; KiCad's keys stay the default. For people who know other editors: Space turns, L changes the side, Q the units, G the grid, Shift+S one layer
     alone, 2 a via while routing. KiCad's `user.hotkeys` is written before it starts, only with what differs; a command keeps KiCad's own key as its
@@ -903,3 +903,16 @@ dialog keys and buttons (13), controls, focus and menus (19) and the context men
     KiCad has nothing left to do, and every item that ever came from outside is read back from KiCad (`kicadCollabTestItemBlob`) and compared, for
     KiCad leaves out what it can't read. In doubt it stays: also beside an editor from before this, and where the Agent or a check asked for it.
     A window that comes afterwards has a new one made from KiCad's own state. Tests: `wasm/collab/is1-late-release.test.ts`, `e2e/ecad-document-goes.e2e.ts`.
+122. **The first use of the Agent or a second window doesn't stop a large board** (2026-12-25; engine of is1.44; B-206;
+    `patches/pcbjam/0059-is1-the-items-of-a-large-board-in-steps.patch`, `web/late-board.ts`, `web/late-document.ts`, `web/layout-of.ts`). For the
+    shared document KiCad wrote all items of the board in one go, and the page read the board's file again for its header: 2.45 s without an answer on
+    KiCad's 85 MB board. Now KiCad gives its items in portions of some milliseconds, found by their number each time, and a worker reads the header. What
+    is changed, undone or cancelled in between is reported by KiCad and applied before the document is given to anybody; an item in the user's hand is
+    read when it is let go, but nothing is waited for without end; a board loaded again begins from the start. One item is written whole. Board Setup,
+    whose first opening switched KiCad's reports on the same way, starts them without reading the items. Tests: `wasm/collab/is1-snapshot-steps.test.ts`
+    (400 runs by chance, compared with the board as it is at the end). In the browser: with the 85 MB board the longest
+    standstill fell from about 3.8 s to 0.35 to 0.65 s; two windows, items changed, deleted and undone between the steps: every item the same.
+123. **A save on its way counts as a change** (2026-12-25; web part; `web/host-bridge.ts` `hostUnchanged`, `web/late-start.ts`,
+    `patches/pcbjam/0060-is1-a-save-on-its-way-is-a-change.patch`). A window that answers late gives its shared document to a board where nothing was
+    changed. That was read from KiCad's "*" alone, which is gone once the file is written, seconds before a large board has reached the server.
+    Now an upload that runs, waits or was refused counts, too. Tests: `web/host-bridge-save.test.ts`, `wasm/collab/is1-late-start.test.ts`.

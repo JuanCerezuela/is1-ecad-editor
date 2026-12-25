@@ -22,7 +22,7 @@ import {
 } from "@pcbjam/shared";
 import { cwarn } from "./debug";
 import { PCB_HEADER_HEADS, withHeads } from "./header-sync";
-import { inSlices } from "./is1-late-document";
+import { AgainError, inSlices } from "./is1-late-document";
 import { keptChildren } from "./is1-kept-children";
 
 export interface BoardSeed {
@@ -52,7 +52,35 @@ export function isTeardrop(sexpr: string): boolean {
   return forms.length === 1 && lists(forms[0]).filter((c) => is(c, "attr")).some((c) => lists(c).some((x) => is(x, "teardrop")));
 }
 
-export interface SeedClock { now(): number; turn(): Promise<void>; stopped(): boolean }
+export interface SeedClock { now(): number; turn(): Promise<void>; stopped(): boolean; wait?(ms: number): Promise<void> }
+
+/** KiCad's items a portion at a time (the engine's is1PcbSnapshotStart and is1PcbSnapshotNext; an older engine has them in one piece). */
+export interface ItemSteps {
+  /** The next ones; `evenSo`: also what is in the user's hand just now. */
+  next(evenSo: boolean): { added: { sexpr: string; parent: string | null }[]; done: boolean; wait: boolean };
+}
+/** KiCad has loaded another board, or this one again, while its items were read: nothing of it can be used. */
+const gone = () => new AgainError("KiCad has loaded the board again meanwhile");
+/** KiCad is in the middle of something, or items are in the user's hand: so long that is waited for, then they are read as they are. What becomes of them is reported. */
+const HAND_MS = 5000;
+const WAIT_MS = 60;
+type StepsModule = { is1PcbSnapshotStart?(): string; is1PcbSnapshotNext?(ms: number, evenSo: boolean): string };
+/** About so long KiCad writes at a time: a frame is 16 ms. One item is written whole. */
+const PORTION_MS = 8;
+/** KiCad's snapshot in steps, begun; null: this engine can't. Throws AgainError when KiCad can't be asked now. */
+export function stepsOf(mod: StepsModule): ItemSteps | null {
+  if (!mod.is1PcbSnapshotStart || !mod.is1PcbSnapshotNext) return null;
+  const s = JSON.parse(mod.is1PcbSnapshotStart()) as { items?: number; busy?: boolean; error?: string };
+  if (s.busy) throw new AgainError("KiCad is in the middle of something");
+  if (typeof s.items !== "number") throw new Error(s.error ?? "KiCad gave no answer");
+  return {
+    next(evenSo) {
+      const n = JSON.parse(mod.is1PcbSnapshotNext!(PORTION_MS, evenSo)) as { added?: { sexpr: string; parent: string | null }[]; done?: boolean; wait?: boolean; gone?: boolean };
+      if (n.gone) throw gone();
+      return { added: n.added ?? [], done: n.done === true, wait: n.wait === true };
+    },
+  };
+}
 
 /** The heads KiCad's header text has beside those the live sync takes. */
 const FROM_KICAD = new Set([...PCB_HEADER_HEADS, "version", "generator"]);
@@ -71,9 +99,15 @@ export function layoutNow(file: KicadDoc, header: string | null): KicadDoc {
 const AT_ONCE = 500;
 
 /** `null`: stopped meanwhile. Throws when KiCad's snapshot can't be read. */
-export async function seedBoard(snapshot: string, layout: KicadDoc, clock: SeedClock): Promise<BoardSeed | null> {
-  const entries = parseItemsWireDelta(snapshot).added;
+export async function seedBoard(snapshot: string | ItemSteps, layout: KicadDoc, clock: SeedClock): Promise<BoardSeed | null> {
+  const steps = typeof snapshot === "string" ? null : snapshot;
+  let entries = steps ? [] : parseItemsWireDelta(snapshot as string).added;
   snapshot = "";
+  let all = !steps;
+  /** Since when nothing more came. */
+  let waitsFrom: number | null = null, waits = false;
+  /** Waited long enough: the rest is read as it is. */
+  let evenSo = false;
   const doc = new Y.Doc();
   keptChildren(doc); // from the empty document on: it learns who is inside whom slice by slice, not all at once afterwards
   const view: Record<string, KicadItem> = {};
@@ -92,7 +126,16 @@ export async function seedBoard(snapshot: string, layout: KicadDoc, clock: SeedC
       seedItemsToY(doc, writing.splice(0, AT_ONCE), ORIGIN);
       return false;
     }
-    if (at >= entries.length) return true;
+    if (at >= entries.length) {
+      if (all) return true;
+      if (waits) return false; // the rest of this slice
+      evenSo ||= waitsFrom !== null && clock.now() - waitsFrom > HAND_MS;
+      const more = steps!.next(evenSo);
+      [entries, at, all] = [more.added as typeof entries, 0, more.done];
+      waits = more.wait;
+      waitsFrom = more.wait ? (waitsFrom ?? clock.now()) : null;
+      return false;
+    }
     const w = entries[at]!;
     entries[at++] = undefined as never; // read once: its text can go
     let flat: { uuid: string; items: Record<string, KicadItem> };
@@ -129,7 +172,12 @@ export async function seedBoard(snapshot: string, layout: KicadDoc, clock: SeedC
     if (ids.length > 1) inside.set(flat.uuid, ids);
     writing = Object.entries(flat.items);
     return false;
-  }, clock);
+  }, { ...clock, turn: async () => {
+    await clock.turn();
+    if (!waits) return;
+    await clock.wait?.(WAIT_MS);
+    waits = false;
+  } });
   if (!whole) {
     doc.destroy();
     return null;

@@ -7205,7 +7205,7 @@ index 0000000..7411cc1
 +} // namespace pcb
 +} // namespace is1_agent
 diff --git a/wasm/bindings/kicad_editor_embind.cpp b/wasm/bindings/kicad_editor_embind.cpp
-index 85305a6..0364c6a 100644
+index 85305a6..e57d746 100644
 --- a/wasm/bindings/kicad_editor_embind.cpp
 +++ b/wasm/bindings/kicad_editor_embind.cpp
 @@ -37,6 +37,7 @@
@@ -7231,7 +7231,16 @@ index 85305a6..0364c6a 100644
  
  #include "collab_common.h"
  #include "pcbjam_libs_reload.h"
-@@ -1265,6 +1271,55 @@ static bool kicadTestRunAction( std::string aName )
+@@ -82,6 +88,8 @@ std::string pcbPlaceImportedItem( std::string aSexpr );
+ std::string pcbPluginEditItems( std::string aJson );
+ std::string pcbCollabSnapshot();
+ std::string pcbCollabSnapshotItems();
++std::string is1PcbSnapshotStart();
++std::string is1PcbSnapshotNext( double aMs, bool aEvenSo );
+ std::string pcbCollabTestMoveFirst( int aDx, int aDy );
+ std::string pcbCollabGetPos( std::string aId );
+ std::string pcbItemBBox( std::string aId );
+@@ -1265,6 +1273,55 @@ static bool kicadTestRunAction( std::string aName )
      return true;
  }
  
@@ -7287,7 +7296,7 @@ index 85305a6..0364c6a 100644
  
  // C++ → JS save notification. Called from BOTH fork save chokepoints
  // (PCB_EDIT_FRAME::SavePcbFile and SCH_EDIT_FRAME::saveSchematicFile) — one shared
-@@ -1708,6 +1763,8 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
+@@ -1708,6 +1765,8 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
      // Cross-tab cross-probing (cross-probe 0001).
      function("kicadCrossProbeExec", &kicadCrossProbeExec);
      function("kicadTestRunAction", &kicadTestRunAction);
@@ -7296,8 +7305,17 @@ index 85305a6..0364c6a 100644
  
      // Installed fonts (Local Font Access).
      function("kicadSetLocalFonts", &kicadSetLocalFonts);
+@@ -1726,6 +1785,8 @@ EMSCRIPTEN_BINDINGS(kicad_editor) {
+     function("kicadCancelPluginEdit", &pcbjam_plugin_edit::cancel);
+     function("kicadPluginEditVersion", &pcbjam_plugin_edit::version);
+     function("kicadCollabSnapshotItems", &collabSnapshotItems);
++    function("is1PcbSnapshotStart", &is1PcbSnapshotStart);
++    function("is1PcbSnapshotNext", &is1PcbSnapshotNext);
+     function("kicadCollabTestMoveFirst", &collabTestMoveFirst);
+     function("kicadCollabGetPos", &collabGetPos);
+     // ysync-review repro hooks (shared names; per-editor-only hooks — pad size,
 diff --git a/wasm/bindings/pcbnew_embind.cpp b/wasm/bindings/pcbnew_embind.cpp
-index 33703a6..90cf4b1 100644
+index 33703a6..6e9082c 100644
 --- a/wasm/bindings/pcbnew_embind.cpp
 +++ b/wasm/bindings/pcbnew_embind.cpp
 @@ -12,6 +12,7 @@
@@ -7308,7 +7326,194 @@ index 33703a6..90cf4b1 100644
  #include <board.h>
  #include <board_commit.h>
  #include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
-@@ -4389,8 +4390,31 @@ static json updateFailure( const char* aCode, const std::string& aMessage )
+@@ -2492,6 +2493,186 @@ std::string pcbCollabSnapshotItems()
+ }
+ 
+ 
++// ── iS1 (B-206): the same snapshot in steps, with room for the page between them ──────────────
++// kicadCollabSnapshotItems holds the page for 2 s on an 85 MB board. Start notes what this snapshot
++// agrees on (from then on every change is reported) and which items there are; Next writes items for
++// about aMs milliseconds. What changes in between reaches the document by those reports: a commit and
++// a cancelled one (BOARD_COMMIT::Revert) both tell the board's listeners. Items are found again by
++// their number at every step, never by a pointer kept across the page's turns.
++namespace
++{
++struct SNAPSHOT_STEPS
++{
++    BOARD*             board = nullptr;
++    unsigned long long opened = 0;
++    std::vector<KIID>  ids;
++    size_t             at = 0;
++    std::vector<KIID>  held;     // in the user's hand when their turn came
++    json               first = json::array();
++};
++
++SNAPSHOT_STEPS g_steps;
++
++// Being moved, drawn or edited right now: its place is nobody's yet.
++bool inHand( BOARD_ITEM* aItem )
++{
++    constexpr EDA_ITEM_FLAGS HAND = IS_MOVING | IS_NEW | IN_EDIT;
++
++    if( aItem->GetFlags() & HAND )
++        return true;
++
++    bool any = false;
++    aItem->RunOnChildren( [&]( BOARD_ITEM* aChild ) { any |= ( aChild->GetFlags() & HAND ) != 0; },
++                          RECURSE_MODE::RECURSE );
++    return any;
++}
++} // namespace
++
++// {items: n}, or {busy: true}: ask again.
++std::string is1PcbSnapshotStart()
++{
++    g_steps = SNAPSHOT_STEPS();
++
++    if( pcbjam_open::busy() || wxWasmDispatchParked() )
++        return json{ { "busy", true } }.dump();
++
++    BOARD* board = ensureBridge();
++
++    if( !board )
++        return json{ { "error", "no board" } }.dump();
++
++    noteHeaderBaseline( *board );
++    noteProjectBaseline( pcbFrame() );
++    noteEmbeddedBaseline( *board );
++
++    std::vector<BOARD_ITEM*> roots;
++    std::map<KIID, int>      times;
++
++    // The order and the collections of pcbCollabSnapshotItems.
++    auto note = [&]( BOARD_ITEM* aItem )
++    {
++        roots.push_back( aItem );
++        times[aItem->m_Uuid]++;
++    };
++
++    for( FOOTPRINT* fp : board->Footprints() )    note( fp );
++    for( PCB_TRACK* t : board->Tracks() )         note( t );
++    for( ZONE* z : board->Zones() )               note( z );
++    for( BOARD_ITEM* d : board->Drawings() )      note( d );
++    for( PCB_POINT* pt : board->Points() )        note( pt );
++    for( PCB_GENERATOR* g : board->Generators() ) note( g );
++    for( PCB_GROUP* g : board->Groups() )         note( g );
++
++    for( BOARD_ITEM* item : roots )
++    {
++        // Two items by one number, also one inside a footprint: found by it, one would come twice and the other never. Written now, for the
++        // page to see it.
++        if( times[item->m_Uuid] > 1 || board->ResolveItem( item->m_Uuid, /*allowNull*/ true ) != item )
++        {
++            std::string sexpr = blobForItem( board, item );
++
++            if( !sexpr.empty() )
++                g_steps.first.push_back( json{ { "sexpr", sexpr }, { "parent", nullptr } } );
++        }
++        else
++        {
++            g_steps.ids.push_back( item->m_Uuid );
++        }
++    }
++
++    rebaseline();
++    g_steps.board = board;
++    g_steps.opened = pcbjam_open::generation();
++    return json{ { "items", g_steps.ids.size() } }.dump();
++}
++
++
++// {added: […], done}, as kicadCollabSnapshotItems has them; wait: nothing more to be read just now (KiCad is in the
++// middle of something, or the rest is in the user's hand), aEvenSo reads it all the same; gone: another board is
++// there, start again.
++std::string is1PcbSnapshotNext( double aMs, bool aEvenSo )
++{
++    PCB_EDIT_FRAME* fr = pcbFrame();
++    json            answer{ { "added", json::array() }, { "done", false } };
++
++    if( !fr || !g_steps.board || pcbjam_open::busy() || fr->GetBoard() != g_steps.board
++        || pcbjam_open::generation() != g_steps.opened )
++    {
++        g_steps = SNAPSHOT_STEPS();
++        return json{ { "gone", true } }.dump();
++    }
++
++    if( !aEvenSo && ( wxWasmDispatchParked() || pcbjam_collab::applyBusy() ) )
++    {
++        answer["wait"] = true;
++        return answer.dump();
++    }
++
++    BOARD*       board = g_steps.board;
++    const double until = emscripten_get_now() + aMs;
++    json&        added = answer["added"];
++
++    if( !g_steps.first.empty() )
++    {
++        added = std::move( g_steps.first );
++        g_steps.first = json::array();
++    }
++
++    // False: it is in the user's hand.
++    auto write = [&]( const KIID& aId ) -> bool
++    {
++        BOARD_ITEM* item = board->ResolveItem( aId, /*allowNull*/ true );
++
++        // Deleted meanwhile, or inside a footprint now: that was reported.
++        if( !item || item->GetParentFootprint() || item->HasFlag( STRUCT_DELETED ) )
++            return true;
++
++        if( !aEvenSo && inHand( item ) )
++            return false;
++
++        std::string sexpr = blobForItem( board, item );
++
++        if( !sexpr.empty() )
++            added.push_back( json{ { "sexpr", sexpr }, { "parent", nullptr } } );
++
++        return true;
++    };
++
++    while( g_steps.at < g_steps.ids.size() && ( added.empty() || emscripten_get_now() < until ) )
++    {
++        const KIID id = g_steps.ids[g_steps.at++];
++
++        if( !write( id ) )
++            g_steps.held.push_back( id );
++    }
++
++    if( g_steps.at >= g_steps.ids.size() )
++    {
++        std::vector<KIID> still;
++
++        for( const KIID& id : g_steps.held )
++        {
++            if( emscripten_get_now() >= until || !write( id ) )
++                still.push_back( id );
++        }
++
++        g_steps.held = std::move( still );
++
++        if( g_steps.held.empty() )
++        {
++            answer["done"] = true;
++            g_steps = SNAPSHOT_STEPS();
++        }
++        else if( added.empty() )
++        {
++            answer["wait"] = true;
++        }
++    }
++
++    return answer.dump();
++}
++
++
+ // Programmatically save the in-memory board to a .kicad_pcb file, without driving
+ // the Save As dialog — pcbnew's analogue of pl_editor's kicadSaveDrawingSheet.
+ // Serializes exactly what the editor has loaded via the same writer eeschema/pcbnew
+@@ -4389,8 +4570,31 @@ static json updateFailure( const char* aCode, const std::string& aMessage )
  // unannotated symbols are refused here instead. Null on success, else the failure.
  static json fetchNetlist( PCB_EDIT_FRAME* fr, NETLIST& aNetlist )
  {
@@ -7342,7 +7547,16 @@ index 33703a6..90cf4b1 100644
  
      std::string payload;
      fr->Kiway().ExpressMail( FRAME_SCH, MAIL_SCH_GET_NETLIST, payload, fr );
-@@ -4796,4 +4820,8 @@ EMSCRIPTEN_BINDINGS(pcbnew) {
+@@ -4749,6 +4953,8 @@ EMSCRIPTEN_BINDINGS(pcbnew) {
+     function("kicadCancelPluginEdit", &pcbjam_plugin_edit::cancel);
+     function("kicadPluginEditVersion", &pcbjam_plugin_edit::version);
+     function("kicadCollabSnapshotItems", &pcbCollabSnapshotItems);
++    function("is1PcbSnapshotStart", &is1PcbSnapshotStart);
++    function("is1PcbSnapshotNext", &is1PcbSnapshotNext);
+     function("kicadCollabTestMoveFirst", &pcbCollabTestMoveFirst);
+     function("kicadCollabGetPos", &pcbCollabGetPos);
+     function("kicadItemBBox", &pcbItemBBox);
+@@ -4796,4 +5002,8 @@ EMSCRIPTEN_BINDINGS(pcbnew) {
      function("kicadLibsAddEntry", &pcbjam_libs::addLibraryEntry PCBJAM_PARKER_POLICY);
  #endif // !KICAD_MERGED_EMBIND
  }
@@ -10383,7 +10597,7 @@ index 4ab8b95..d357a28 100644
        </Tip>
      </div>
 diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
-index 44e07f6..ceb4392 100644
+index 44e07f6..10fc0fb 100644
 --- a/web/standalone/src/components/WasmTool.tsx
 +++ b/web/standalone/src/components/WasmTool.tsx
 @@ -1,14 +1,20 @@
@@ -10392,7 +10606,7 @@ index 44e07f6..ceb4392 100644
 +import { type BoundComments, bindStoredComments } from "@/wasm/collab/is1-stored-comments-bind";
 +import { settingsHeard, settingsWritten } from "@/lib/is1-settings-save";
 +import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
-+import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved } from "@/lib/host-bridge";
++import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved, hostUnchanged } from "@/lib/host-bridge";
 +import type { AskedAhead, LateBoard } from "@/wasm/collab/is1-late-start";
  import * as React from "react";
  import {
@@ -10946,7 +11160,7 @@ index 44e07f6..ceb4392 100644
 +              },
 +              changed: () => lateBoardRef.current && hostDocument(lateBoardRef.current),
 +              notShared: hostNotice,
-+              unchanged: () => !/^\s*\*/.test(win.document.title),
++              unchanged: hostUnchanged,
 +              notOpened: hostIsUnopened,
 +              touched: hostBoardTouched,
 +              asked: askedAheadRef.current,
@@ -16763,10 +16977,10 @@ index d6eeeff..60a542a 100644
   * Load the copy at `url` in this tab, once what runs only here has ended
 diff --git a/web/standalone/src/lib/host-bridge.ts b/web/standalone/src/lib/host-bridge.ts
 new file mode 100644
-index 0000000..e6b41d5
+index 0000000..e402612
 --- /dev/null
 +++ b/web/standalone/src/lib/host-bridge.ts
-@@ -0,0 +1,1043 @@
+@@ -0,0 +1,1052 @@
 +// iS1 ECAD Editor: messages between the editor and the iS1 PDM page that shows it in an iframe
 +// (same origin). Plain postMessage, nothing else. Copied to web/standalone/src/lib/host-bridge.ts
 +// by scripts/is1-ecad/rebrand.py; started from main.tsx. docs/is1-ecad.md lists the messages.
@@ -17132,6 +17346,15 @@ index 0000000..e6b41d5
 +export function hostStillWaits(): boolean {
 +  readTitle();
 +  return uploading.size > 0 || unsent.size > 0 || failedSaves.size > 0 || ownFiles().some((f) => ledger.written(f));
++}
++
++/**
++ * The document that is open here is what the server has: nothing edited, and nothing of its own file (a schematic's sheets) written and still on its way,
++ * not sent, or refused. KiCad's "*" goes as soon as it has written the file, long before a large board has reached the server. Only a look: it tells nobody.
++ */
++export function hostUnchanged(): boolean {
++  if (/^\s*\*/.test(document.title)) return false;
++  return !ownFiles().some((f) => uploading.has(f) || unsent.has(f) || failedSaves.has(f) || ledger.written(f));
 +}
 +
 +function update(): void {
@@ -26605,10 +26828,10 @@ index 0000000..85075c4
 +});
 diff --git a/web/standalone/src/wasm/collab/is1-late-board.ts b/web/standalone/src/wasm/collab/is1-late-board.ts
 new file mode 100644
-index 0000000..fc54b2b
+index 0000000..e51c8bc
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-late-board.ts
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,187 @@
 +// iS1 ECAD Editor: a board's shared document from KiCad's own state, in slices (late-document.ts says when and why).
 +// Copied to web/standalone/src/wasm/collab/is1-late-board.ts by scripts/is1-ecad/rebrand.py.
 +//
@@ -26633,7 +26856,7 @@ index 0000000..fc54b2b
 +} from "@pcbjam/shared";
 +import { cwarn } from "./debug";
 +import { PCB_HEADER_HEADS, withHeads } from "./header-sync";
-+import { inSlices } from "./is1-late-document";
++import { AgainError, inSlices } from "./is1-late-document";
 +import { keptChildren } from "./is1-kept-children";
 +
 +export interface BoardSeed {
@@ -26663,7 +26886,35 @@ index 0000000..fc54b2b
 +  return forms.length === 1 && lists(forms[0]).filter((c) => is(c, "attr")).some((c) => lists(c).some((x) => is(x, "teardrop")));
 +}
 +
-+export interface SeedClock { now(): number; turn(): Promise<void>; stopped(): boolean }
++export interface SeedClock { now(): number; turn(): Promise<void>; stopped(): boolean; wait?(ms: number): Promise<void> }
++
++/** KiCad's items a portion at a time (the engine's is1PcbSnapshotStart and is1PcbSnapshotNext; an older engine has them in one piece). */
++export interface ItemSteps {
++  /** The next ones; `evenSo`: also what is in the user's hand just now. */
++  next(evenSo: boolean): { added: { sexpr: string; parent: string | null }[]; done: boolean; wait: boolean };
++}
++/** KiCad has loaded another board, or this one again, while its items were read: nothing of it can be used. */
++const gone = () => new AgainError("KiCad has loaded the board again meanwhile");
++/** KiCad is in the middle of something, or items are in the user's hand: so long that is waited for, then they are read as they are. What becomes of them is reported. */
++const HAND_MS = 5000;
++const WAIT_MS = 60;
++type StepsModule = { is1PcbSnapshotStart?(): string; is1PcbSnapshotNext?(ms: number, evenSo: boolean): string };
++/** About so long KiCad writes at a time: a frame is 16 ms. One item is written whole. */
++const PORTION_MS = 8;
++/** KiCad's snapshot in steps, begun; null: this engine can't. Throws AgainError when KiCad can't be asked now. */
++export function stepsOf(mod: StepsModule): ItemSteps | null {
++  if (!mod.is1PcbSnapshotStart || !mod.is1PcbSnapshotNext) return null;
++  const s = JSON.parse(mod.is1PcbSnapshotStart()) as { items?: number; busy?: boolean; error?: string };
++  if (s.busy) throw new AgainError("KiCad is in the middle of something");
++  if (typeof s.items !== "number") throw new Error(s.error ?? "KiCad gave no answer");
++  return {
++    next(evenSo) {
++      const n = JSON.parse(mod.is1PcbSnapshotNext!(PORTION_MS, evenSo)) as { added?: { sexpr: string; parent: string | null }[]; done?: boolean; wait?: boolean; gone?: boolean };
++      if (n.gone) throw gone();
++      return { added: n.added ?? [], done: n.done === true, wait: n.wait === true };
++    },
++  };
++}
 +
 +/** The heads KiCad's header text has beside those the live sync takes. */
 +const FROM_KICAD = new Set([...PCB_HEADER_HEADS, "version", "generator"]);
@@ -26682,9 +26933,15 @@ index 0000000..fc54b2b
 +const AT_ONCE = 500;
 +
 +/** `null`: stopped meanwhile. Throws when KiCad's snapshot can't be read. */
-+export async function seedBoard(snapshot: string, layout: KicadDoc, clock: SeedClock): Promise<BoardSeed | null> {
-+  const entries = parseItemsWireDelta(snapshot).added;
++export async function seedBoard(snapshot: string | ItemSteps, layout: KicadDoc, clock: SeedClock): Promise<BoardSeed | null> {
++  const steps = typeof snapshot === "string" ? null : snapshot;
++  let entries = steps ? [] : parseItemsWireDelta(snapshot as string).added;
 +  snapshot = "";
++  let all = !steps;
++  /** Since when nothing more came. */
++  let waitsFrom: number | null = null, waits = false;
++  /** Waited long enough: the rest is read as it is. */
++  let evenSo = false;
 +  const doc = new Y.Doc();
 +  keptChildren(doc); // from the empty document on: it learns who is inside whom slice by slice, not all at once afterwards
 +  const view: Record<string, KicadItem> = {};
@@ -26703,7 +26960,16 @@ index 0000000..fc54b2b
 +      seedItemsToY(doc, writing.splice(0, AT_ONCE), ORIGIN);
 +      return false;
 +    }
-+    if (at >= entries.length) return true;
++    if (at >= entries.length) {
++      if (all) return true;
++      if (waits) return false; // the rest of this slice
++      evenSo ||= waitsFrom !== null && clock.now() - waitsFrom > HAND_MS;
++      const more = steps!.next(evenSo);
++      [entries, at, all] = [more.added as typeof entries, 0, more.done];
++      waits = more.wait;
++      waitsFrom = more.wait ? (waitsFrom ?? clock.now()) : null;
++      return false;
++    }
 +    const w = entries[at]!;
 +    entries[at++] = undefined as never; // read once: its text can go
 +    let flat: { uuid: string; items: Record<string, KicadItem> };
@@ -26740,7 +27006,12 @@ index 0000000..fc54b2b
 +    if (ids.length > 1) inside.set(flat.uuid, ids);
 +    writing = Object.entries(flat.items);
 +    return false;
-+  }, clock);
++  }, { ...clock, turn: async () => {
++    await clock.turn();
++    if (!waits) return;
++    await clock.wait?.(WAIT_MS);
++    waits = false;
++  } });
 +  if (!whole) {
 +    doc.destroy();
 +    return null;
@@ -26750,12 +27021,12 @@ index 0000000..fc54b2b
 +}
 diff --git a/web/standalone/src/wasm/collab/is1-late-document.ts b/web/standalone/src/wasm/collab/is1-late-document.ts
 new file mode 100644
-index 0000000..6ebc52f
+index 0000000..7919b57
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-late-document.ts
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,447 @@
 +// iS1 ECAD Editor: the board's shared document (Yjs) made after the board is open, not before. Copied to
-+// web/standalone/src/wasm/collab/is1-late-document.ts by scripts/is1-ecad/rebrand.py. No imports: what it needs of KiCad,
++// web/standalone/src/wasm/collab/is1-late-document.ts by scripts/is1-ecad/rebrand.py. Only types are imported: what it needs of KiCad,
 +// Yjs and the browser is handed in (unit test: late-document.test.ts).
 +//
 +// KiCad draws, routes, undoes and saves without that document. The agent, a second window, comments and checks need it. For
@@ -26768,8 +27039,10 @@ index 0000000..6ebc52f
 +//     and to the next when that window is gone). Every other window takes that window's state and never makes its own.
 +//   - It fails (no memory, a text KiCad's snapshot can't be read from): drawing and saving go on, and who asked is told why.
 +
++import type { ItemSteps } from "./is1-late-board";
++
 +/** A slice of work holds the page at most about this long. */
-+export const SLICE_MS = 30;
++export const SLICE_MS = 12;
 +/** A board file of this many bytes gets its document only when something needs it (as ecadFrames.ts BIG_DESIGN_CHARS). */
 +export const LATE_BYTES = 10_000_000;
 +
@@ -26799,6 +27072,9 @@ index 0000000..6ebc52f
 +  });
 +}
 +
++/** KiCad can't be read just now, or has loaded the board again meanwhile: from the start once more, a moment later. */
++export class AgainError extends Error {}
++
 +export interface LateDeps<Handle> {
 +  /** KiCad can't be asked now: it opens a file, or applies a change. */
 +  busy(): boolean;
@@ -26808,10 +27084,10 @@ index 0000000..6ebc52f
 +  coming?(): Promise<void> | null;
 +  /** Where KiCad reports changes to. */
 +  listen(report: (json: string) => void): void;
-+  /** KiCad's whole board as text; from here on it reports every change. */
-+  snapshot(): string;
-+  /** The document from that text, in slices, and bound to KiCad. `null`: stopped meanwhile. */
-+  build(snapshot: string, stopped: () => boolean): Promise<{ handle: Handle; apply(json: string): void } | null>;
++  /** KiCad's whole board, as one text or in steps; from here on it reports every change. `whole`: in one text, whatever it costs. Throws AgainError. */
++  snapshot(whole?: boolean): string | ItemSteps;
++  /** The document from that, in slices, and bound to KiCad. `null`: stopped meanwhile. Throws AgainError. */
++  build(snapshot: string | ItemSteps, stopped: () => boolean): Promise<{ handle: Handle; apply(json: string): void } | null>;
 +  /** Bound: presence, comments and what else hangs on the document. */
 +  attached(handle: Handle): void;
 +  /** The document isn't used after all: it was made, and what followed went wrong. */
@@ -26844,6 +27120,8 @@ index 0000000..6ebc52f
 +}
 +
 +const BUSY_MS = 100;
++/** After so many tries KiCad's items are read in one piece, as an engine without the steps gives them: it comes to an end. */
++const TRIES = 60;
 +const NOT_OPENED = "KiCad hasn't opened the board";
 +
 +export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> {
@@ -26856,8 +27134,8 @@ index 0000000..6ebc52f
 +  let hears = false;
 +  /** Something in this window asked for the document: the Agent, a check. */
 +  let neededHere = false;
-+  const snapshot = () => {
-+    const s = d.snapshot();
++  const snapshot = (whole = false) => {
++    const s = d.snapshot(whole);
 +    hears = true;
 +    return s;
 +  };
@@ -26881,12 +27159,23 @@ index 0000000..6ebc52f
 +    let apply: ((json: string) => void) | null = null;
 +    let made: Awaited<ReturnType<typeof d.build>> = null;
 +    try {
-+      // First the ear, then the snapshot: it switches the reports on.
-+      d.listen((json) => {
-+        if (waiting) waiting.push(json), d.touched?.();
-+        else apply?.(json);
-+      });
-+      made = await d.build(snapshot(), () => stopped);
++      for (let n = 1; ; n++) {
++        try {
++          // First the ear, then the snapshot: it switches the reports on.
++          d.listen((json) => {
++            if (waiting) waiting.push(json), d.touched?.();
++            else apply?.(json);
++          });
++          made = await d.build(snapshot(n > TRIES), () => stopped);
++          break;
++        } catch (e) {
++          if (!(e instanceof AgainError) || stopped) throw e;
++          do await d.wait(BUSY_MS);
++          while (d.busy() && !stopped);
++          if (d.notOpened?.()) throw new Error(NOT_OPENED);
++          waiting = []; // of the board before
++        }
++      }
 +      if (!made || stopped) throw new Error("The editor was closed");
 +      // No turn for the page from here to the end: nothing can be reported in between.
 +      apply = made.apply;
@@ -26929,9 +27218,15 @@ index 0000000..6ebc52f
 +    },
 +    hear() {
 +      if (hears || state === "ready") return true;
++      if (state === "building") return false; // it has the ear
 +      if (stopped || d.busy()) return false;
 +      d.listen(() => d.touched?.());
-+      snapshot();
++      try {
++        snapshot();
++      } catch (e) {
++        if (e instanceof AgainError) return false;
++        throw e;
++      }
 +      return true;
 +    },
 +    take(handle) {
@@ -27961,10 +28256,10 @@ index 0000000..0a482a8
 +}
 diff --git a/web/standalone/src/wasm/collab/is1-late-start.test.ts b/web/standalone/src/wasm/collab/is1-late-start.test.ts
 new file mode 100644
-index 0000000..088b037
+index 0000000..b9b5237
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-late-start.test.ts
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,687 @@
 +import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 +import { docToFile, fileToDoc, renderItem, sexprToItems, yToDoc, type KicadItem } from "@pcbjam/shared";
 +import type { LateBoard } from "./is1-late-start";
@@ -28438,7 +28733,9 @@ index 0000000..088b037
 +    await later(80);
 +    expect(shows()).toBe("1 2 3 4");
 +  });
-+  it.each([["changed", { edited: true }], ["changed and saved", {}]])("it answers late, and the board was %s here: nothing is mixed, and it is said", async (_, o) => {
++  it.each([["changed", { edited: true }], ["changed and saved", {}],
++    // Its save reaches the server while the contents are asked for: from then on nothing says any more that it was changed.
++    ["changed, and saved in that very moment,", (() => { let looks = 0; return { get edited() { return looks++ === 0; } }; })()]])("it answers late, and the board was %s here: nothing is mixed, and it is said", async (_, o) => {
 +    const shows = await asleep(), c = await page(V1, o);
 +    c.edit(4);
 +    if (!("edited" in o)) await c.save(file([segment(1), segment(2), segment(4)]));
@@ -28652,10 +28949,10 @@ index 0000000..088b037
 +});
 diff --git a/web/standalone/src/wasm/collab/is1-late-start.ts b/web/standalone/src/wasm/collab/is1-late-start.ts
 new file mode 100644
-index 0000000..12d625b
+index 0000000..621ca2a
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-late-start.ts
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,456 @@
 +// iS1 ECAD Editor: a board opens without its shared document, which comes when it is needed (late-document.ts), or is taken
 +// from the window that has it. Copied to web/standalone/src/wasm/collab/is1-late-start.ts by scripts/is1-ecad/rebrand.py.
 +import { collabRoomId, fileToLayoutDoc, ydocHasState, type KicadDoc } from "@pcbjam/shared";
@@ -28667,13 +28964,14 @@ index 0000000..12d625b
 +import { holdContents, roomFile } from "./is1-room-files";
 +import { channelOf, hearLate } from "./is1-room-windows";
 +import type { HeaderModule, HeaderWindow } from "./header-sync";
-+import { layoutNow, MixedUpError, seedBoard } from "./is1-late-board";
++import { layoutNow, MixedUpError, seedBoard, stepsOf } from "./is1-late-board";
++import { layoutOf } from "./is1-layout-of";
 +import { ANSWER_MS, askAtDoor, LATE_BYTES, lateDocument, lookAtDoor, openDoor, pageTurn, takeSeat, watchSetup, type Channel, type LateDocument, type LateState, type Locks } from "./is1-late-document";
 +import { connectProvider } from "./provider";
 +import { onlyInDocument, releaseTimes, releaseWatch, watchLayout, type ReleaseTimes } from "./is1-late-release";
 +import { heard, isHere, othersAt, stand, wordsOf } from "./is1-window-stand";
 +
-+type Mod = KicadItemsModule & HeaderModule & { kicadOpenFileBusy?(): boolean; kicadCollabBusy?(): boolean; kicadCollabHeaderBlocked?(): boolean; is1PcbSettingsState?(): string; kicadCollabTestItemBlob?(uuid: string): string };
++type Mod = KicadItemsModule & HeaderModule & { kicadOpenFileBusy?(): boolean; kicadCollabBusy?(): boolean; kicadCollabHeaderBlocked?(): boolean; is1PcbSettingsState?(): string; kicadCollabTestItemBlob?(uuid: string): string; is1PcbSnapshotStart?(): string; is1PcbSnapshotNext?(ms: number, evenSo: boolean): string };
 +type Win = Window & KicadItemsWindow & HeaderWindow & { Module?: unknown; FS?: { readFile(p: string, o: { encoding: "utf8" }): unknown; readFile(p: string): unknown; stat(p: string): { size?: number } } };
 +
 +export interface LateBoard extends LateDocument<KicadCollabHandle> {
@@ -28698,7 +28996,7 @@ index 0000000..12d625b
 +  detached?(): void;
 +  /** The board is shown without what another window of it has: the user is told. */
 +  notShared(why: NoticeWhy, of?: NoticeOf): void;
-+  /** Nothing was changed on the board here that isn't saved (KiCad's own mark). */
++  /** Nothing was changed on the board here that the server doesn't have: a save still on its way counts as a change. */
 +  unchanged(): boolean;
 +  /** KiCad has not opened the board: the empty one it shows is nobody's. */
 +  notOpened?(): boolean;
@@ -28882,10 +29180,10 @@ index 0000000..12d625b
 +    notOpened: o.notOpened,
 +    coming: () => coming,
 +    listen: (report) => (win.kicadCollab = { ...win.kicadCollab, onItems: report }),
-+    snapshot: () => mod.kicadCollabSnapshotItems(),
++    snapshot: (whole) => (whole ? null : stepsOf(mod)) ?? mod.kicadCollabSnapshotItems(),
 +    async build(snapshot, stopped) {
 +      const t0 = performance.now();
-+      const seed = await seedBoard(snapshot, layoutNow(layout(), mod.kicadCollabHeaderText?.() || null), { now: () => performance.now(), turn: pageTurn, stopped }).catch((e: unknown) => {
++      const seed = await seedBoard(snapshot, layoutNow(bytes > LATE_BYTES ? await layoutOf(() => win.FS?.readFile(file), layout) : layout(), mod.kicadCollabHeaderText?.() || null), { now: () => performance.now(), turn: pageTurn, stopped, wait }).catch((e: unknown) => {
 +        if (e instanceof MixedUpError && told !== e.message) (told = e.message), o.notShared("mixed-up", { uuid: e.uuid, one: e.one, other: e.other });
 +        throw e;
 +      });
@@ -28961,7 +29259,10 @@ index 0000000..12d625b
 +        let same: boolean;
 +        do {
 +          while (busy()) await wait(100);
-+          same = (await contents()) === opened; // after the wait: this window can have saved in it
++          // Before, too: a save can arrive while the contents are asked for. The host bridge says "saved" (hostSaved, in ToolPage's saveBytes) a few promise
++          // steps before the new contents are noted (notingSaves around it): both within one turn of the page. No timer and no request may come between them.
++          const clean = o.unchanged();
++          same = clean && (await contents()) === opened; // after the wait: this window can have saved in it
 +        } while (busy());
 +        // From here on without a turn for the page: nothing can be changed in between.
 +        if (stopped || late.state() !== "none" || !same || !o.unchanged()) {
@@ -29108,6 +29409,73 @@ index 0000000..12d625b
 +    },
 +  };
 +}
+diff --git a/web/standalone/src/wasm/collab/is1-layout-of.ts b/web/standalone/src/wasm/collab/is1-layout-of.ts
+new file mode 100644
+index 0000000..4f3c53c
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-layout-of.ts
+@@ -0,0 +1,39 @@
++// iS1 ECAD Editor: a large board's file without its items (its header, layers, setup), found by a worker: reading 85 MB for it held the page for 0.4 s
++// (B-206). Copied to web/standalone/src/wasm/collab/is1-layout-of.ts by scripts/is1-ecad/rebrand.py.
++import type { KicadDoc } from "@pcbjam/shared";
++
++/** A worker that says nothing: the page reads the file itself, as before. */
++const PATIENCE_MS = 15_000;
++export type LayoutAnswer = { layout: KicadDoc } | { error: string };
++
++/** `bytes`: a copy of the file, which goes to the worker. `here`: the same on the page. */
++export async function layoutOf(bytes: () => unknown, here: () => KicadDoc, ask: (b: Uint8Array) => Promise<KicadDoc> = inWorker): Promise<KicadDoc> {
++  const b = bytes();
++  if (!(b instanceof Uint8Array)) return here();
++  try {
++    return await ask(b);
++  } catch (e) {
++    console.warn("[collab] the worker for the board's header:", e);
++    return here();
++  }
++}
++
++async function inWorker(bytes: Uint8Array): Promise<KicadDoc> {
++  // Inline (a blob URL), as is1-about-file.ts has its own.
++  const { default: LayoutWorker } = await import("./is1-layout-of.worker?worker&inline");
++  const worker = new LayoutWorker();
++  let late: ReturnType<typeof setTimeout> | undefined;
++  try {
++    return await new Promise((done, failed) => {
++      late = setTimeout(() => failed(new Error("no answer")), PATIENCE_MS);
++      worker.onerror = (e: ErrorEvent) => failed(new Error(e.message || "failed"));
++      worker.onmessage = (e: MessageEvent<LayoutAnswer>) => ("error" in e.data ? failed(new Error(e.data.error)) : done(e.data.layout));
++      const own = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer;
++      if (own) worker.postMessage(bytes, [bytes.buffer as ArrayBuffer]);
++      else worker.postMessage(bytes.slice());
++    });
++  } finally {
++    clearTimeout(late);
++    worker.terminate();
++  }
++}
+diff --git a/web/standalone/src/wasm/collab/is1-layout-of.worker.ts b/web/standalone/src/wasm/collab/is1-layout-of.worker.ts
+new file mode 100644
+index 0000000..34756e4
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-layout-of.worker.ts
+@@ -0,0 +1,16 @@
++/// <reference lib="webworker" />
++/** iS1: layout-of.ts, off the page's main thread. */
++import { fileToLayoutDoc } from "@pcbjam/shared";
++import type { LayoutAnswer } from "./is1-layout-of";
++
++declare const self: DedicatedWorkerGlobalScope;
++
++self.onmessage = (e: MessageEvent<Uint8Array>) => {
++  let answer: LayoutAnswer;
++  try {
++    answer = { layout: fileToLayoutDoc(new TextDecoder().decode(e.data)) };
++  } catch (error) {
++    answer = { error: String(error) };
++  }
++  self.postMessage(answer);
++};
 diff --git a/web/standalone/src/wasm/collab/is1-room-files.ts b/web/standalone/src/wasm/collab/is1-room-files.ts
 new file mode 100644
 index 0000000..3b3fc32
@@ -30351,9 +30719,250 @@ index 0000000..5e13665
 +    expect(await one.files.roomFile(room(A))!.contents()).not.toBe(was);
 +  });
 +});
+diff --git a/web/standalone/src/wasm/collab/is1-snapshot-steps.test.ts b/web/standalone/src/wasm/collab/is1-snapshot-steps.test.ts
+new file mode 100644
+index 0000000..f6f492e
+--- /dev/null
++++ b/web/standalone/src/wasm/collab/is1-snapshot-steps.test.ts
+@@ -0,0 +1,235 @@
++// iS1 (B-206): KiCad's items read in steps, while the user works between them. The model below does what wasm/bindings/pcbnew_embind.cpp does
++// (is1PcbSnapshotStart, is1PcbSnapshotNext, and the listener's reports, which come a moment after the change).
++import { describe, expect, it, vi } from "vitest";
++import type * as Y from "yjs";
++import { fileToDoc, fileToLayoutDoc, renderItem, yToDoc, type KicadItem } from "@pcbjam/shared";
++import { bindKicadCollab, type KicadItemsBridge } from "./kicad-binding";
++import { layoutNow, seedBoard, stepsOf } from "./is1-late-board";
++import { lateDocument, type LateDocument } from "./is1-late-document";
++import { layoutOf } from "./is1-layout-of";
++
++const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
++const segment = (n: number, width = 0.2) => `(segment (start ${n} 0) (end ${n} 5) (width ${width}) (layer "F.Cu") (net "GND") (uuid "${U(n)}"))`;
++const footprint = (n: number, x: number, pads = 3) =>
++  `(footprint "R" (layer "F.Cu") (uuid "${U(n)}") (at ${x} 1) ${Array.from({ length: pads }, (_, i) => `(pad "${i + 1}" smd rect (at ${i} 0) (size 1 1) (layers "F.Cu") (net "N${i}") (uuid "${U(n * 1000 + i)}"))`).join(" ")})`;
++const HEADER = `(kicad_pcb (version 20260206) (generator "pcbnew") (paper "A4") (layers (0 "F.Cu" signal)))`;
++
++class Kicad implements KicadItemsBridge {
++  /** Each root's text; what it was before the user took it into the hand (KiCad's commit has it). */
++  roots = new Map<string, string>();
++  hand = new Map<string, string>();
++  twins: string[] = [];
++  sink: ((json: string) => void) | null = null;
++  parked = false;
++  dirty = new Set<string>();
++  known: Set<string> | null = null;
++  steps: { ids: string[]; at: number; held: string[]; first: string[] } | null = null;
++  portion = 3;
++  calls = 0;
++  /** What happens before each step. */
++  between: () => void = () => undefined;
++  put(s: string) { const id = Object.entries(fileToDoc(`(kicad_pcb ${s})`).items).find(([, i]) => i.parent === null)![0]; this.roots.set(id, s); return id; }
++  /** The listener notes it; the report goes out with the next flush. */
++  touch(id: string) { if (this.known) this.dirty.add(id); }
++  change(s: string) { this.touch(this.put(s)); }
++  remove(id: string) { this.roots.delete(id); this.hand.delete(id); this.touch(id); }
++  grab(id: string, s: string) { if (!this.hand.has(id)) this.hand.set(id, this.roots.get(id)!); this.roots.set(id, s); }
++  drop(id: string, keep: boolean) { if (!keep) this.roots.set(id, this.hand.get(id)!); this.hand.delete(id); this.touch(id); }
++  flush() {
++    const w = { added: [] as object[], changed: [] as object[], removed: [] as string[] };
++    for (const id of this.dirty) {
++      const s = this.roots.get(id);
++      if (s === undefined) w.removed.push(id), this.known!.delete(id);
++      else (this.known!.has(id) ? w.changed : w.added).push({ sexpr: s, parent: null }), this.known!.add(id);
++    }
++    this.dirty.clear();
++    if (w.added.length || w.changed.length || w.removed.length) this.sink?.(JSON.stringify(w));
++  }
++  is1PcbSnapshotStart = () => {
++    if (this.parked) return JSON.stringify({ busy: true });
++    // KiCad finds an item by its number alone, and a footprint's pad as well.
++    const inside = new Set([...this.roots.values()].flatMap((s) => Object.entries(fileToDoc(`(kicad_pcb ${s})`).items).flatMap(([id, i]) => (i.parent === null ? [] : [id]))));
++    const ids = [...this.roots.keys()];
++    this.steps = { ids: ids.filter((id) => !inside.has(id)), at: 0, held: [], first: [...this.twins, ...ids.filter((id) => inside.has(id)).map((id) => this.roots.get(id)!)] };
++    this.known = new Set(this.roots.keys());
++    this.dirty.clear();
++    return JSON.stringify({ items: this.steps.ids.length });
++  };
++  is1PcbSnapshotNext = (_ms: number, evenSo: boolean) => {
++    this.calls++;
++    this.between();
++    const s = this.steps, added: object[] = [];
++    if (!s) return JSON.stringify({ gone: true });
++    if (this.parked && !evenSo) return JSON.stringify({ added, done: false, wait: true });
++    for (const t of s.first.splice(0)) added.push({ sexpr: t, parent: null });
++    const write = (id: string) => {
++      const t = this.roots.get(id);
++      if (t !== undefined && this.hand.has(id) && !evenSo) return false;
++      if (t !== undefined) added.push({ sexpr: t, parent: null });
++      return true;
++    };
++    for (let n = 0; s.at < s.ids.length && n < this.portion; n++) { const id = s.ids[s.at++]!; if (!write(id)) s.held.push(id); }
++    if (s.at < s.ids.length) return JSON.stringify({ added, done: false });
++    s.held = s.held.filter((id) => added.length >= this.portion || !write(id));
++    if (!s.held.length) this.steps = null;
++    return JSON.stringify({ added, done: !s.held.length, ...(s.held.length && !added.length ? { wait: true } : {}) });
++  };
++  load(roots: string[]) { this.roots.clear(); this.hand.clear(); this.dirty.clear(); this.steps = null; for (const s of roots) this.put(s); }
++  snapshotItems(): string { throw new Error("in one piece"); }
++  applyItems() { /* nobody else is there */ }
++  onItems(cb: (json: string) => void) { this.sink = cb; }
++}
++
++/** The document as WasmTool gets it; time goes by with every look at the clock. */
++async function made(k: Kicad, onTurn: () => void = () => undefined, onWait: (l: LateDocument<Y.Doc>) => void = () => undefined) {
++  let t = 0, turns = 0;
++  const attached: Y.Doc[] = [];
++  const turn = async () => { turns++; onTurn(); await null; };
++  const l: LateDocument<Y.Doc> = lateDocument<Y.Doc>({
++    busy: () => false,
++    listen: (r) => k.onItems(r),
++    snapshot: () => stepsOf(k)!,
++    build: async (snapshot, stopped) => {
++      const seed = await seedBoard(snapshot, layoutNow(fileToLayoutDoc(HEADER), HEADER), { now: () => (t += 1), turn, stopped, wait: async (ms) => void (t += ms) });
++      if (!seed) return null;
++      const binding = bindKicadCollab(seed.doc, k);
++      binding.begin(seed.view);
++      return { handle: seed.doc, apply: binding.report };
++    },
++    attached: (d) => attached.push(d),
++    wait: async (ms) => { t += ms; onWait(l); await turn(); },
++  });
++  const doc = await l.need();
++  return { doc, attached, turns, time: () => t };
++}
++/** The document has exactly KiCad's items. (An item in the hand is reported once it is let go.) */
++const same = (doc: Y.Doc, k: Kicad, why = "") => {
++  const got = yToDoc(doc), items: Record<string, KicadItem> = fileToDoc(`(kicad_pcb ${[...k.roots.values()].join(" ")})`).items;
++  expect(Object.keys(got.items).sort(), why).toEqual(Object.keys(items).sort());
++  for (const id of k.roots.keys()) expect(renderItem(got, id), why).toBe(renderItem({ items }, id));
++  expect(got.layout.flatMap((s) => ("item" in s ? [s.item] : [])).sort(), why).toEqual([...k.roots.keys()].sort());
++};
++const random = (seed: number) => () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
++
++describe("KiCad's items read in steps", () => {
++  it("nobody touches anything: all of them, in many steps", async () => {
++    const k = new Kicad();
++    for (let n = 1; n <= 40; n++) k.put(n % 5 ? segment(n) : footprint(n, n));
++    const { doc, attached } = await made(k);
++    same(doc, k);
++    expect([k.calls > 12, attached.length]).toEqual([true, 1]);
++  });
++
++  it("the user goes on: changes, deletes, undoes, adds, drags and cancels between the steps: as made in one go afterwards", async () => {
++    for (let n = 1; n <= 400; n++) {
++      const r = random(n * 7919), pick = <T,>(l: T[]): T | undefined => l[Math.floor(r() * l.length)];
++      const k = new Kicad(), gone: string[] = [];
++      k.portion = 1 + Math.floor(r() * 5);
++      let next = 100;
++      for (let i = 1; i <= 5 + r() * 40; i++) k.put(r() < 0.3 ? footprint(i, i, 1 + Math.floor(r() * 4)) : segment(i));
++      const other = (id: string) => (/^\(footprint/.test(k.roots.get(id)!) ? footprint(Number(id.slice(-12)), Math.floor(r() * 99), 1 + Math.floor(r() * 4)) : segment(Number(id.slice(-12)), 0.1 + Math.floor(r() * 20) / 10));
++      let ends = false;
++      const act = () => {
++        const id = pick([...k.roots.keys()].filter((x) => !k.hand.has(x))), held = pick([...k.hand.keys()]), what = r();
++        if (what < 0.25 && id) k.change(other(id));
++        else if (what < 0.35 && id) gone.push(k.roots.get(id)!), k.remove(id);
++        else if (what < 0.45 && gone.length) k.change(gone.pop()!); // undone
++        else if (what < 0.55) k.change(r() < 0.5 ? segment(next++) : footprint(next++, 7));
++        else if (what < 0.65 && id && !ends) k.grab(id, other(id));
++        else if (what < 0.7 && held) k.grab(held, other(held));
++        else if (what < 0.85 && held) k.drop(held, r() < 0.5);
++        else if (what < 0.9) k.parked = !k.parked && !ends;
++        else k.flush();
++      };
++      let steps = 0;
++      k.between = () => { if (++steps > 300) ends = true; for (let i = r() * 3; i > 1; i--) act(); };
++      const { doc } = await made(k, () => { if (r() < 0.3) act(); });
++      for (const id of [...k.hand.keys()]) k.drop(id, r() < 0.5);
++      k.flush();
++      same(doc, k, `seed ${n}`);
++    }
++  });
++
++  it("an item in the hand is read when it is let go, not in between", async () => {
++    const k = new Kicad();
++    for (let n = 1; n <= 9; n++) k.put(segment(n));
++    k.grab(U(4), segment(4, 9));
++    let n = 0;
++    k.between = () => { if (++n === 8) k.drop(U(4), false), k.flush(); };
++    const { doc } = await made(k);
++    expect(n).toBeGreaterThan(7);
++    expect(renderItem(yToDoc(doc), U(4))).toContain("(width 0.2)");
++    same(doc, k);
++  });
++
++  it("never let go, or KiCad in the middle of something without an end: it comes to an end all the same, and what follows is told", async () => {
++    const k = new Kicad();
++    for (let n = 1; n <= 9; n++) k.put(segment(n));
++    k.grab(U(4), segment(4, 9));
++    const a = await made(k);
++    expect(a.time()).toBeLessThan(20_000);
++    k.drop(U(4), false);
++    k.flush();
++    same(a.doc, k);
++    const p = new Kicad();
++    p.put(segment(1));
++    p.between = () => (p.parked = true);
++    same((await made(p)).doc, p);
++  });
++
++  it("many items never let go, a few at each step: the wait is over once, not for each step", async () => {
++    const k = new Kicad();
++    for (let n = 1; n <= 50; n++) k.put(segment(n)), k.grab(U(n), segment(n, 9));
++    const a = await made(k);
++    expect([k.calls > 16, a.time() < 20_000]).toEqual([true, true]);
++    for (const id of [...k.hand.keys()]) k.drop(id, false);
++    k.flush();
++    same(a.doc, k);
++  });
++
++  it("a track and a footprint's pad by one number: seen and refused, as when all is read at once", async () => {
++    const k = new Kicad();
++    k.put(footprint(3, 1));
++    k.put(segment(3001));
++    await expect(made(k)).rejects.toThrow(/two different items of the board have the same number/);
++  });
++
++  it("KiCad is busy at first, and Board Setup asks for the reports meanwhile: what is changed between the steps is in it", async () => {
++    const k = new Kicad();
++    for (let n = 1; n <= 20; n++) k.put(segment(n));
++    k.parked = true;
++    let n = 0, turns = 0;
++    k.between = () => { if (++n === 4) k.change(segment(1, 3)), k.change(segment(77)), k.flush(); };
++    const { doc } = await made(k, () => undefined, (l) => { if (++turns === 2) expect(l.hear()).toBe(false); if (turns === 4) k.parked = false; });
++    same(doc, k);
++  });
++
++  it("KiCad loads the board again, or can't be asked at first: from the start, with nothing of the old one", async () => {
++    const k = new Kicad();
++    for (let n = 1; n <= 20; n++) k.put(segment(n));
++    k.parked = true;
++    let turns = 0, n = 0;
++    k.between = () => { if (++n === 3) k.change(segment(1, 3)), k.flush(), k.load([segment(7, 0.7), footprint(8, 8)]); };
++    const { doc, attached } = await made(k, () => { if (++turns === 3) k.parked = false; });
++    same(doc, k);
++    expect(attached.length).toBe(1);
++  });
++
++  it("two items by one number come at once and both, so that they are seen", async () => {
++    const k = new Kicad();
++    k.put(segment(1));
++    k.twins = [segment(5, 0.1), segment(5, 0.9)];
++    const seed = await seedBoard(stepsOf(k)!, fileToLayoutDoc(HEADER), { now: () => 0, turn: async () => undefined, stopped: () => true }).catch((e) => e);
++    void seed;
++    const whole = await seedBoard((k.twins = [segment(5, 0.1), segment(5, 0.9)], stepsOf(k)!), fileToLayoutDoc(HEADER), { now: () => performance.now(), turn: async () => undefined, stopped: () => false });
++    expect(whole!.twice).toBe(U(5));
++  });
++
++  it("an engine without the steps, and a board's header without a worker: as before", async () => {
++    expect(stepsOf({})).toBeNull();
++    const here = vi.fn(() => fileToLayoutDoc(HEADER)), warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
++    expect(await layoutOf(() => new Uint8Array(3), here, () => Promise.reject(new Error("no worker")))).toEqual(fileToLayoutDoc(HEADER));
++    expect(await layoutOf(() => new Uint8Array(3), here, async () => fileToLayoutDoc(HEADER))).toEqual(fileToLayoutDoc(HEADER));
++    expect([here.mock.calls.length, warned.mock.calls.length]).toEqual([1, 1]);
++  });
++});
 diff --git a/web/standalone/src/wasm/collab/is1-stored-comments-bind.ts b/web/standalone/src/wasm/collab/is1-stored-comments-bind.ts
 new file mode 100644
-index 0000000..d41e248
+index 0000000..bcc63b8
 --- /dev/null
 +++ b/web/standalone/src/wasm/collab/is1-stored-comments-bind.ts
 @@ -0,0 +1,130 @@
@@ -30439,7 +31048,7 @@ index 0000000..d41e248
 +        const t = setTimeout(fn, ms);
 +        return () => clearTimeout(t);
 +      },
-+      visible: () => document.visibilityState === "visible",
++      visible: () => typeof document === "undefined" || document.visibilityState === "visible",
 +      tellOthers: () => others?.postMessage("stored"),
 +      setPins: (json) => o.mod.kicadCollabSetPins(json),
 +      jump: (x, y) => o.mod.kicadCollabSetViewport(x, y),
@@ -52496,7 +53105,7 @@ index 00000000..a8c8b407
 +bool IS1_BrandCatalogLoaded();
 diff --git a/kicad/include/is1_ecad_brand.h b/kicad/include/is1_ecad_brand.h
 new file mode 100644
-index 00000000..71f26fe1
+index 00000000..edeaefa6
 --- /dev/null
 +++ b/kicad/include/is1_ecad_brand.h
 @@ -0,0 +1,27 @@
@@ -52510,12 +53119,12 @@ index 00000000..71f26fe1
 +#define IS1_ECAD_BRAND_H
 +
 +#define IS1_ECAD_PRODUCT "iS1 ECAD Editor"
-+#define IS1_ECAD_VERSION "0.4.5-is1.43"
++#define IS1_ECAD_VERSION "0.4.5-is1.44"
 +#define IS1_ECAD_VENDOR "Solution.ONE GmbH"
 +#define IS1_ECAD_PCBJAM_COMMIT "ad61129"
 +// The source code: this version's tag in iS1 ECAD Editor's public repository
 +// (https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.<revision>, filled in by the build).
-+#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.43"
++#define IS1_ECAD_SOURCE_URL "https://github.com/JuanCerezuela/is1-ecad-editor/tree/is1.44"
 +#define IS1_ECAD_SOURCE_PATH IS1_ECAD_SOURCE_URL
 +// Same origin as the editor: the About/Legal page, the licences. Links carry the "is1:" scheme
 +// (wxLaunchDefaultBrowser would make "http://is1-ecad/..." of a bare path); wx.js openUrl opens

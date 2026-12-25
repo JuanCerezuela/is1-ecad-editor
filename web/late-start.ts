@@ -9,13 +9,14 @@ import type { NoticeOf, NoticeWhy } from "@/lib/host-bridge";
 import { holdContents, roomFile } from "./is1-room-files";
 import { channelOf, hearLate } from "./is1-room-windows";
 import type { HeaderModule, HeaderWindow } from "./header-sync";
-import { layoutNow, MixedUpError, seedBoard } from "./is1-late-board";
+import { layoutNow, MixedUpError, seedBoard, stepsOf } from "./is1-late-board";
+import { layoutOf } from "./is1-layout-of";
 import { ANSWER_MS, askAtDoor, LATE_BYTES, lateDocument, lookAtDoor, openDoor, pageTurn, takeSeat, watchSetup, type Channel, type LateDocument, type LateState, type Locks } from "./is1-late-document";
 import { connectProvider } from "./provider";
 import { onlyInDocument, releaseTimes, releaseWatch, watchLayout, type ReleaseTimes } from "./is1-late-release";
 import { heard, isHere, othersAt, stand, wordsOf } from "./is1-window-stand";
 
-type Mod = KicadItemsModule & HeaderModule & { kicadOpenFileBusy?(): boolean; kicadCollabBusy?(): boolean; kicadCollabHeaderBlocked?(): boolean; is1PcbSettingsState?(): string; kicadCollabTestItemBlob?(uuid: string): string };
+type Mod = KicadItemsModule & HeaderModule & { kicadOpenFileBusy?(): boolean; kicadCollabBusy?(): boolean; kicadCollabHeaderBlocked?(): boolean; is1PcbSettingsState?(): string; kicadCollabTestItemBlob?(uuid: string): string; is1PcbSnapshotStart?(): string; is1PcbSnapshotNext?(ms: number, evenSo: boolean): string };
 type Win = Window & KicadItemsWindow & HeaderWindow & { Module?: unknown; FS?: { readFile(p: string, o: { encoding: "utf8" }): unknown; readFile(p: string): unknown; stat(p: string): { size?: number } } };
 
 export interface LateBoard extends LateDocument<KicadCollabHandle> {
@@ -40,7 +41,7 @@ export interface LateStart {
   detached?(): void;
   /** The board is shown without what another window of it has: the user is told. */
   notShared(why: NoticeWhy, of?: NoticeOf): void;
-  /** Nothing was changed on the board here that isn't saved (KiCad's own mark). */
+  /** Nothing was changed on the board here that the server doesn't have: a save still on its way counts as a change. */
   unchanged(): boolean;
   /** KiCad has not opened the board: the empty one it shows is nobody's. */
   notOpened?(): boolean;
@@ -224,10 +225,10 @@ export async function startLateBoard(o: LateStart): Promise<LateBoard> {
     notOpened: o.notOpened,
     coming: () => coming,
     listen: (report) => (win.kicadCollab = { ...win.kicadCollab, onItems: report }),
-    snapshot: () => mod.kicadCollabSnapshotItems(),
+    snapshot: (whole) => (whole ? null : stepsOf(mod)) ?? mod.kicadCollabSnapshotItems(),
     async build(snapshot, stopped) {
       const t0 = performance.now();
-      const seed = await seedBoard(snapshot, layoutNow(layout(), mod.kicadCollabHeaderText?.() || null), { now: () => performance.now(), turn: pageTurn, stopped }).catch((e: unknown) => {
+      const seed = await seedBoard(snapshot, layoutNow(bytes > LATE_BYTES ? await layoutOf(() => win.FS?.readFile(file), layout) : layout(), mod.kicadCollabHeaderText?.() || null), { now: () => performance.now(), turn: pageTurn, stopped, wait }).catch((e: unknown) => {
         if (e instanceof MixedUpError && told !== e.message) (told = e.message), o.notShared("mixed-up", { uuid: e.uuid, one: e.one, other: e.other });
         throw e;
       });
@@ -303,7 +304,10 @@ export async function startLateBoard(o: LateStart): Promise<LateBoard> {
         let same: boolean;
         do {
           while (busy()) await wait(100);
-          same = (await contents()) === opened; // after the wait: this window can have saved in it
+          // Before, too: a save can arrive while the contents are asked for. The host bridge says "saved" (hostSaved, in ToolPage's saveBytes) a few promise
+          // steps before the new contents are noted (notingSaves around it): both within one turn of the page. No timer and no request may come between them.
+          const clean = o.unchanged();
+          same = clean && (await contents()) === opened; // after the wait: this window can have saved in it
         } while (busy());
         // From here on without a turn for the page: nothing can be changed in between.
         if (stopped || late.state() !== "none" || !same || !o.unchanged()) {

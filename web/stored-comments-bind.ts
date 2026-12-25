@@ -80,7 +80,7 @@ export function bindStoredComments(o: { mod: CommentPinsModule; tool: string; pr
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
       },
-      visible: () => document.visibilityState === "visible",
+      visible: () => typeof document === "undefined" || document.visibilityState === "visible",
       tellOthers: () => others?.postMessage("stored"),
       setPins: (json) => o.mod.kicadCollabSetPins(json),
       jump: (x, y) => o.mod.kicadCollabSetViewport(x, y),

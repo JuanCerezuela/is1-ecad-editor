@@ -202,6 +202,29 @@ test("after a conflict or an unconfirmed save the next Ctrl+S, which is never se
   }
 });
 
+test("the open document is what the server has: not while its save is on its way, waits or was refused; other files don't count", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  title("a.kicad_pcb");
+  assert.equal(bridge.hostUnchanged(), true, "opened");
+  bridge.hostSaveStarted("a.kicad_pro");
+  assert.equal(bridge.hostUnchanged(), true, "the project's settings are another file");
+  bridge.hostSaved("a.kicad_pro");
+  title("*a.kicad_pcb");
+  assert.equal(bridge.hostUnchanged(), false, "edited");
+  files["/p/a.kicad_pcb"] = { mtime: ++clock, size: 10 };
+  title("a.kicad_pcb");
+  assert.equal(bridge.hostUnchanged(), false, "written, not on its way yet: the title says nothing any more");
+  bridge.hostSaveStarted("a.kicad_pcb");
+  sent.length = 0;
+  assert.equal(bridge.hostUnchanged(), false, "on its way");
+  assert.deepEqual(sent, [], "a look tells nobody");
+  bridge.hostSaveFailed("a.kicad_pcb", { kind: "not-committed", message: "x" });
+  assert.equal(bridge.hostUnchanged(), false, "refused");
+  bridge.hostSaveStarted("a.kicad_pcb");
+  bridge.hostSaved("a.kicad_pcb");
+  assert.equal(bridge.hostUnchanged(), true, "the server has it");
+});
+
 test("KiCad's window closes: does anything it has written still wait?", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   title("*a.kicad_pcb");

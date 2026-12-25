@@ -1,5 +1,5 @@
 // iS1 ECAD Editor: the board's shared document (Yjs) made after the board is open, not before. Copied to
-// web/standalone/src/wasm/collab/is1-late-document.ts by scripts/is1-ecad/rebrand.py. No imports: what it needs of KiCad,
+// web/standalone/src/wasm/collab/is1-late-document.ts by scripts/is1-ecad/rebrand.py. Only types are imported: what it needs of KiCad,
 // Yjs and the browser is handed in (unit test: late-document.test.ts).
 //
 // KiCad draws, routes, undoes and saves without that document. The agent, a second window, comments and checks need it. For
@@ -12,8 +12,10 @@
 //     and to the next when that window is gone). Every other window takes that window's state and never makes its own.
 //   - It fails (no memory, a text KiCad's snapshot can't be read from): drawing and saving go on, and who asked is told why.
 
+import type { ItemSteps } from "./is1-late-board";
+
 /** A slice of work holds the page at most about this long. */
-export const SLICE_MS = 30;
+export const SLICE_MS = 12;
 /** A board file of this many bytes gets its document only when something needs it (as ecadFrames.ts BIG_DESIGN_CHARS). */
 export const LATE_BYTES = 10_000_000;
 
@@ -43,6 +45,9 @@ export function pageTurn(): Promise<void> {
   });
 }
 
+/** KiCad can't be read just now, or has loaded the board again meanwhile: from the start once more, a moment later. */
+export class AgainError extends Error {}
+
 export interface LateDeps<Handle> {
   /** KiCad can't be asked now: it opens a file, or applies a change. */
   busy(): boolean;
@@ -52,10 +57,10 @@ export interface LateDeps<Handle> {
   coming?(): Promise<void> | null;
   /** Where KiCad reports changes to. */
   listen(report: (json: string) => void): void;
-  /** KiCad's whole board as text; from here on it reports every change. */
-  snapshot(): string;
-  /** The document from that text, in slices, and bound to KiCad. `null`: stopped meanwhile. */
-  build(snapshot: string, stopped: () => boolean): Promise<{ handle: Handle; apply(json: string): void } | null>;
+  /** KiCad's whole board, as one text or in steps; from here on it reports every change. `whole`: in one text, whatever it costs. Throws AgainError. */
+  snapshot(whole?: boolean): string | ItemSteps;
+  /** The document from that, in slices, and bound to KiCad. `null`: stopped meanwhile. Throws AgainError. */
+  build(snapshot: string | ItemSteps, stopped: () => boolean): Promise<{ handle: Handle; apply(json: string): void } | null>;
   /** Bound: presence, comments and what else hangs on the document. */
   attached(handle: Handle): void;
   /** The document isn't used after all: it was made, and what followed went wrong. */
@@ -88,6 +93,8 @@ export interface LateDocument<Handle> {
 }
 
 const BUSY_MS = 100;
+/** After so many tries KiCad's items are read in one piece, as an engine without the steps gives them: it comes to an end. */
+const TRIES = 60;
 const NOT_OPENED = "KiCad hasn't opened the board";
 
 export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> {
@@ -100,8 +107,8 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
   let hears = false;
   /** Something in this window asked for the document: the Agent, a check. */
   let neededHere = false;
-  const snapshot = () => {
-    const s = d.snapshot();
+  const snapshot = (whole = false) => {
+    const s = d.snapshot(whole);
     hears = true;
     return s;
   };
@@ -125,12 +132,23 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
     let apply: ((json: string) => void) | null = null;
     let made: Awaited<ReturnType<typeof d.build>> = null;
     try {
-      // First the ear, then the snapshot: it switches the reports on.
-      d.listen((json) => {
-        if (waiting) waiting.push(json), d.touched?.();
-        else apply?.(json);
-      });
-      made = await d.build(snapshot(), () => stopped);
+      for (let n = 1; ; n++) {
+        try {
+          // First the ear, then the snapshot: it switches the reports on.
+          d.listen((json) => {
+            if (waiting) waiting.push(json), d.touched?.();
+            else apply?.(json);
+          });
+          made = await d.build(snapshot(n > TRIES), () => stopped);
+          break;
+        } catch (e) {
+          if (!(e instanceof AgainError) || stopped) throw e;
+          do await d.wait(BUSY_MS);
+          while (d.busy() && !stopped);
+          if (d.notOpened?.()) throw new Error(NOT_OPENED);
+          waiting = []; // of the board before
+        }
+      }
       if (!made || stopped) throw new Error("The editor was closed");
       // No turn for the page from here to the end: nothing can be reported in between.
       apply = made.apply;
@@ -173,9 +191,15 @@ export function lateDocument<Handle>(d: LateDeps<Handle>): LateDocument<Handle> 
     },
     hear() {
       if (hears || state === "ready") return true;
+      if (state === "building") return false; // it has the ear
       if (stopped || d.busy()) return false;
       d.listen(() => d.touched?.());
-      snapshot();
+      try {
+        snapshot();
+      } catch (e) {
+        if (e instanceof AgainError) return false;
+        throw e;
+      }
       return true;
     },
     take(handle) {

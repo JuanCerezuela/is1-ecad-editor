@@ -365,6 +365,15 @@ export function hostStillWaits(): boolean {
   return uploading.size > 0 || unsent.size > 0 || failedSaves.size > 0 || ownFiles().some((f) => ledger.written(f));
 }
 
+/**
+ * The document that is open here is what the server has: nothing edited, and nothing of its own file (a schematic's sheets) written and still on its way,
+ * not sent, or refused. KiCad's "*" goes as soon as it has written the file, long before a large board has reached the server. Only a look: it tells nobody.
+ */
+export function hostUnchanged(): boolean {
+  if (/^\s*\*/.test(document.title)) return false;
+  return !ownFiles().some((f) => uploading.has(f) || unsent.has(f) || failedSaves.has(f) || ledger.written(f));
+}
+
 function update(): void {
   const now = titleDirty || failedSaves.size > 0 || uploading.size > 0 || unsent.size > 0;
   if (now === dirty) return;

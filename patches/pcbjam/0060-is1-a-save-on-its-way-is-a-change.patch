@@ -1,0 +1,41 @@
+iS1: a board whose save is still on its way counts as changed
+
+When another window answers late for a board's shared document, its document is taken over only where nothing was changed here (is1-late-start.ts). That went
+by KiCad's "*" in the title, which goes as soon as KiCad has written the file: a large board is on its way to the server for seconds after that, and what was
+saved here would have been replaced on the screen by the other window's state. Now the host bridge is asked, which knows the uploads (`hostUnchanged`).
+
+diff --git a/web/standalone/src/components/WasmTool.tsx b/web/standalone/src/components/WasmTool.tsx
+--- a/web/standalone/src/components/WasmTool.tsx
++++ b/web/standalone/src/components/WasmTool.tsx
+@@ -3,7 +3,7 @@
+ import { type BoundComments, bindStoredComments } from "@/wasm/collab/is1-stored-comments-bind";
+ import { settingsHeard, settingsWritten } from "@/lib/is1-settings-save";
+ import { notingSaves, openRoomFiles } from "@/wasm/collab/is1-room-files";
+-import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved } from "@/lib/host-bridge";
++import { hostBoardTouched, hostDocument, hostIsUnopened, hostNotice, hostNotOpened, hostNotSaved, hostUnchanged } from "@/lib/host-bridge";
+ import type { AskedAhead, LateBoard } from "@/wasm/collab/is1-late-start";
+ import * as React from "react";
+ import {
+@@ -2101,7 +2101,7 @@
+               },
+               changed: () => lateBoardRef.current && hostDocument(lateBoardRef.current),
+               notShared: hostNotice,
+-              unchanged: () => !/^\s*\*/.test(win.document.title),
++              unchanged: hostUnchanged,
+               notOpened: hostIsUnopened,
+               touched: hostBoardTouched,
+               asked: askedAheadRef.current,
+diff --git a/web/standalone/src/wasm/collab/is1-late-start.test.ts b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+--- a/web/standalone/src/wasm/collab/is1-late-start.test.ts
++++ b/web/standalone/src/wasm/collab/is1-late-start.test.ts
+@@ -471,7 +471,9 @@
+     await later(80);
+     expect(shows()).toBe("1 2 3 4");
+   });
+-  it.each([["changed", { edited: true }], ["changed and saved", {}]])("it answers late, and the board was %s here: nothing is mixed, and it is said", async (_, o) => {
++  it.each([["changed", { edited: true }], ["changed and saved", {}],
++    // Its save reaches the server while the contents are asked for: from then on nothing says any more that it was changed.
++    ["changed, and saved in that very moment,", (() => { let looks = 0; return { get edited() { return looks++ === 0; } }; })()]])("it answers late, and the board was %s here: nothing is mixed, and it is said", async (_, o) => {
+     const shows = await asleep(), c = await page(V1, o);
+     c.edit(4);
+     if (!("edited" in o)) await c.save(file([segment(1), segment(2), segment(4)]));

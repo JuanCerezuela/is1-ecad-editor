@@ -423,7 +423,7 @@ test("a slice ends soon after its time, and stops when told", async () => {
   let t = 0, turns = 0, steps = 0;
   const d = { now: () => t, turn: async () => void turns++, stopped: () => turns >= 3 };
   assert.equal(await inSlices(() => { steps++; t += 10; return false; }, d), false);
-  assert.deepEqual([turns, steps], [3, (3 * SLICE_MS) / 10]);
+  assert.deepEqual([turns, steps], [3, 3 * Math.ceil(SLICE_MS / 10)]);
   assert.equal(await inSlices(() => true, { ...d, stopped: () => false }), true);
 });
 void (0 as unknown as RoomMessage);

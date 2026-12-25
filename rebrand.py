@@ -117,6 +117,8 @@ if need(f'{SA}/src/main.tsx'):
     # A board opens and is edited before its shared document is made (patches/pcbjam/0016 has the calls).
     write(f'{SA}/src/wasm/collab/is1-late-document.ts', ours('late-document.ts'), 'when a board gets its shared document, and which window makes it (new)')
     write(f'{SA}/src/wasm/collab/is1-late-board.ts', ours('late-board.ts'), "the document from KiCad's own state, in slices (new)")
+    write(f'{SA}/src/wasm/collab/is1-layout-of.ts', ours('layout-of.ts'), "a large board's header, found by a worker (new)")
+    write(f'{SA}/src/wasm/collab/is1-layout-of.worker.ts', ours('layout-of.worker.ts'), 'its worker (new)')
     write(f'{SA}/src/wasm/collab/is1-late-start.ts', ours('late-start.ts'), 'a board opened without its document, or with that of another window (new)')
     # The document of a large board goes when no other window is there and KiCad has all of it (patches/pcbjam/0058 has the calls).
     write(f'{SA}/src/wasm/collab/is1-window-stand.ts', ours('window-stand.ts'), 'which windows of the browser are at a board, by a lock of each (new)')
